@@ -177,7 +177,7 @@ impl Default for IsrConfig {
             hangover_ms: 320,
             barge_in_mode: BargeInMode::Auto,
             soft_duck_ms: 60,
-            hard_interrupt_ms: 140,
+            hard_interrupt_ms: 120,
             speaker_id: 0,
             dur_scale: 1.0,
             chunk_schedule: "4,8,16".to_owned(),

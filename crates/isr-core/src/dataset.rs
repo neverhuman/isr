@@ -124,4 +124,9 @@ pub enum DatasetEntry {
         commit_ms: f64,
     },
     TeacherReview(Box<TeacherReview>),
+    HumanOverride {
+        turn_id: String,
+        train_worthy: bool,
+        edited_ideal_response: Option<String>,
+    },
 }

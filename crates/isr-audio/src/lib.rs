@@ -1,10 +1,12 @@
 //! Full-duplex low-latency 16 kHz audio capture, playback with smooth ducking & far-end
 //! reference energy tracking, and 2-stage barge-in interruption detection.
 
+pub mod aec;
 pub mod barge_in;
 pub mod capture;
 pub mod playback;
 
+pub use aec::{AecStats, NlmsAec, RefPcmRing};
 pub use barge_in::{BargeInDetector, BargeInSignal, BargeInTelemetry, RefEnergyRing};
 pub use capture::{AudioCapture, AudioPacket, CaptureFormat, DeviceInfo, PACKET_SAMPLES};
 pub use playback::{AudioSink, AudioTelemetry, CubicResampler, WAVEFORM_BINS};

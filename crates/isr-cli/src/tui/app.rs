@@ -2,7 +2,7 @@
 
 use std::collections::VecDeque;
 
-use isr_audio::{BargeInTelemetry, WAVEFORM_BINS};
+use isr_audio::{AecStats, BargeInTelemetry, WAVEFORM_BINS};
 use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState};
 
 use crate::tui::theme::ThemeKind;
@@ -10,6 +10,7 @@ use crate::tui::theme::ThemeKind;
 #[derive(Debug, Clone)]
 pub struct DisplayTurn {
     pub turn_id: String,
+    pub user_live: String,
     pub user_text: String,
     pub user_refined: bool,
     pub assistant_spoken: String,
@@ -18,6 +19,8 @@ pub struct DisplayTurn {
     pub interrupted_at_ms: Option<u64>,
     pub latencies: LatencyStats,
     pub teacher_review: Option<TeacherReview>,
+    /// Human-in-the-loop curation override (`Some(true)` = accept, `Some(false)` = skip).
+    pub human_override: Option<bool>,
 }
 
 pub struct AppState {
@@ -40,6 +43,8 @@ pub struct AppState {
 
     pub live_partial: String,
     pub turns: Vec<DisplayTurn>,
+    /// Optional historical turn cursor (`None` = auto-follow latest turn).
+    pub selected_turn: Option<usize>,
     pub last_latencies: LatencyStats,
     pub last_error: Option<String>,
     pub status_toast: Option<String>,
@@ -49,6 +54,7 @@ pub struct AppState {
     pub tts_waveform: Vec<f32>,
     pub tts_gain: f32,
     pub barge_telemetry: BargeInTelemetry,
+    pub aec_stats: AecStats,
 
     // Teacher & dataset telemetry
     pub latest_review: Option<TeacherReview>,
@@ -94,6 +100,7 @@ impl AppState {
             tts_ready,
             live_partial: String::new(),
             turns: Vec::new(),
+            selected_turn: None,
             last_latencies: LatencyStats::default(),
             last_error: None,
             status_toast: None,
@@ -101,6 +108,7 @@ impl AppState {
             tts_waveform: vec![0.0; WAVEFORM_BINS],
             tts_gain: 1.0,
             barge_telemetry: BargeInTelemetry::default(),
+            aec_stats: AecStats::default(),
             latest_review: None,
             memory_facts: Vec::new(),
             dataset_turns: 0,
@@ -136,5 +144,47 @@ impl AppState {
             t.teacher_review = Some(review.clone());
         }
         self.latest_review = Some(review);
+    }
+
+    pub fn inspected_index(&self) -> Option<usize> {
+        if self.turns.is_empty() {
+            return None;
+        }
+        Some(
+            self.selected_turn
+                .map(|i| i.min(self.turns.len() - 1))
+                .unwrap_or(self.turns.len() - 1),
+        )
+    }
+
+    pub fn inspected_turn(&self) -> Option<&DisplayTurn> {
+        self.inspected_index().and_then(|i| self.turns.get(i))
+    }
+
+    pub fn select_prev_turn(&mut self) {
+        if self.turns.is_empty() {
+            return;
+        }
+        let cur = self.inspected_index().unwrap_or(0);
+        self.selected_turn = Some(cur.saturating_sub(1));
+    }
+
+    pub fn select_next_turn(&mut self) {
+        if self.turns.is_empty() {
+            return;
+        }
+        let cur = self.inspected_index().unwrap_or(0);
+        if cur + 1 >= self.turns.len() {
+            self.selected_turn = None; // Snap back to live tail
+        } else {
+            self.selected_turn = Some(cur + 1);
+        }
+    }
+
+    pub fn apply_human_override(&mut self, train_worthy: bool) -> Option<String> {
+        let idx = self.inspected_index()?;
+        let t = self.turns.get_mut(idx)?;
+        t.human_override = Some(train_worthy);
+        Some(t.turn_id.clone())
     }
 }

@@ -153,7 +153,7 @@ impl BargeInDetector {
             last_vad_prob: 0.0,
             soft_duck_frames,
             hard_interrupt_frames,
-            false_alarm_silence_frames: 6, // 120 ms silence recovers from false alarm
+            false_alarm_silence_frames: 8, // 160 ms silence recovers from false alarm without breaking on stop consonants
             consec_speech_frames: 0,
             consec_silence_frames: 0,
             soft_ducking: false,
@@ -382,7 +382,7 @@ mod tests {
         assert!(ducked);
 
         let mut resumed = false;
-        for _ in 0..8 {
+        for _ in 0..10 {
             let (sig, _) = det.process_packet(&silent, 0.15, true);
             if sig == BargeInSignal::FalseAlarmResume {
                 resumed = true;

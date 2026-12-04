@@ -2,6 +2,7 @@
 //! `neverhuman/xsr` (TTS), with ultra-fast local reasoning and async Teacher dataset curation.
 
 mod bench;
+mod bench_interrupt;
 mod doctor;
 mod orchestrator;
 mod tui;
@@ -22,6 +23,7 @@ fn usage() {
            isr tui            [OPTIONS]   Launch interactive full-duplex voice TUI\n  \
            isr doctor         [OPTIONS]   Check models, audio devices, fast LLM TTFT & teacher config\n  \
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
+           isr bench-interrupt --wav F    Deterministic open-speaker NLMS AEC + barge-in benchmark\n  \
            isr export-dataset [--out DIR] Export turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
            isr verify-pins    [--pins F]  Verify pins.toml against compiled JSR/XSR SHAs & bundles\n\n\
          Common Options:\n  \
@@ -171,6 +173,12 @@ async fn run() -> Result<(), String> {
             let out_wav = get_opt("--out-wav").map(PathBuf::from);
             let export_dir = get_opt("--export-dir").map(PathBuf::from);
             bench::run_bench(cfg, &wav, out_wav.as_deref(), export_dir.as_deref()).await
+        }
+        "bench-interrupt" => {
+            let wav = PathBuf::from(
+                get_opt("--wav").ok_or("--wav FILE is required for bench-interrupt")?,
+            );
+            bench_interrupt::run_bench_interrupt(cfg, &wav)
         }
         other => Err(format!("unknown command '{other}' (run `isr --help`)")),
     }

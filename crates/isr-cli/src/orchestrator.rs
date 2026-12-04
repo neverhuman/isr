@@ -6,7 +6,8 @@ use std::time::Instant;
 
 use isr_asr::{is_echo_overlap, AsrEvent, AsrModelDir, AsrStreamer};
 use isr_audio::{
-    AudioCapture, AudioSink, BargeInDetector, BargeInSignal, RefEnergyRing, SAMPLE_RATE,
+    AecStats, AudioCapture, AudioSink, BargeInDetector, BargeInSignal, NlmsAec, RefEnergyRing,
+    RefPcmRing, SAMPLE_RATE,
 };
 use isr_core::{
     BargeInMode, ChatMessage, ChatRole, IsrConfig, LatencyStats, RoutedTool, TurnRecord, TurnState,
@@ -14,7 +15,9 @@ use isr_core::{
 use isr_llm::{
     build_fast_messages, format_interrupted_assistant, FastLlmClient, MemoryStore, StreamDelta,
 };
-use isr_teacher::{DatasetStore, TeacherClient, TeacherWorker, TeacherWorkerEvent};
+use isr_teacher::{
+    export_mlx_datasets, DatasetStore, TeacherClient, TeacherWorker, TeacherWorkerEvent,
+};
 use isr_tts::{AlignmentTracker, TtsEvent, TtsWorker};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -48,6 +51,9 @@ pub struct VoiceOrchestrator {
     session_id: String,
     capture: AudioCapture,
     ref_ring: Arc<RefEnergyRing>,
+    ref_pcm: Arc<RefPcmRing>,
+    aec: NlmsAec,
+    far_end_buf: Vec<i16>,
     sink: Arc<AudioSink>,
     barge_in: BargeInDetector,
     asr: Option<AsrStreamer>,
@@ -55,6 +61,7 @@ pub struct VoiceOrchestrator {
     schedule: ChunkSchedule,
     fast_llm: FastLlmClient,
     teacher_client: TeacherClient,
+    ds_store: DatasetStore,
     teacher_worker: TeacherWorker,
     memory: MemoryStore,
     history: Vec<ChatMessage>,
@@ -66,7 +73,12 @@ pub struct VoiceOrchestrator {
 impl VoiceOrchestrator {
     pub fn build(cfg: IsrConfig) -> Result<(Self, AppState), String> {
         let ref_ring = Arc::new(RefEnergyRing::new());
-        let sink = Arc::new(AudioSink::open(cfg.no_audio, Arc::clone(&ref_ring)));
+        let ref_pcm = Arc::new(RefPcmRing::new());
+        let sink = Arc::new(AudioSink::open(
+            cfg.no_audio,
+            Arc::clone(&ref_ring),
+            Arc::clone(&ref_pcm),
+        ));
         let capture = AudioCapture::open(
             cfg.wav_input.as_deref(),
             cfg.mic_device.as_deref(),
@@ -119,7 +131,7 @@ impl VoiceOrchestrator {
         let fast_llm = FastLlmClient::from_config(&cfg);
         let teacher_client = TeacherClient::from_config(&cfg);
         let ds_store = DatasetStore::open(&cfg.data_dir)?;
-        let teacher_worker = TeacherWorker::spawn(ds_store, teacher_client.clone());
+        let teacher_worker = TeacherWorker::spawn(ds_store.clone(), teacher_client.clone());
         let memory = MemoryStore::load_or_create(cfg.data_dir.join("memory.json"));
 
         let num_speakers = tts.as_ref().map(|t| t.num_speakers()).unwrap_or(1);
@@ -148,6 +160,9 @@ impl VoiceOrchestrator {
             session_id: Uuid::new_v4().to_string(),
             capture,
             ref_ring,
+            ref_pcm,
+            aec: NlmsAec::new(),
+            far_end_buf: Vec::with_capacity(isr_audio::PACKET_SAMPLES),
             sink,
             barge_in,
             asr,
@@ -155,6 +170,7 @@ impl VoiceOrchestrator {
             schedule,
             fast_llm,
             teacher_client,
+            ds_store,
             teacher_worker,
             memory,
             history: Vec::new(),
@@ -182,8 +198,42 @@ impl VoiceOrchestrator {
     pub fn cycle_barge_in(&mut self, app: &mut AppState) {
         let next: BargeInMode = self.barge_in.mode().cycle();
         self.barge_in.set_mode(next);
+        self.aec.reset();
         app.barge_in_mode = next;
         app.status_toast = Some(format!("Barge-in: {}", next.label()));
+    }
+
+    pub fn set_selected_turn_override(&mut self, train_worthy: bool, app: &mut AppState) {
+        if let Some(turn_id) = app.apply_human_override(train_worthy) {
+            self.teacher_worker
+                .submit_human_override(turn_id, train_worthy, None);
+            app.status_toast = Some(
+                if train_worthy {
+                    "Marked turn TRAIN-WORTHY (saved to turns.jsonl)"
+                } else {
+                    "Marked turn SKIP for training (saved to turns.jsonl)"
+                }
+                .into(),
+            );
+        }
+    }
+
+    pub fn export_dataset_now(&self, app: &mut AppState) {
+        let out_dir = self.cfg.data_dir.join("exports");
+        match export_mlx_datasets(&self.ds_store, &out_dir) {
+            Ok(sum) => {
+                app.status_toast = Some(format!(
+                    "Exported SFT {}/{} + DPO {} -> {}",
+                    sum.sft_train_rows,
+                    sum.sft_valid_rows,
+                    sum.dpo_preference_rows,
+                    out_dir.display()
+                ));
+            }
+            Err(e) => {
+                app.last_error = Some(format!("Export failed: {e}"));
+            }
+        }
     }
 
     pub fn cycle_speaker(&mut self, app: &mut AppState, delta: isize) {
@@ -287,10 +337,28 @@ impl VoiceOrchestrator {
                     let assistant_speaking = self.active.is_some()
                         && (self.sink.is_playing()
                             || self.active.as_ref().is_some_and(|a| !a.tts_synth_done));
-                    let ref_rms = self.ref_ring.recent_echo_rms();
+
+                    // Run pure-Rust NLMS AEC against aligned far-end playback PCM when on speakers.
+                    let aec_enabled = matches!(
+                        self.barge_in.mode(),
+                        BargeInMode::Auto | BargeInMode::Strict
+                    );
+                    self.ref_pcm
+                        .pop_aligned(pkt.pcm.len(), &mut self.far_end_buf);
+                    let (clean_pcm, aec_stats): (Vec<i16>, AecStats) =
+                        self.aec
+                            .process_block(&pkt.pcm, &self.far_end_buf, aec_enabled);
+                    app.aec_stats = aec_stats;
+
+                    let raw_ref_rms = self.ref_ring.recent_echo_rms();
+                    let eff_ref_rms = if aec_stats.active && aec_stats.erle_db > 0.0 {
+                        raw_ref_rms * 10.0f32.powf(-aec_stats.erle_db.min(24.0) / 20.0)
+                    } else {
+                        raw_ref_rms
+                    };
                     let (sig, btel) =
                         self.barge_in
-                            .process_packet(&pkt.pcm, ref_rms, assistant_speaking);
+                            .process_packet(&clean_pcm, eff_ref_rms, assistant_speaking);
                     app.barge_telemetry = btel;
 
                     match sig {
@@ -313,11 +381,12 @@ impl VoiceOrchestrator {
 
                     // Only feed JSR live ASR when listening (not during playback unless ducked).
                     if !assistant_speaking && !self.capture.is_muted() {
-                        self.feed_asr_pcm(&pkt.pcm, app);
+                        self.feed_asr_pcm(&clean_pcm, app);
                     } else if app.state == TurnState::SoftDucking {
                         // Optional echo-filtered confirmation during SoftDuck:
                         if let Some(asr) = self.asr.as_mut() {
-                            if let Ok(evs) = asr.push_pcm(&pkt.pcm, || Uuid::new_v4().to_string()) {
+                            if let Ok(evs) = asr.push_pcm(&clean_pcm, || Uuid::new_v4().to_string())
+                            {
                                 let spoken_win = self
                                     .active
                                     .as_ref()
@@ -435,6 +504,7 @@ impl VoiceOrchestrator {
 
         app.turns.push(DisplayTurn {
             turn_id: turn_id.clone(),
+            user_live: user_text.clone(),
             user_text: user_text.clone(),
             user_refined: false,
             assistant_spoken: String::new(),
@@ -446,6 +516,7 @@ impl VoiceOrchestrator {
                 ..Default::default()
             },
             teacher_review: None,
+            human_override: None,
         });
 
         self.active = Some(ActiveTurn {

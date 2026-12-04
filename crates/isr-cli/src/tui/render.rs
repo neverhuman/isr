@@ -119,11 +119,14 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         )));
     }
 
-    for turn in &app.turns {
+    let inspected_idx = app.inspected_index();
+    for (idx, turn) in app.turns.iter().enumerate() {
+        let is_selected = app.selected_turn.is_some() && inspected_idx == Some(idx);
+        let marker = if is_selected { "▸" } else { " " };
         // User line
         let mut user_spans = vec![
             Span::styled(
-                "YOU  ",
+                format!("{marker}YOU "),
                 Style::default().fg(p.user).add_modifier(Modifier::BOLD),
             ),
             Span::styled(&turn.user_text, Style::default().fg(p.fg)),
@@ -136,7 +139,7 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         // Assistant line (spoken highlighted, unspoken dimmed if interrupted)
         let mut asst_spans = vec![
             Span::styled(
-                "ISR  ",
+                format!("{marker}ISR "),
                 Style::default()
                     .fg(p.assistant)
                     .add_modifier(Modifier::BOLD),
@@ -178,6 +181,14 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
                     if rev.train_worthy { "✎ train" } else { "" }
                 ),
                 Style::default().fg(p.teacher),
+            ));
+        }
+        if let Some(ov) = turn.human_override {
+            meta_spans.push(Span::styled(
+                if ov { "  [✓ TRAIN]" } else { "  [✗ SKIP]" },
+                Style::default()
+                    .fg(if ov { p.user } else { p.danger })
+                    .add_modifier(Modifier::BOLD),
             ));
         }
         lines.push(Line::from(meta_spans));
@@ -290,7 +301,7 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         .style(Style::default().fg(p.assistant));
     f.render_widget(tts_spark, chunks[1]);
 
-    // 3. VAD & Echo-ratio bar
+    // 3. VAD & NLMS AEC bar
     let vad_pct = (app.barge_telemetry.vad_prob.clamp(0.0, 1.0) * 100.0) as u16;
     let gauge_color = if app.barge_telemetry.soft_ducking {
         p.warn
@@ -299,14 +310,25 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     } else {
         p.dim
     };
+    let aec_tag = if app.aec_stats.active {
+        format!(
+            "AEC {:.1}dB @{:.0}ms{}",
+            app.aec_stats.erle_db,
+            app.aec_stats.delay_ms,
+            if app.aec_stats.double_talk {
+                " DTD"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "AEC idle".to_owned()
+    };
     let vad_gauge = Gauge::default()
         .block(
             Block::default()
                 .title(Span::styled(
-                    format!(
-                        " VAD {:3}% │ Mic {:.2} vs Ref {:.2} ",
-                        vad_pct, app.barge_telemetry.mic_rms, app.barge_telemetry.ref_rms
-                    ),
+                    format!(" VAD {:3}% │ {} ", vad_pct, aec_tag),
                     Style::default().fg(p.accent),
                 ))
                 .borders(Borders::ALL)
@@ -317,15 +339,43 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         .percent(vad_pct);
     f.render_widget(vad_gauge, chunks[2]);
 
-    // 4. Async Teacher QA & Dataset Counter
+    // 4. Async Teacher QA & Interactive Dataset Curation Studio
     let mut t_lines = vec![Line::from(Span::styled(
         format!(
-            "Dataset: {} turns │ {} reviewed │ {} interrupted",
+            "Dataset: {} turns │ {} reviewed │ {} intr",
             app.dataset_turns, app.dataset_reviewed, app.dataset_interrupted
         ),
         Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
     ))];
-    if let Some(rev) = &app.latest_review {
+    let inspected = app.inspected_turn();
+    let review_to_show = inspected
+        .and_then(|t| t.teacher_review.as_ref())
+        .or(app.latest_review.as_ref());
+
+    if let Some(turn) = inspected {
+        if turn.user_refined {
+            t_lines.push(Line::from(vec![
+                Span::styled("ASR Δ: ", Style::default().fg(p.dim)),
+                Span::styled(&turn.user_live, Style::default().fg(p.dim)),
+                Span::styled(" -> ", Style::default().fg(p.accent)),
+                Span::styled(&turn.user_text, Style::default().fg(p.user)),
+            ]));
+        }
+        if let Some(ov) = turn.human_override {
+            t_lines.push(Line::from(Span::styled(
+                if ov {
+                    "Human Override: ✓ ACCEPTED for training"
+                } else {
+                    "Human Override: ✗ SKIPPED from export"
+                },
+                Style::default()
+                    .fg(if ov { p.user } else { p.danger })
+                    .add_modifier(Modifier::BOLD),
+            )));
+        }
+    }
+
+    if let Some(rev) = review_to_show {
         t_lines.push(Line::from(Span::styled(
             format!(
                 "Scores: H:{} N:{} C:{} I:{} ({})",
@@ -347,15 +397,16 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         ]));
     } else {
         t_lines.push(Line::from(Span::styled(
-            "Waiting for first completed turn to generate Teacher QA & SFT/DPO pair...",
+            "Waiting for Teacher QA review (↑↓ inspect, y/n curate, x export)...",
             Style::default().fg(p.dim),
         )));
     }
+    let inspect_title = match (app.selected_turn, app.turns.len()) {
+        (Some(i), n) if n > 0 => format!(" Teacher Studio [Turn {}/{n}] (y/n/x) ", i + 1),
+        _ => " Teacher Studio [Live] (↑↓ y/n/x) ".to_owned(),
+    };
     let teacher_block = Block::default()
-        .title(Span::styled(
-            " Async Teacher QA & Dataset ",
-            Style::default().fg(p.teacher),
-        ))
+        .title(Span::styled(inspect_title, Style::default().fg(p.teacher)))
         .borders(Borders::ALL)
         .border_style(Style::default().fg(p.border))
         .style(Style::default().bg(p.panel));
@@ -443,10 +494,20 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             ),
             Span::styled(" voice  ", Style::default().fg(p.dim)),
             Span::styled(
-                "t",
+                "↑↓",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" inspector  ", Style::default().fg(p.dim)),
+            Span::styled(" turn  ", Style::default().fg(p.dim)),
+            Span::styled(
+                "y/n",
+                Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" curate  ", Style::default().fg(p.dim)),
+            Span::styled(
+                "x",
+                Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" export  ", Style::default().fg(p.dim)),
             Span::styled(
                 "F2",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),

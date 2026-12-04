@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use xsr_audio::SAMPLE_RATE;
 
+use crate::aec::RefPcmRing;
 use crate::barge_in::RefEnergyRing;
 
 pub const WAVEFORM_BINS: usize = 64;
@@ -38,11 +39,12 @@ struct SharedAudioState {
     target_gain_bits: AtomicU32,
     current_gain_bits: AtomicU32,
     ref_ring: Arc<RefEnergyRing>,
+    ref_pcm: Arc<RefPcmRing>,
     waveform: Mutex<VecDeque<f32>>,
 }
 
 impl SharedAudioState {
-    fn new(ref_ring: Arc<RefEnergyRing>) -> Self {
+    fn new(ref_ring: Arc<RefEnergyRing>, ref_pcm: Arc<RefPcmRing>) -> Self {
         let mut wf = VecDeque::with_capacity(WAVEFORM_BINS);
         for _ in 0..WAVEFORM_BINS {
             wf.push_back(0.0);
@@ -57,6 +59,7 @@ impl SharedAudioState {
             target_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             current_gain_bits: AtomicU32::new(1.0f32.to_bits()),
             ref_ring,
+            ref_pcm,
             waveform: Mutex::new(wf),
         }
     }
@@ -92,6 +95,7 @@ impl SharedAudioState {
         }
         let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
         self.ref_ring.push_rms(rms);
+        self.ref_pcm.push_scaled(pcm, gain_applied);
 
         let rms_db = 20.0 * rms.max(1e-4).log10();
         let peak_db = 20.0 * peak.max(1e-4).log10();
@@ -223,8 +227,8 @@ pub struct AudioSink {
 }
 
 impl AudioSink {
-    pub fn open(no_audio: bool, ref_ring: Arc<RefEnergyRing>) -> Self {
-        let state = Arc::new(SharedAudioState::new(ref_ring));
+    pub fn open(no_audio: bool, ref_ring: Arc<RefEnergyRing>, ref_pcm: Arc<RefPcmRing>) -> Self {
+        let state = Arc::new(SharedAudioState::new(ref_ring, ref_pcm));
         let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
 
         if no_audio {
@@ -303,6 +307,7 @@ impl AudioSink {
         let new_gen = self.state.gen_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.state.playing.store(false, Ordering::Release);
         self.state.ref_ring.clear();
+        self.state.ref_pcm.clear();
         let _ = self.tx.send(AudioCmd::Clear);
         new_gen
     }
@@ -375,6 +380,7 @@ fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedA
             AudioCmd::Clear => {
                 state.playing.store(false, Ordering::Relaxed);
                 state.ref_ring.clear();
+                state.ref_pcm.clear();
             }
             AudioCmd::Push { gen, pcm } => {
                 if state.is_stale(gen) {
@@ -656,7 +662,9 @@ fn spawn_macos_cpal(
                         resampler.reset();
                         active_gen = gen;
                     }
-                    // Update waveform visualization ring from 16 kHz PCM
+                    // Update waveform visualization ring & far-end PCM ring from 16 kHz PCM
+                    let cur_g = f32::from_bits(st_feed.current_gain_bits.load(Ordering::Relaxed));
+                    st_feed.ref_pcm.push_scaled(&pcm, cur_g);
                     if let Ok(mut wf) = st_feed.waveform.lock() {
                         for chunk in pcm.chunks(320) {
                             let mut mx = 0.0f32;
@@ -706,7 +714,8 @@ mod tests {
     #[test]
     fn audio_sink_stop_bumps_generation() {
         let ring = Arc::new(RefEnergyRing::new());
-        let sink = AudioSink::open(true, ring);
+        let pcm_ring = Arc::new(RefPcmRing::new());
+        let sink = AudioSink::open(true, ring, pcm_ring);
         let g1 = sink.begin_turn();
         let g2 = sink.stop();
         assert!(g2 > g1);

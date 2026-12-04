@@ -81,6 +81,11 @@ enum WorkerJob {
         asr_words: Vec<AsrWordInfo>,
         commit_ms: f64,
     },
+    HumanOverride {
+        turn_id: String,
+        train_worthy: bool,
+        edited_ideal_response: Option<String>,
+    },
 }
 
 pub struct TeacherWorker {
@@ -114,6 +119,17 @@ impl TeacherWorker {
                             commit_ms,
                         });
                         commit_cache.insert(turn_id, (asr_commit, asr_words, commit_ms));
+                    }
+                    WorkerJob::HumanOverride {
+                        turn_id,
+                        train_worthy,
+                        edited_ideal_response,
+                    } => {
+                        let _ = store.append(&DatasetEntry::HumanOverride {
+                            turn_id,
+                            train_worthy,
+                            edited_ideal_response,
+                        });
                     }
                     WorkerJob::Turn(mut turn) => {
                         if let Some((commit_text, words, ms)) = commit_cache.remove(&turn.turn_id) {
@@ -179,6 +195,19 @@ impl TeacherWorker {
             asr_commit,
             asr_words,
             commit_ms,
+        });
+    }
+
+    pub fn submit_human_override(
+        &self,
+        turn_id: String,
+        train_worthy: bool,
+        edited_ideal_response: Option<String>,
+    ) {
+        let _ = self.tx.try_send(WorkerJob::HumanOverride {
+            turn_id,
+            train_worthy,
+            edited_ideal_response,
         });
     }
 

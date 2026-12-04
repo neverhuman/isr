@@ -43,6 +43,7 @@ pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<Expor
     let mut turns: Vec<TurnRecord> = Vec::new();
     let mut turn_idx: HashMap<String, usize> = HashMap::new();
     let mut reviews: HashMap<String, TeacherReview> = HashMap::new();
+    let mut overrides: HashMap<String, (bool, Option<String>)> = HashMap::new();
 
     for entry in entries {
         match entry {
@@ -66,6 +67,13 @@ pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<Expor
             DatasetEntry::TeacherReview(r) => {
                 reviews.insert(r.turn_id.clone(), *r);
             }
+            DatasetEntry::HumanOverride {
+                turn_id,
+                train_worthy,
+                edited_ideal_response,
+            } => {
+                overrides.insert(turn_id, (train_worthy, edited_ideal_response));
+            }
         }
     }
 
@@ -85,23 +93,33 @@ pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<Expor
         }
         e2e_sum += turn.latencies.e2e_speech_to_audio_ms;
 
-        let Some(rev) = reviews.get(&turn.turn_id) else {
-            continue;
+        let rev = reviews.get(&turn.turn_id);
+        let ov = overrides.get(&turn.turn_id);
+        let train_worthy = match (ov, rev) {
+            (Some((tw, _)), _) => *tw,
+            (None, Some(r)) => r.train_worthy,
+            (None, None) => false,
         };
-        if !rev.train_worthy {
+        if !train_worthy {
             continue;
         }
 
-        // Build clean target assistant turn: either route tag or ideal spoken response.
-        let target_assistant = if let Some(route) = &rev.should_have_routed {
-            let q = route
-                .arguments
-                .get("query")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            format!("[[ROUTE:{}|{}]]", route.name, q)
+        // Build clean target assistant turn: human edit > teacher route > teacher ideal > fast reply.
+        let target_assistant = if let Some((_, Some(edited))) = ov {
+            edited.clone()
+        } else if let Some(r) = rev {
+            if let Some(route) = &r.should_have_routed {
+                let q = route
+                    .arguments
+                    .get("query")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                format!("[[ROUTE:{}|{}]]", route.name, q)
+            } else {
+                r.ideal_response.clone()
+            }
         } else {
-            rev.ideal_response.clone()
+            turn.fast_response_full.clone()
         };
         if target_assistant.trim().is_empty() {
             continue;
@@ -257,6 +275,27 @@ mod tests {
             std::fs::read_to_string(out.join("sft/train.jsonl")).expect("read train.jsonl");
         assert!(train_raw.contains("refined commit transcript 0"));
         assert!(train_raw.contains("Crisp human spoken answer 0."));
+
+        // Human override rejecting turn-0 and editing turn-1 takes precedence on re-export.
+        store
+            .append(&DatasetEntry::HumanOverride {
+                turn_id: "turn-0".into(),
+                train_worthy: false,
+                edited_ideal_response: None,
+            })
+            .expect("append reject override");
+        store
+            .append(&DatasetEntry::HumanOverride {
+                turn_id: "turn-1".into(),
+                train_worthy: true,
+                edited_ideal_response: Some("Human-curated gold spoken reply.".into()),
+            })
+            .expect("append edit override");
+        let summary2 = export_mlx_datasets(&store, &out).expect("re-export");
+        assert_eq!(summary2.sft_train_rows + summary2.sft_valid_rows, 2);
+        let train2 = std::fs::read_to_string(out.join("sft/train.jsonl")).expect("read train2");
+        assert!(!train2.contains("Crisp human spoken answer 0."));
+        assert!(train2.contains("Human-curated gold spoken reply."));
 
         let _ = std::fs::remove_dir_all(&base);
     }

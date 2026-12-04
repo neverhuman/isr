@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# Zero-friction one-command Apple Silicon Mac launcher for ISR:
+# 1. Installs pinned JSR (v4.2.0) & XSR (v1.0.0) INT8 bundles if missing.
+# 2. Starts mlx_lm.server on 127.0.0.1:8080 if not already running (and cleans it up on exit).
+# 3. Launches the full-duplex ISR voice TUI.
+#
+# Usage:
+#   ./ops/launch-mac.sh                 # defaults to Qwen3.5-4B-4bit (preset 4b)
+#   ./ops/launch-mac.sh 2b              # Qwen3.5-2B-4bit
+#   ./ops/launch-mac.sh 1b              # LFM2.5-1.2B-Instruct-4bit
+#   ./ops/launch-mac.sh 4b -- --speaker 12 --barge-in auto
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+PRESET="${1:-4b}"
+if [ $# -ge 1 ]; then
+  shift
+fi
+if [ "${1:-}" = "--" ]; then
+  shift
+fi
+
+PORT="${ISR_FAST_PORT:-8080}"
+HOST="${ISR_FAST_HOST:-127.0.0.1}"
+JSR_DIR="${ISOSYLL_MODEL:-${HOME}/.local/share/isosyll/model}"
+XSR_DIR="${XSR_MODEL:-${HOME}/.local/share/xsr/model}"
+
+if [ ! -f "${JSR_DIR}/arch.json" ] || [ ! -f "${XSR_DIR}/MANIFEST.json" ]; then
+  echo "[isr-mac] Installing pinned JSR & XSR INT8 model bundles..."
+  "${REPO_ROOT}/ops/install-models.sh"
+fi
+
+SERVER_PID=""
+cleanup() {
+  if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
+    echo ""
+    echo "[isr-mac] Stopping managed mlx_lm.server (pid ${SERVER_PID})..."
+    kill "${SERVER_PID}" 2>/dev/null || true
+    wait "${SERVER_PID}" 2>/dev/null || true
+  fi
+}
+trap cleanup EXIT INT TERM
+
+if curl -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+  echo "[isr-mac] Reusing existing OpenAI-compatible server on http://${HOST}:${PORT}/v1"
+else
+  LOG_FILE="${TMPDIR:-/tmp}/isr-mlx-server.log"
+  echo "[isr-mac] Starting mlx_lm.server (preset=${PRESET}) -> log: ${LOG_FILE}"
+  "${REPO_ROOT}/ops/start-fast-llm-mac.sh" "${PRESET}" >"${LOG_FILE}" 2>&1 &
+  SERVER_PID=$!
+
+  echo -n "[isr-mac] Waiting for local fast LLM server"
+  for _ in $(seq 1 90); do
+    if curl -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+      echo " ready!"
+      break
+    fi
+    if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
+      echo ""
+      echo "[isr-mac] mlx_lm.server exited early. Tail of ${LOG_FILE}:" >&2
+      tail -n 30 "${LOG_FILE}" >&2 || true
+      exit 1
+    fi
+    echo -n "."
+    sleep 1
+  done
+fi
+
+ISR_BIN="${REPO_ROOT}/target/release/isr"
+if [ ! -x "${ISR_BIN}" ]; then
+  echo "[isr-mac] Building release binary..."
+  (cd "${REPO_ROOT}" && cargo build --release -p isr-cli)
+fi
+
+exec "${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "http://${HOST}:${PORT}/v1" "$@"

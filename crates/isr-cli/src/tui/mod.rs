@@ -100,6 +100,24 @@ fn run_loop(
                     KeyCode::Char('t') => {
                         app.show_inspector = !app.show_inspector;
                     }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        app.select_prev_turn();
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.select_next_turn();
+                    }
+                    KeyCode::End | KeyCode::Char('g') => {
+                        app.selected_turn = None;
+                    }
+                    KeyCode::Char('y') => {
+                        orch.set_selected_turn_override(true, app);
+                    }
+                    KeyCode::Char('n') => {
+                        orch.set_selected_turn_override(false, app);
+                    }
+                    KeyCode::Char('x') => {
+                        orch.export_dataset_now(app);
+                    }
                     KeyCode::Tab => {
                         orch.cycle_speaker(app, 1);
                     }
@@ -165,8 +183,15 @@ pub fn run_smoke_render() -> Result<(), String> {
             tts_ttfa_ms: 7.8,
             e2e_speech_to_audio_ms: 412.0,
         };
+        app.aec_stats = isr_audio::AecStats {
+            active: true,
+            erle_db: 15.8,
+            delay_ms: 28.0,
+            double_talk: false,
+        };
         app.turns.push(DisplayTurn {
             turn_id: "smoke-1".into(),
+            user_live: "what is the fastest way to get from tokyo to kyoto".into(),
             user_text: "What is the fastest way to get from Tokyo to Kyoto?".into(),
             user_refined: true,
             assistant_spoken: "Take the Nozomi Shinkansen from Tokyo Station, it takes about"
@@ -194,7 +219,9 @@ pub fn run_smoke_render() -> Result<(), String> {
                 memory_updates: vec![],
                 train_worthy: true,
             }),
+            human_override: Some(true),
         });
+        app.selected_turn = Some(0);
         app.latest_review = app.turns[0].teacher_review.clone();
 
         for st in states {
