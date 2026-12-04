@@ -1,0 +1,140 @@
+//! TUI presentation state shared between the voice orchestrator and `ratatui` renderer.
+
+use std::collections::VecDeque;
+
+use isr_audio::{BargeInTelemetry, WAVEFORM_BINS};
+use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState};
+
+use crate::tui::theme::ThemeKind;
+
+#[derive(Debug, Clone)]
+pub struct DisplayTurn {
+    pub turn_id: String,
+    pub user_text: String,
+    pub user_refined: bool,
+    pub assistant_spoken: String,
+    pub assistant_unspoken: String,
+    pub was_interrupted: bool,
+    pub interrupted_at_ms: Option<u64>,
+    pub latencies: LatencyStats,
+    pub teacher_review: Option<TeacherReview>,
+}
+
+pub struct AppState {
+    pub state: TurnState,
+    pub theme: ThemeKind,
+    pub show_inspector: bool,
+    pub input_mode: bool,
+    pub input_buf: String,
+    pub muted: bool,
+    pub barge_in_mode: BargeInMode,
+    pub speaker_id: usize,
+    pub num_speakers: usize,
+
+    pub fast_model_label: String,
+    pub teacher_label: String,
+    pub mic_label: String,
+    pub sink_label: String,
+    pub asr_ready: bool,
+    pub tts_ready: bool,
+
+    pub live_partial: String,
+    pub turns: Vec<DisplayTurn>,
+    pub last_latencies: LatencyStats,
+    pub last_error: Option<String>,
+    pub status_toast: Option<String>,
+
+    // Audio telemetry
+    pub mic_waveform: VecDeque<f32>,
+    pub tts_waveform: Vec<f32>,
+    pub tts_gain: f32,
+    pub barge_telemetry: BargeInTelemetry,
+
+    // Teacher & dataset telemetry
+    pub latest_review: Option<TeacherReview>,
+    pub memory_facts: Vec<String>,
+    pub dataset_turns: usize,
+    pub dataset_reviewed: usize,
+    pub dataset_interrupted: usize,
+}
+
+impl AppState {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        theme: ThemeKind,
+        barge_in_mode: BargeInMode,
+        speaker_id: usize,
+        num_speakers: usize,
+        fast_model_label: String,
+        teacher_label: String,
+        mic_label: String,
+        sink_label: String,
+        asr_ready: bool,
+        tts_ready: bool,
+    ) -> Self {
+        let mut mic_wf = VecDeque::with_capacity(WAVEFORM_BINS);
+        for _ in 0..WAVEFORM_BINS {
+            mic_wf.push_back(0.0);
+        }
+        Self {
+            state: TurnState::Listening,
+            theme,
+            show_inspector: true,
+            input_mode: false,
+            input_buf: String::new(),
+            muted: false,
+            barge_in_mode,
+            speaker_id,
+            num_speakers: num_speakers.max(1),
+            fast_model_label,
+            teacher_label,
+            mic_label,
+            sink_label,
+            asr_ready,
+            tts_ready,
+            live_partial: String::new(),
+            turns: Vec::new(),
+            last_latencies: LatencyStats::default(),
+            last_error: None,
+            status_toast: None,
+            mic_waveform: mic_wf,
+            tts_waveform: vec![0.0; WAVEFORM_BINS],
+            tts_gain: 1.0,
+            barge_telemetry: BargeInTelemetry::default(),
+            latest_review: None,
+            memory_facts: Vec::new(),
+            dataset_turns: 0,
+            dataset_reviewed: 0,
+            dataset_interrupted: 0,
+        }
+    }
+
+    pub fn push_mic_level(&mut self, peak: f32) {
+        if self.mic_waveform.len() >= WAVEFORM_BINS {
+            self.mic_waveform.pop_front();
+        }
+        self.mic_waveform.push_back(peak.clamp(0.0, 1.0));
+    }
+
+    pub fn attach_commit_refinement(&mut self, turn_id: &str, commit_text: String) {
+        if let Some(t) = self.turns.iter_mut().rev().find(|t| t.turn_id == turn_id) {
+            if t.user_text != commit_text {
+                t.user_text = commit_text;
+                t.user_refined = true;
+            }
+        }
+    }
+
+    pub fn attach_teacher_review(&mut self, review: TeacherReview) {
+        self.dataset_reviewed += 1;
+        if let Some(t) = self
+            .turns
+            .iter_mut()
+            .rev()
+            .find(|t| t.turn_id == review.turn_id)
+        {
+            t.teacher_review = Some(review.clone());
+        }
+        self.latest_review = Some(review);
+    }
+}

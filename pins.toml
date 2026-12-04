@@ -1,0 +1,25 @@
+# Pinned source & release model bundle versions for neverhuman/isr.
+# Verified at runtime via `isr verify-pins`.
+
+[schema]
+version = "isr.pins/v1"
+
+[jsr]
+repo = "https://github.com/neverhuman/jsr"
+git_rev = "eedd37be1e6def74a913542a5dc55312266696a2"
+model_release_tag = "v4.2.0"
+default_model_dir = "~/.local/share/isosyll/model"
+
+[xsr]
+repo = "https://github.com/neverhuman/xsr"
+git_rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+model_release_tag = "v1.0.0"
+bundle_asset = "xsr-s-mr-v1.0.0-int8-bundle.tar.gz"
+default_model_dir = "~/.local/share/xsr/model"
+
+[fast_llm]
+default_preset = "qwen3.5-4b"
+qwen3_5_4b = "mlx-community/Qwen3.5-4B-4bit"
+qwen3_5_2b = "mlx-community/Qwen3.5-2B-4bit"
+lfm2_5_1_2b = "mlx-community/LFM2.5-1.2B-Instruct-4bit"
+enable_thinking_fast_path = false

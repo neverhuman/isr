@@ -1,0 +1,76 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/isr-core",
+  "crates/isr-audio",
+  "crates/isr-asr",
+  "crates/isr-llm",
+  "crates/isr-tts",
+  "crates/isr-teacher",
+  "crates/isr-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/neverhuman/isr"
+rust-version = "1.89"
+
+[workspace.dependencies]
+# Pinned upstream pure-Rust ASR (neverhuman/jsr) and TTS (neverhuman/xsr)
+ultra-engine = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2", default-features = false }
+ultra-frontend = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2" }
+xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
+xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
+xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
+xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
+
+# Internal workspace crates
+isr-core = { path = "crates/isr-core" }
+isr-audio = { path = "crates/isr-audio" }
+isr-asr = { path = "crates/isr-asr" }
+isr-llm = { path = "crates/isr-llm" }
+isr-tts = { path = "crates/isr-tts" }
+isr-teacher = { path = "crates/isr-teacher" }
+
+# Shared runtime dependencies
+chrono = { version = "0.4", features = ["serde"] }
+crossbeam-channel = "0.5"
+crossterm = "=0.29.0"
+earshot = "=1.2.2"
+futures-util = "0.3"
+ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rtrb = "=0.3.5"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+toml = "0.8"
+uuid = { version = "1", features = ["v4"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 1
+lto = "thin"
+
+# Keep speech engines fast even in dev builds / cargo test
+[profile.dev.package.ultra-engine]
+opt-level = 2
+[profile.dev.package.ultra-kernels]
+opt-level = 2
+[profile.dev.package.xsr-engine]
+opt-level = 2
+[profile.dev.package.xsr-kernels]
+opt-level = 2

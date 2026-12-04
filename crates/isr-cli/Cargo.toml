@@ -1,0 +1,34 @@
+[package]
+name = "isr-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "isr"
+path = "src/main.rs"
+
+[dependencies]
+chrono.workspace = true
+crossterm.workspace = true
+isr-asr.workspace = true
+isr-audio.workspace = true
+isr-core.workspace = true
+isr-llm.workspace = true
+isr-teacher.workspace = true
+isr-tts.workspace = true
+ratatui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+ultra-frontend.workspace = true
+uuid.workspace = true
+xsr-audio.workspace = true
+xsr-core.workspace = true
+xsr-engine.workspace = true
+
+[lints]
+workspace = true

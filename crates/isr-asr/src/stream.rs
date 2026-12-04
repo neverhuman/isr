@@ -1,0 +1,346 @@
+//! Fast conversational streaming ASR over JSR's `CommitPassSession` + async background commit pass.
+
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use crossbeam_channel::{bounded, Receiver, Sender};
+use isr_core::AsrWordInfo;
+use ultra_engine::commit::{
+    run_commit_pcm_traced_words, CommitConfig, CommitLmConfig, CommitPassSession, CommitSnapshot,
+    DEFAULT_MAX_PCM_SAMPLES, DEFAULT_SAMPLE_RATE,
+};
+use ultra_engine::{Engine, Isa, LmConfig, Model, NgramLm, Precision, Workspace};
+
+use crate::model::AsrModelDir;
+
+const SAMPLES_PER_ENC_FRAME: u64 = 640;
+const PREROLL_MS: usize = 300;
+const LIVE_CHUNK: usize = 4;
+const LIVE_BEAM: usize = 12;
+const LIVE_BEAM_MARGIN: f32 = 4.0;
+const LIVE_BLANK_PENALTY: f32 = 0.24;
+const LIVE_LM_WEIGHT: f32 = 0.70;
+const LIVE_LODR_WEIGHT: f32 = 0.50;
+const STREAM_COMMIT_CHUNK: usize = 16;
+const COMMIT_BEAM: usize = 16;
+const TAIL_PAD_MS: usize = 320;
+const LM_SCALE: f32 = 0.80;
+const LODR_SCALE: f32 = 0.60;
+
+#[derive(Debug, Clone)]
+pub struct CommitRefinement {
+    pub turn_id: String,
+    pub commit_text: String,
+    pub words: Vec<AsrWordInfo>,
+    pub latency_ms: f64,
+}
+
+#[derive(Debug, Clone)]
+pub enum AsrEvent {
+    /// Provisional live hypothesis updated (~160 ms cadence).
+    Partial { text: String, live_ms: f64 },
+    /// Conversational endpoint reached — fires immediately with live text (0 ms wait for commit!).
+    FastEndpoint {
+        turn_id: String,
+        live_text: String,
+        live_ms: f64,
+    },
+}
+
+struct CommitJob {
+    turn_id: String,
+    snapshot: CommitSnapshot,
+}
+
+pub struct AsrStreamer {
+    sess: CommitPassSession,
+    hangover_samples: u64,
+    preroll_keep: usize,
+    last_tokens_len: usize,
+    last_enc_frames: usize,
+    last_hyp: String,
+    speech_armed: bool,
+    trailing_blank: u64,
+    commit_tx: Option<Sender<CommitJob>>,
+    commit_rx: Receiver<CommitRefinement>,
+    refiner_handle: Option<JoinHandle<()>>,
+}
+
+impl AsrStreamer {
+    pub fn load(model_dir: &AsrModelDir, threads: usize, hangover_ms: u32) -> Result<Self, String> {
+        let model =
+            Arc::new(Model::load(&model_dir.root, true).map_err(|e| {
+                format!("failed to load JSR model {}: {e}", model_dir.root.display())
+            })?);
+        if model.int8_prepared.is_none() {
+            return Err(format!(
+                "JSR bundle {} has no weights.int8.safetensors (INT8 bundle required)",
+                model_dir.root.display()
+            ));
+        }
+
+        let mut live = Engine::new(Arc::clone(&model), Isa::detect(), Precision::Int8)
+            .map_err(|e| e.to_string())?
+            .with_gemm_threads(threads.max(1))
+            .with_max_chunks(1)
+            .with_beam(LIVE_BEAM)
+            .with_beam_max_symbols(1)
+            .with_beam_margin(LIVE_BEAM_MARGIN)
+            .with_kv_int8(false)
+            .with_endpoint_reset(0, 0)
+            .with_live_only(false)
+            .with_tail_pad_samples(0)
+            .with_chunk(LIVE_CHUNK)
+            .map_err(|e| e.to_string())?;
+
+        if let Some(lm_path) = &model_dir.live_lm {
+            let lm = Arc::new(
+                NgramLm::load(lm_path)
+                    .map_err(|e| format!("failed to load live LM {}: {e}", lm_path.display()))?,
+            );
+            live = live
+                .with_lm(
+                    lm,
+                    LmConfig {
+                        lm_weight: LIVE_LM_WEIGHT,
+                        lodr_weight: LIVE_LODR_WEIGHT,
+                        blank_penalty: LIVE_BLANK_PENALTY,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+        }
+
+        let cfg = CommitConfig {
+            commit_chunk: STREAM_COMMIT_CHUNK,
+            tail_pad_samples: TAIL_PAD_MS * DEFAULT_SAMPLE_RATE / 1000,
+            max_pcm_samples: DEFAULT_MAX_PCM_SAMPLES,
+            beam_size: COMMIT_BEAM,
+            ctc_weight: 0.0,
+            mbr_enabled: false,
+            mbr_temp: 1.0,
+            rms_norm: true,
+        };
+
+        let mut sess = CommitPassSession::with_stream_id(live, cfg, "isr", "isr-jsr-v5")
+            .map_err(|e| e.to_string())?;
+
+        if let Some(final_lm_path) = &model_dir.final_lm {
+            let clm =
+                CommitLmConfig::from_file(final_lm_path, COMMIT_BEAM, LM_SCALE, LODR_SCALE, 0.0, 1)
+                    .map_err(|e| {
+                        format!("failed to load commit LM {}: {e}", final_lm_path.display())
+                    })?;
+            sess = sess.with_commit_lm(Some(clm)).map_err(|e| e.to_string())?;
+        }
+        sess.set_token_confidence(true);
+
+        // Background commit refiner thread (completely off the real-time voice path).
+        let refiner_engine = sess.commit_engine().clone().with_gemm_threads(1);
+        let (job_tx, job_rx) = bounded::<CommitJob>(16);
+        let (res_tx, res_rx) = bounded::<CommitRefinement>(16);
+        let refiner_handle = thread::spawn(move || {
+            let mut ws = Workspace::default();
+            while let Ok(job) = job_rx.recv() {
+                if job.snapshot.pcm_truncated || job.snapshot.pcm.is_empty() {
+                    continue;
+                }
+                let t0 = Instant::now();
+                if let Ok((committed, _trace, words)) = run_commit_pcm_traced_words(
+                    &refiner_engine,
+                    cfg,
+                    &job.snapshot.provisional,
+                    &job.snapshot.pcm,
+                    &mut ws,
+                    true,
+                ) {
+                    let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let text = committed.trim().to_owned();
+                    if !text.is_empty() {
+                        let word_infos = words
+                            .into_iter()
+                            .map(|w| AsrWordInfo {
+                                word: w.word,
+                                confidence: w.confidence,
+                            })
+                            .collect();
+                        let _ = res_tx.try_send(CommitRefinement {
+                            turn_id: job.turn_id,
+                            commit_text: text,
+                            words: word_infos,
+                            latency_ms,
+                        });
+                    }
+                }
+            }
+        });
+
+        let preroll = (PREROLL_MS * DEFAULT_SAMPLE_RATE).div_ceil(1000);
+        let clamped_ms = u64::from(hangover_ms.clamp(180, 1_500));
+        Ok(Self {
+            sess,
+            hangover_samples: (clamped_ms * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000),
+            preroll_keep: (preroll + 8 * SAMPLES_PER_ENC_FRAME as usize).min(cfg.max_pcm_samples),
+            last_tokens_len: 0,
+            last_enc_frames: 0,
+            last_hyp: String::new(),
+            speech_armed: false,
+            trailing_blank: 0,
+            commit_tx: Some(job_tx),
+            commit_rx: res_rx,
+            refiner_handle: Some(refiner_handle),
+        })
+    }
+
+    pub fn set_hangover_ms(&mut self, ms: u32) {
+        let clamped = u64::from(ms.clamp(180, 1_500));
+        self.hangover_samples = (clamped * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000);
+    }
+
+    pub fn reset_active(&mut self) {
+        self.sess.reset_segment();
+        self.reset_tracking();
+    }
+
+    fn reset_tracking(&mut self) {
+        self.last_tokens_len = 0;
+        self.last_enc_frames = 0;
+        self.speech_armed = false;
+        self.trailing_blank = 0;
+        self.last_hyp.clear();
+    }
+
+    pub fn poll_commit_refinement(&self) -> Option<CommitRefinement> {
+        self.commit_rx.try_recv().ok()
+    }
+
+    /// Feed 16 kHz mono PCM16 packets and emit live partials / fast conversational endpoints.
+    pub fn push_pcm<F>(&mut self, pcm: &[i16], mut next_turn_id: F) -> Result<Vec<AsrEvent>, String>
+    where
+        F: FnMut() -> String,
+    {
+        let mut out = Vec::new();
+        let t0 = Instant::now();
+        let steps = self.sess.accept_i16_live(pcm).map_err(|e| e.to_string())?;
+        let live_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        if steps == 0 {
+            return Ok(out);
+        }
+
+        let (cur_tok, cur_frames, _, _) = self.sess.live_progress();
+        let delta_frames = cur_frames.saturating_sub(self.last_enc_frames);
+        self.last_enc_frames = cur_frames;
+        let prog = self.sess.last_decode_progress();
+
+        if prog.has_activity() || cur_tok != self.last_tokens_len {
+            self.last_tokens_len = cur_tok;
+            self.speech_armed = true;
+            self.trailing_blank = 0;
+            let hyp = self.sess.provisional_text();
+            if hyp != self.last_hyp {
+                self.last_hyp.clone_from(&hyp);
+                if !hyp.trim().is_empty() {
+                    out.push(AsrEvent::Partial { text: hyp, live_ms });
+                }
+            }
+        } else if self.speech_armed && delta_frames > 0 {
+            self.trailing_blank += delta_frames as u64 * SAMPLES_PER_ENC_FRAME;
+            if self.trailing_blank >= self.hangover_samples {
+                if let Some(ev) = self.fire_endpoint(next_turn_id(), live_ms)? {
+                    out.push(ev);
+                }
+            }
+        } else if !self.speech_armed {
+            let reset_live = cur_frames >= 100; // >= 4s silence
+            self.sess.trim_idle_pcm(self.preroll_keep, reset_live);
+            if reset_live {
+                self.last_tokens_len = 0;
+                self.last_enc_frames = 0;
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// Flush any open speech segment (e.g. at EOF of WAV file or manual end-of-turn).
+    pub fn flush<F>(&mut self, mut next_turn_id: F) -> Result<Option<AsrEvent>, String>
+    where
+        F: FnMut() -> String,
+    {
+        let (s0, s1) = self.sess.segment_sample_range();
+        if s1 > s0 && (self.speech_armed || !self.last_hyp.trim().is_empty()) {
+            self.fire_endpoint(next_turn_id(), 0.0)
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn fire_endpoint(&mut self, turn_id: String, live_ms: f64) -> Result<Option<AsrEvent>, String> {
+        let snapshot = self
+            .sess
+            .take_commit_snapshot()
+            .map_err(|e| e.to_string())?;
+        self.reset_tracking();
+        let live_text = snapshot.provisional.trim().to_owned();
+        if live_text.is_empty() {
+            return Ok(None);
+        }
+        if let Some(tx) = &self.commit_tx {
+            let _ = tx.try_send(CommitJob {
+                turn_id: turn_id.clone(),
+                snapshot,
+            });
+        }
+        Ok(Some(AsrEvent::FastEndpoint {
+            turn_id,
+            live_text,
+            live_ms,
+        }))
+    }
+}
+
+impl Drop for AsrStreamer {
+    fn drop(&mut self) {
+        self.commit_tx.take();
+        if let Some(h) = self.refiner_handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+/// Checks if a short candidate transcript captured during `SoftDuck` is mostly echo from the
+/// assistant's currently spoken window.
+pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
+    let norm = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .filter(|w| !w.is_empty())
+            .map(|w| w.to_ascii_lowercase())
+            .collect()
+    };
+    let cand = norm(candidate);
+    if cand.is_empty() {
+        return true;
+    }
+    let ref_words = norm(spoken_window);
+    if ref_words.is_empty() {
+        return false;
+    }
+    let matched = cand.iter().filter(|w| ref_words.contains(w)).count();
+    (matched as f32 / cand.len() as f32) >= 0.70
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_overlap_rejects_self_bleed_and_accepts_interruption() {
+        let spoken = "The weather in San Francisco today is sunny and around sixty eight degrees.";
+        assert!(is_echo_overlap("san francisco today is sunny", spoken));
+        assert!(!is_echo_overlap(
+            "wait stop tell me about New York instead",
+            spoken
+        ));
+        assert!(!is_echo_overlap("hold on", spoken));
+    }
+}

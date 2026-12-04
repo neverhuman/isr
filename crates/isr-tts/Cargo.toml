@@ -1,0 +1,18 @@
+[package]
+name = "isr-tts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+crossbeam-channel.workspace = true
+isr-audio.workspace = true
+isr-core.workspace = true
+xsr-audio.workspace = true
+xsr-core.workspace = true
+xsr-engine.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,177 @@
+//! `isr` CLI: Full-duplex voice assistant TUI pinning `neverhuman/jsr` (ASR) and
+//! `neverhuman/xsr` (TTS), with ultra-fast local reasoning and async Teacher dataset curation.
+
+mod bench;
+mod doctor;
+mod orchestrator;
+mod tui;
+
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+use isr_core::config::{discover_jsr_model_dir, discover_xsr_model_dir, resolve_fast_model_preset};
+use isr_core::{BargeInMode, FastBackend, IsrConfig, TeacherProvider};
+use isr_teacher::{export_mlx_datasets, DatasetStore};
+
+use crate::tui::theme::ThemeKind;
+
+fn usage() {
+    eprintln!(
+        "isr — full-duplex pure-Rust voice TUI (pinned JSR ASR + Fast Local LLM + XSR TTS + Async Teacher)\n\n\
+         Commands:\n  \
+           isr tui            [OPTIONS]   Launch interactive full-duplex voice TUI\n  \
+           isr doctor         [OPTIONS]   Check models, audio devices, fast LLM TTFT & teacher config\n  \
+           isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
+           isr export-dataset [--out DIR] Export turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
+           isr verify-pins    [--pins F]  Verify pins.toml against compiled JSR/XSR SHAs & bundles\n\n\
+         Common Options:\n  \
+           --jsr-model DIR                JSR/Isosyll INT8 bundle directory\n  \
+           --xsr-model DIR                XSR INT8 bundle directory\n  \
+           --data-dir DIR                 Data/memory/dataset dir (default ~/.local/share/isr)\n  \
+           --fast-backend MODE            openai-compat | mock (default openai-compat)\n  \
+           --fast-url URL                 Fast LLM OpenAI-compatible base URL (default http://127.0.0.1:8080/v1)\n  \
+           --fast-model MODEL             Model ID or preset: 4b | 2b | 1b (default 4b = Qwen3.5-4B-4bit)\n  \
+           --enable-thinking              Turn thinking ON for fast path (default: false)\n  \
+           --teacher-provider NAME        openai | anthropic | gemini | mock | disabled\n  \
+           --teacher-model MODEL          Large reasoning model name for async QA\n  \
+           --teacher-url URL              Optional custom base URL for teacher provider\n  \
+           --barge-in MODE                auto | headphones | strict | ptt (default auto)\n  \
+           --hangover-ms N                Endpointing silence hangover ms (default 320)\n  \
+           --speaker N                    XSR voice index 0..2337 (default 0)\n  \
+           --dur-scale F                  Speaking speed scale (default 1.0)\n  \
+           --theme NAME                   obsidian | ember | phosphor | nord\n  \
+           --wav FILE                     Replay 16 kHz WAV instead of live microphone\n  \
+           --no-audio                     Headless/visual mode (no mic/speaker I/O)\n  \
+           --smoke-render                 Render all themes/states to TestBackend and exit"
+    );
+}
+
+fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
+    let get_opt = |flag: &str| -> Option<String> {
+        rest.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let has_flag = |flag: &str| -> bool { rest.iter().any(|a| a == flag) };
+
+    let mut cfg = IsrConfig::default();
+
+    if let Some(p) = get_opt("--jsr-model") {
+        cfg.jsr_model_dir = discover_jsr_model_dir(Some(PathBuf::from(p).as_path()));
+    }
+    if let Some(p) = get_opt("--xsr-model") {
+        cfg.xsr_model_dir = discover_xsr_model_dir(Some(PathBuf::from(p).as_path()));
+    }
+    if let Some(p) = get_opt("--data-dir") {
+        cfg.data_dir = PathBuf::from(p);
+    }
+    if let Some(d) = get_opt("--device") {
+        cfg.mic_device = Some(d);
+    }
+    if let Some(w) = get_opt("--wav") {
+        cfg.wav_input = Some(PathBuf::from(w));
+    }
+    if has_flag("--no-audio") {
+        cfg.no_audio = true;
+    }
+    if let Some(t) = get_opt("--asr-threads") {
+        cfg.asr_threads = t.parse().map_err(|e| format!("--asr-threads: {e}"))?;
+    }
+    if let Some(h) = get_opt("--hangover-ms") {
+        cfg.hangover_ms = h.parse().map_err(|e| format!("--hangover-ms: {e}"))?;
+    }
+    if let Some(b) = get_opt("--barge-in") {
+        cfg.barge_in_mode = BargeInMode::parse(&b)?;
+    }
+    if let Some(s) = get_opt("--speaker") {
+        cfg.speaker_id = s.parse().map_err(|e| format!("--speaker: {e}"))?;
+    }
+    if let Some(d) = get_opt("--dur-scale") {
+        cfg.dur_scale = d.parse().map_err(|e| format!("--dur-scale: {e}"))?;
+    }
+    if let Some(cs) = get_opt("--chunk-schedule") {
+        cfg.chunk_schedule = cs;
+    }
+    if let Some(fb) = get_opt("--fast-backend") {
+        cfg.fast_backend = FastBackend::parse(&fb)?;
+    }
+    if let Some(u) = get_opt("--fast-url") {
+        cfg.fast_url = u;
+    }
+    if let Some(m) = get_opt("--fast-model") {
+        cfg.fast_model = resolve_fast_model_preset(&m);
+    }
+    if has_flag("--enable-thinking") {
+        cfg.enable_thinking = true;
+    }
+    if let Some(tp) = get_opt("--teacher-provider") {
+        cfg.teacher_provider = TeacherProvider::parse(&tp)?;
+    }
+    if let Some(tm) = get_opt("--teacher-model") {
+        cfg.teacher_model = tm;
+    }
+    if let Some(tu) = get_opt("--teacher-url") {
+        cfg.teacher_url = Some(tu);
+    }
+    Ok(cfg)
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match run().await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("error: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        usage();
+        return Ok(());
+    }
+    let cmd = args[0].as_str();
+    let rest = &args[1..];
+    let get_opt = |flag: &str| -> Option<String> {
+        rest.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+    };
+    let has_flag = |flag: &str| -> bool { rest.iter().any(|a| a == flag) };
+
+    if has_flag("-h") || has_flag("--help") {
+        usage();
+        return Ok(());
+    }
+
+    let cfg = parse_common_config(rest)?;
+
+    match cmd {
+        "tui" => {
+            let theme = ThemeKind::parse(&get_opt("--theme").unwrap_or_else(|| "obsidian".into()))?;
+            let smoke_render = has_flag("--smoke-render");
+            tui::run_tui(cfg, theme, smoke_render)
+        }
+        "doctor" => doctor::run_doctor(&cfg).await,
+        "verify-pins" => {
+            let pins_path = PathBuf::from(get_opt("--pins").unwrap_or_else(|| "pins.toml".into()));
+            doctor::run_verify_pins(&pins_path, &cfg)
+        }
+        "export-dataset" => {
+            let out_dir = PathBuf::from(get_opt("--out").unwrap_or_else(|| "exports".into()));
+            let store = DatasetStore::open(&cfg.data_dir)?;
+            let summary = export_mlx_datasets(&store, &out_dir)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).unwrap_or_default()
+            );
+            Ok(())
+        }
+        "bench" => {
+            let wav = PathBuf::from(get_opt("--wav").ok_or("--wav FILE is required for bench")?);
+            let out_wav = get_opt("--out-wav").map(PathBuf::from);
+            let export_dir = get_opt("--export-dir").map(PathBuf::from);
+            bench::run_bench(cfg, &wav, out_wav.as_deref(), export_dir.as_deref()).await
+        }
+        other => Err(format!("unknown command '{other}' (run `isr --help`)")),
+    }
+}
