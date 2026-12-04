@@ -19,6 +19,7 @@ isr-core.workspace = true
 isr-llm.workspace = true
 isr-teacher.workspace = true
 isr-tts.workspace = true
+libc.workspace = true
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true

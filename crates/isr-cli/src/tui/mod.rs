@@ -1,11 +1,14 @@
-//! Interactive terminal event loop and headless `--smoke-render` verification.
+//! Interactive power-aware terminal event loop (4 Hz Dormant / 35 Hz Active) and headless
+//! `--smoke-render` verification across all themes, states, and Zen/Studio layouts.
 
 pub mod app;
+pub mod canvas;
+pub mod fx;
 pub mod render;
 pub mod theme;
 
 use std::io;
-use std::time::Duration;
+use std::time::Instant;
 
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use crossterm::execute;
@@ -17,7 +20,9 @@ use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::Terminal;
 
 use crate::orchestrator::VoiceOrchestrator;
+use crate::power::PowerSnapshot;
 use crate::tui::app::{AppState, DisplayTurn};
+use crate::tui::fx::AdaptiveCadence;
 use crate::tui::theme::ThemeKind;
 
 pub fn run_tui(cfg: IsrConfig, initial_theme: ThemeKind, smoke_render: bool) -> Result<(), String> {
@@ -47,18 +52,30 @@ fn run_loop(
     orch: &mut VoiceOrchestrator,
     app: &mut AppState,
 ) -> Result<(), String> {
+    let mut last_frame = Instant::now();
     loop {
         orch.tick(app);
+        let dt_s = last_frame.elapsed().as_secs_f32();
+        last_frame = Instant::now();
+        app.step_fx(dt_s);
+
         terminal
             .draw(|f| render::draw(f, app))
             .map_err(|e| e.to_string())?;
 
-        if event::poll(Duration::from_millis(18)).map_err(|e| e.to_string())? {
+        // Power-aware cadence: 4 Hz (250 ms) in Dormant sleep vs 35 Hz (28 ms) while active!
+        let (poll_dur, _fps) = AdaptiveCadence::poll_interval(app.state, app.input_mode);
+        if event::poll(poll_dur).map_err(|e| e.to_string())? {
             if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if key.modifiers.contains(KeyModifiers::CONTROL)
-                    && matches!(key.code, KeyCode::Char('q') | KeyCode::Char('c'))
-                {
-                    break;
+                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                    match key.code {
+                        KeyCode::Char('q') | KeyCode::Char('c') => break,
+                        KeyCode::Char('n') => {
+                            orch.new_session(app);
+                            continue;
+                        }
+                        _ => {}
+                    }
                 }
 
                 if app.input_mode {
@@ -90,6 +107,32 @@ fn run_loop(
                     KeyCode::Char('i') => {
                         app.input_mode = true;
                         app.input_buf.clear();
+                    }
+                    KeyCode::Char('z') => {
+                        app.zen_mode = !app.zen_mode;
+                        app.status_toast = Some(
+                            if app.zen_mode {
+                                "JARVIS Zen layout"
+                            } else {
+                                "Studio Inspector layout"
+                            }
+                            .into(),
+                        );
+                    }
+                    KeyCode::Char('s') => {
+                        orch.toggle_sleep_gate(app);
+                    }
+                    KeyCode::Char('w') => {
+                        orch.toggle_wake_word(app);
+                    }
+                    KeyCode::Char('c') => {
+                        orch.toggle_chimes(app);
+                    }
+                    KeyCode::Char('[') => {
+                        orch.adjust_speed(-0.10, app);
+                    }
+                    KeyCode::Char(']') => {
+                        orch.adjust_speed(0.10, app);
                     }
                     KeyCode::Char('m') => {
                         orch.toggle_mute(app);
@@ -136,7 +179,7 @@ fn run_loop(
     Ok(())
 }
 
-/// Render all 4 themes across all conversation states via headless `TestBackend`.
+/// Render all 4 themes × 7 states (including `Dormant`) × 2 layouts (Zen + Studio) via `TestBackend`.
 pub fn run_smoke_render() -> Result<(), String> {
     let themes = [
         ThemeKind::Obsidian,
@@ -145,6 +188,7 @@ pub fn run_smoke_render() -> Result<(), String> {
         ThemeKind::Nord,
     ];
     let states = [
+        TurnState::Dormant,
         TurnState::Listening,
         TurnState::Thinking,
         TurnState::Speaking,
@@ -152,6 +196,7 @@ pub fn run_smoke_render() -> Result<(), String> {
         TurnState::Interrupted,
         TurnState::Muted,
     ];
+    let layouts = [false, true];
 
     for theme in themes {
         let mut app = AppState::new(
@@ -174,6 +219,13 @@ pub fn run_smoke_render() -> Result<(), String> {
         app.dataset_turns = 12;
         app.dataset_reviewed = 11;
         app.dataset_interrupted = 3;
+        app.power = PowerSnapshot {
+            cpu_pct: 0.4,
+            rss_mb: 168.0,
+            sleep_duty_pct: 88.5,
+            current_fps: 4,
+            wake_count: 7,
+        };
         app.last_latencies = LatencyStats {
             asr_live_ms: 5.2,
             asr_commit_ms: Some(38.0),
@@ -185,8 +237,8 @@ pub fn run_smoke_render() -> Result<(), String> {
         };
         app.aec_stats = isr_audio::AecStats {
             active: true,
-            erle_db: 15.8,
-            delay_ms: 28.0,
+            erle_db: 20.7,
+            delay_ms: 30.5,
             double_talk: false,
         };
         app.turns.push(DisplayTurn {
@@ -220,23 +272,32 @@ pub fn run_smoke_render() -> Result<(), String> {
                 train_worthy: true,
             }),
             human_override: Some(true),
+            tool_badge: Some("memory saved".into()),
         });
         app.selected_turn = Some(0);
         app.latest_review = app.turns[0].teacher_review.clone();
+        app.push_mic_level(0.55);
+        app.tts_waveform = vec![0.2, 0.65, 0.9, 0.4, 0.3];
+        app.step_fx(0.03);
 
-        for st in states {
-            app.state = st;
-            let backend = TestBackend::new(128, 36);
-            let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
-            terminal
-                .draw(|f| render::draw(f, &app))
-                .map_err(|e| e.to_string())?;
+        for zen in layouts {
+            app.zen_mode = zen;
+            for st in states {
+                app.state = st;
+                let backend = TestBackend::new(132, 38);
+                let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
+                terminal
+                    .draw(|f| render::draw(f, &app))
+                    .map_err(|e| e.to_string())?;
+            }
         }
     }
     println!(
-        "OK: rendered {} themes x {} states cleanly via TestBackend",
+        "OK: rendered {} themes x {} states x {} layouts ({} frames) cleanly via TestBackend",
         themes.len(),
-        states.len()
+        states.len(),
+        layouts.len(),
+        themes.len() * states.len() * layouts.len()
     );
     Ok(())
 }

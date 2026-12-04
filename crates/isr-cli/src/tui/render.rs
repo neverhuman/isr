@@ -1,40 +1,50 @@
-//! Pure-Rust `ratatui` renderer for the `isr` full-duplex voice assistant studio.
+//! Pure-Rust JARVIS-grade `ratatui` renderer with high-res Unicode Braille Arc Core orb,
+//! dual-channel phosphor oscilloscope, low-power HUD, and Zen vs Studio layouts.
 
 use isr_core::TurnState;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Sparkline, Wrap};
+use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::tui::app::AppState;
+use crate::tui::canvas::{render_braille_scope, render_jarvis_orb};
 use crate::tui::theme::Palette;
 
 pub fn draw(f: &mut Frame<'_>, app: &AppState) {
     let p = app.theme.palette();
     let area = f.area();
 
-    // Fill background cleanly
     f.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
 
     let root = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3), // Header + latency strip
-            Constraint::Min(10),   // Main workspace
+            Constraint::Length(3), // Power + Latency HUD header
+            Constraint::Min(12),   // Hero workspace
             Constraint::Length(3), // Input / hotkey footer
         ])
         .split(area);
 
     render_header(f, root[0], app, p);
 
-    if app.show_inspector && area.width >= 96 {
+    if app.zen_mode && area.width >= 76 {
+        // JARVIS Zen Mode: Hero Arc Core left + spacious live Conversation right
         let body = Layout::default()
             .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(63), Constraint::Percentage(37)])
+            .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+            .split(root[1]);
+        render_zen_presence(f, body[0], app, p);
+        render_conversation(f, body[1], app, p);
+    } else if app.show_inspector && area.width >= 96 {
+        // Studio Mode: Conversation left + Arc Core / Braille Scopes / AEC / Teacher Studio right
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(59), Constraint::Percentage(41)])
             .split(root[1]);
         render_conversation(f, body[0], app, p);
-        render_inspector(f, body[1], app, p);
+        render_studio_inspector(f, body[1], app, p);
     } else {
         render_conversation(f, root[1], app, p);
     }
@@ -44,6 +54,7 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
 
 fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let (badge_color, icon) = match app.state {
+        TurnState::Dormant => (p.dim, "☾"),
         TurnState::Listening => (p.user, "●"),
         TurnState::Thinking => (p.accent, "⚡"),
         TurnState::Speaking => (p.assistant, "▶"),
@@ -54,6 +65,13 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     };
 
     let lat = &app.last_latencies;
+    let pw = &app.power;
+    let wake_pill = match (&app.wake_word, app.wake_window_remaining_s) {
+        (Some(w), Some(rem)) => format!("Wake:{w}({rem}s)"),
+        (Some(w), None) => format!("Wake:{w}"),
+        (None, _) => "Direct".to_owned(),
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" {icon} {} ", app.state.badge()),
@@ -64,28 +82,40 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         ),
         Span::raw("  "),
         Span::styled(
-            "ISR",
+            "ISR·JARVIS",
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         ),
         Span::styled(
             format!(
-                "  JSR:{}  LLM:{}  XSR:{}  Teacher:{}",
+                "  JSR:{} │ {} │ {} │ {}",
                 if app.asr_ready { "INT8" } else { "OFF" },
                 short_model(&app.fast_model_label),
                 if app.tts_ready {
-                    format!("spk#{}", app.speaker_id)
+                    format!(
+                        "XSR#{}/{:.1}x",
+                        app.speaker_id,
+                        1.0 / app.dur_scale.max(0.5)
+                    )
                 } else {
-                    "OFF".to_owned()
+                    "XSR:OFF".to_owned()
                 },
-                app.teacher_label
+                wake_pill,
             ),
             Style::default().fg(p.fg),
         ),
         Span::raw("   "),
         Span::styled(
             format!(
-                "ASR {:.0}ms │ TTFT {:.0}ms │ TTFA {:.0}ms │ E2E {:.0}ms",
-                lat.asr_live_ms, lat.llm_ttft_ms, lat.tts_ttfa_ms, lat.e2e_speech_to_audio_ms
+                "Sleep {:2.0}% · CPU {:.1}% · {:.0}MB · {}Hz",
+                pw.sleep_duty_pct, pw.cpu_pct, pw.rss_mb, pw.current_fps
+            ),
+            Style::default().fg(p.user),
+        ),
+        Span::raw("   "),
+        Span::styled(
+            format!(
+                "TTFT {:.0}ms │ TTFA {:.0}ms │ E2E {:.0}ms",
+                lat.llm_ttft_ms, lat.tts_ttfa_ms, lat.e2e_speech_to_audio_ms
             ),
             Style::default().fg(p.teacher),
         ),
@@ -98,6 +128,132 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     f.render_widget(Paragraph::new(line).block(block), area);
 }
 
+fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Min(10),   // Large animated Arc Core orb
+            Constraint::Length(5), // Live Braille voice ribbon
+            Constraint::Length(6), // Clean status + power readout
+        ])
+        .split(area);
+
+    // 1. Hero Arc Core Orb
+    let orb_cols = sections[0].width.saturating_sub(2) as usize;
+    let orb_rows = sections[0].height.saturating_sub(2) as usize;
+    let orb_lines = render_jarvis_orb(
+        orb_cols,
+        orb_rows,
+        app.state,
+        app.phase_s,
+        app.mic_spring.value,
+        app.tts_spring.value,
+        p,
+    );
+    let orb_block = Block::default()
+        .title(Span::styled(
+            format!(
+                " Arc Core │ {} ",
+                if app.sleep_gate_enabled {
+                    "Sentinel-0 Low-Power"
+                } else {
+                    "Always-Hot"
+                }
+            ),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(Paragraph::new(orb_lines).block(orb_block), sections[0]);
+
+    // 2. Active Braille Voice Ribbon (switches smoothly between Mic and XSR!)
+    let scope_cols = sections[1].width.saturating_sub(2) as usize;
+    let scope_rows = sections[1].height.saturating_sub(2) as usize;
+    let (scope_lines, scope_title, scope_color) =
+        if app.state == TurnState::Speaking || app.state == TurnState::SoftDucking {
+            (
+                render_braille_scope(
+                    scope_cols,
+                    scope_rows,
+                    &app.tts_waveform,
+                    &app.tts_trail,
+                    p.assistant,
+                    p.border,
+                ),
+                format!(" XSR Voice Stream │ Gain {:3.0}% ", app.tts_gain * 100.0),
+                p.assistant,
+            )
+        } else {
+            let mic_vec: Vec<f32> = app.mic_waveform.iter().copied().collect();
+            (
+                render_braille_scope(
+                    scope_cols,
+                    scope_rows,
+                    &mic_vec,
+                    &app.mic_trail,
+                    p.user,
+                    p.border,
+                ),
+                format!(" Mic Ribbon │ {} ", app.barge_in_mode.label()),
+                p.user,
+            )
+        };
+    let scope_block = Block::default()
+        .title(Span::styled(scope_title, Style::default().fg(scope_color)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(Paragraph::new(scope_lines).block(scope_block), sections[1]);
+
+    // 3. Compact Power / AEC / Dataset summary
+    let aec_str = if app.aec_stats.active {
+        format!(
+            "NLMS AEC {:.1} dB (@{:.0} ms{})",
+            app.aec_stats.erle_db,
+            app.aec_stats.delay_ms,
+            if app.aec_stats.double_talk {
+                ", DTD"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "NLMS AEC standby".to_owned()
+    };
+    let info_lines = vec![
+        Line::from(Span::styled(
+            state_caption(app.state),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Sleep {:2.0}% · Wakes {} · CPU {:.1}% · {:.0} MB",
+                app.power.sleep_duty_pct, app.power.wake_count, app.power.cpu_pct, app.power.rss_mb
+            ),
+            Style::default().fg(p.user),
+        )),
+        Line::from(Span::styled(aec_str, Style::default().fg(p.fg))),
+        Line::from(Span::styled(
+            format!(
+                "Teacher: {} turns ({} reviewed) · Press 'z' for Studio",
+                app.dataset_turns, app.dataset_reviewed
+            ),
+            Style::default().fg(p.teacher),
+        )),
+    ];
+    let info_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(info_lines)
+            .alignment(Alignment::Center)
+            .block(info_block),
+        sections[2],
+    );
+}
+
 fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let mut lines: Vec<Line<'_>> = Vec::new();
 
@@ -105,16 +261,20 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         lines.push(Line::from(""));
         lines.push(Line::from(vec![
             Span::styled(
-                "  Ready for full-duplex conversation. ",
+                "  JARVIS online. ",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(
-                "Speak naturally — or press 'i' to type a prompt.",
+                if app.state == TurnState::Dormant {
+                    "Low-power Sentinel-0 sleep active — speak anytime to wake instantly."
+                } else {
+                    "Speak naturally — or press 'i' to type a prompt."
+                },
                 Style::default().fg(p.dim),
             ),
         ]));
         lines.push(Line::from(Span::styled(
-            "  Interrupt anytime while the assistant is speaking; 2-stage barge-in ducks in ~60ms and cuts cleanly in ~140ms.",
+            "  Interrupt mid-sentence anytime: NLMS AEC + 2-stage barge-in ducks smoothly and preserves every word.",
             Style::default().fg(p.dim),
         )));
     }
@@ -123,7 +283,7 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     for (idx, turn) in app.turns.iter().enumerate() {
         let is_selected = app.selected_turn.is_some() && inspected_idx == Some(idx);
         let marker = if is_selected { "▸" } else { " " };
-        // User line
+
         let mut user_spans = vec![
             Span::styled(
                 format!("{marker}YOU "),
@@ -136,7 +296,6 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         }
         lines.push(Line::from(user_spans));
 
-        // Assistant line (spoken highlighted, unspoken dimmed if interrupted)
         let mut asst_spans = vec![
             Span::styled(
                 format!("{marker}ISR "),
@@ -154,6 +313,12 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
                     .add_modifier(Modifier::CROSSED_OUT),
             ));
         }
+        if let Some(badge) = &turn.tool_badge {
+            asst_spans.push(Span::styled(
+                format!("  [⚡ {badge}]"),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ));
+        }
         if turn.was_interrupted {
             let ms = turn.interrupted_at_ms.unwrap_or(0);
             asst_spans.push(Span::styled(
@@ -163,7 +328,6 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         }
         lines.push(Line::from(asst_spans));
 
-        // Compact telemetry + teacher badge line
         let mut meta_spans = vec![Span::styled(
             format!(
                 "     TTFT {:.0}ms · TTFA {:.0}ms · E2E {:.0}ms",
@@ -195,7 +359,6 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         lines.push(Line::from(""));
     }
 
-    // Live streaming ASR partial at bottom
     if !app.live_partial.is_empty() {
         lines.push(Line::from(vec![
             Span::styled(
@@ -221,8 +384,13 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     let scroll_y = lines.len().saturating_sub(inner_height) as u16;
 
     let title = format!(
-        " Conversation │ Barge-In: {} │ Mic: {} ",
+        " Conversation │ {} │ {} │ {} ",
         app.barge_in_mode.label(),
+        if app.chimes_enabled {
+            "Chimes:ON"
+        } else {
+            "Chimes:OFF"
+        },
         app.mic_label
     );
     let block = Block::default()
@@ -238,68 +406,82 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     f.render_widget(para, area);
 }
 
-fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(5), // Mic waveform
-            Constraint::Length(5), // TTS waveform
-            Constraint::Length(3), // VAD / Echo gauge
-            Constraint::Min(7),    // Teacher QA & Dataset
-            Constraint::Length(6), // Active Memory
+            Constraint::Length(9), // Animated Braille JARVIS Arc Core
+            Constraint::Length(5), // Braille Dual Oscilloscope (Mic + XSR)
+            Constraint::Length(3), // VAD + NLMS AEC gauge
+            Constraint::Min(7),    // Interactive Teacher Curation Studio
+            Constraint::Length(5), // Active Memory
         ])
         .split(area);
 
-    // 1. Mic waveform
-    let mic_data: Vec<u64> = app
-        .mic_waveform
-        .iter()
-        .map(|&v| (v.clamp(0.0, 1.0) * 100.0) as u64)
-        .collect();
-    let mic_spark = Sparkline::default()
-        .block(
-            Block::default()
-                .title(Span::styled(
-                    format!(
-                        " Mic Input {} ",
-                        if app.muted { "(MUTED)" } else { "(LIVE)" }
-                    ),
-                    Style::default().fg(p.user),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(p.border))
-                .style(Style::default().bg(p.panel)),
-        )
-        .data(&mic_data)
-        .max(100)
-        .style(Style::default().fg(p.user));
-    f.render_widget(mic_spark, chunks[0]);
+    // 1. Compact Hero Arc Core Orb
+    let orb_cols = chunks[0].width.saturating_sub(2) as usize;
+    let orb_rows = chunks[0].height.saturating_sub(2) as usize;
+    let orb_lines = render_jarvis_orb(
+        orb_cols,
+        orb_rows,
+        app.state,
+        app.phase_s,
+        app.mic_spring.value,
+        app.tts_spring.value,
+        p,
+    );
+    let orb_block = Block::default()
+        .title(Span::styled(
+            format!(" Arc Core │ {} ", state_caption(app.state)),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(Paragraph::new(orb_lines).block(orb_block), chunks[0]);
 
-    // 2. TTS waveform
-    let tts_data: Vec<u64> = app
-        .tts_waveform
-        .iter()
-        .map(|&v| (v.clamp(0.0, 1.0) * 100.0) as u64)
-        .collect();
-    let tts_spark = Sparkline::default()
-        .block(
-            Block::default()
-                .title(Span::styled(
-                    format!(
-                        " XSR Output │ Gain {:3.0}% │ {} ",
-                        app.tts_gain * 100.0,
-                        app.sink_label
-                    ),
-                    Style::default().fg(p.assistant),
-                ))
-                .borders(Borders::ALL)
-                .border_style(Style::default().fg(p.border))
-                .style(Style::default().bg(p.panel)),
-        )
-        .data(&tts_data)
-        .max(100)
-        .style(Style::default().fg(p.assistant));
-    f.render_widget(tts_spark, chunks[1]);
+    // 2. Dual-channel High-Res Braille Oscilloscope (side-by-side Mic + XSR)
+    let scopes = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+        .split(chunks[1]);
+
+    let mic_vec: Vec<f32> = app.mic_waveform.iter().copied().collect();
+    let mic_scope = render_braille_scope(
+        scopes[0].width.saturating_sub(2) as usize,
+        scopes[0].height.saturating_sub(2) as usize,
+        &mic_vec,
+        &app.mic_trail,
+        p.user,
+        p.border,
+    );
+    let mic_block = Block::default()
+        .title(Span::styled(
+            format!(" Mic {} ", if app.muted { "(MUTE)" } else { "" }),
+            Style::default().fg(p.user),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(Paragraph::new(mic_scope).block(mic_block), scopes[0]);
+
+    let tts_scope = render_braille_scope(
+        scopes[1].width.saturating_sub(2) as usize,
+        scopes[1].height.saturating_sub(2) as usize,
+        &app.tts_waveform,
+        &app.tts_trail,
+        p.assistant,
+        p.border,
+    );
+    let tts_block = Block::default()
+        .title(Span::styled(
+            format!(" XSR {:3.0}% ({}) ", app.tts_gain * 100.0, app.sink_label),
+            Style::default().fg(p.assistant),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(Paragraph::new(tts_scope).block(tts_block), scopes[1]);
 
     // 3. VAD & NLMS AEC bar
     let vad_pct = (app.barge_telemetry.vad_prob.clamp(0.0, 1.0) * 100.0) as u16;
@@ -402,8 +584,12 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         )));
     }
     let inspect_title = match (app.selected_turn, app.turns.len()) {
-        (Some(i), n) if n > 0 => format!(" Teacher Studio [Turn {}/{n}] (y/n/x) ", i + 1),
-        _ => " Teacher Studio [Live] (↑↓ y/n/x) ".to_owned(),
+        (Some(i), n) if n > 0 => format!(
+            " Teacher ({}) [Turn {}/{n}] (y/n/x) ",
+            app.teacher_label,
+            i + 1
+        ),
+        _ => format!(" Teacher ({}) [Live] (↑↓ y/n/x) ", app.teacher_label),
     };
     let teacher_block = Block::default()
         .title(Span::styled(inspect_title, Style::default().fg(p.teacher)))
@@ -427,7 +613,7 @@ fn render_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         app.memory_facts
             .iter()
             .rev()
-            .take(4)
+            .take(3)
             .map(|f| Line::from(Span::styled(format!("• {f}"), Style::default().fg(p.fg))))
             .collect()
     };
@@ -472,50 +658,55 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
                 " Space",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" interrupt  ", Style::default().fg(p.dim)),
+            Span::styled(" cut ", Style::default().fg(p.dim)),
+            Span::styled(
+                "z",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if app.zen_mode { " studio " } else { " zen " },
+                Style::default().fg(p.dim),
+            ),
+            Span::styled(
+                "s",
+                Style::default().fg(p.user).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" sleep ", Style::default().fg(p.dim)),
+            Span::styled(
+                "w",
+                Style::default().fg(p.user).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" wake ", Style::default().fg(p.dim)),
+            Span::styled(
+                "c",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" chime ", Style::default().fg(p.dim)),
             Span::styled(
                 "i",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" type  ", Style::default().fg(p.dim)),
+            Span::styled(" type ", Style::default().fg(p.dim)),
             Span::styled(
                 "m",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" mute  ", Style::default().fg(p.dim)),
+            Span::styled(" mute ", Style::default().fg(p.dim)),
             Span::styled(
-                "e",
+                "[/]",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" barge-in  ", Style::default().fg(p.dim)),
+            Span::styled(" spd ", Style::default().fg(p.dim)),
             Span::styled(
-                "Tab",
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" voice  ", Style::default().fg(p.dim)),
-            Span::styled(
-                "↑↓",
-                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" turn  ", Style::default().fg(p.dim)),
-            Span::styled(
-                "y/n",
+                "↑↓ y/n x",
                 Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(" curate  ", Style::default().fg(p.dim)),
-            Span::styled(
-                "x",
-                Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(" export  ", Style::default().fg(p.dim)),
+            Span::styled(" curate ", Style::default().fg(p.dim)),
             Span::styled(
                 "F2",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
-            Span::styled(
-                format!(" {}  ", app.theme.name()),
-                Style::default().fg(p.dim),
-            ),
+            Span::styled(" theme ", Style::default().fg(p.dim)),
             Span::styled(
                 "Ctrl+Q",
                 Style::default().fg(p.danger).add_modifier(Modifier::BOLD),
@@ -530,6 +721,19 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         .border_style(Style::default().fg(if app.input_mode { p.accent } else { p.border }))
         .style(Style::default().bg(p.panel));
     f.render_widget(Paragraph::new(content).block(block), area);
+}
+
+fn state_caption(state: TurnState) -> &'static str {
+    match state {
+        TurnState::Dormant => "Sentinel-0 Sleep · 0% ASR Compute",
+        TurnState::Listening => "Listening · JSR INT8 Streaming",
+        TurnState::Thinking => "Reasoning · Fast No-Think Path",
+        TurnState::Speaking => "Speaking · XSR Dual-Stream INT8",
+        TurnState::SoftDucking => "Voice Detected · Ducking Playback",
+        TurnState::Interrupted => "Barge-In · Pre-Roll Preserved",
+        TurnState::Muted => "Microphone Muted",
+        TurnState::Idle => "Standby",
+    }
 }
 
 fn short_model(m: &str) -> &str {

@@ -2,12 +2,12 @@
 //! Fast LLM streaming, XSR dual-streaming TTS, Local Memory, and Async Teacher QA.
 
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use isr_asr::{is_echo_overlap, AsrEvent, AsrModelDir, AsrStreamer};
 use isr_audio::{
-    AecStats, AudioCapture, AudioSink, BargeInDetector, BargeInSignal, NlmsAec, RefEnergyRing,
-    RefPcmRing, SAMPLE_RATE,
+    synthesize_chime, AecStats, AudioCapture, AudioSink, BargeInDetector, BargeInSignal, ChimeKind,
+    NlmsAec, RefEnergyRing, RefPcmRing, SleepEvent, SleepGate, SleepState, SAMPLE_RATE,
 };
 use isr_core::{
     BargeInMode, ChatMessage, ChatRole, IsrConfig, LatencyStats, RoutedTool, TurnRecord, TurnState,
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 use xsr_engine::ChunkSchedule;
 
+use crate::power::PowerMonitor;
 use crate::tui::app::{AppState, DisplayTurn};
 
 type EscalationSlot = (String, u64, mpsc::Receiver<Result<String, String>>);
@@ -53,6 +54,9 @@ pub struct VoiceOrchestrator {
     ref_ring: Arc<RefEnergyRing>,
     ref_pcm: Arc<RefPcmRing>,
     aec: NlmsAec,
+    sleep_gate: SleepGate,
+    power: PowerMonitor,
+    wake_window_until: Option<Instant>,
     far_end_buf: Vec<i16>,
     sink: Arc<AudioSink>,
     barge_in: BargeInDetector,
@@ -153,7 +157,20 @@ impl VoiceOrchestrator {
             asr.is_some(),
             tts.is_some(),
         );
+        let sleep_gate = SleepGate::new(
+            cfg.sleep_gate_enabled && cfg.wav_input.is_none(),
+            cfg.sleep_after_ms,
+        );
+        let power = PowerMonitor::new();
         app.memory_facts = memory.all_facts().iter().map(|f| f.fact.clone()).collect();
+        app.zen_mode = cfg.zen_mode;
+        app.sleep_gate_enabled = sleep_gate.is_enabled();
+        app.wake_word = cfg.wake_word.clone();
+        app.chimes_enabled = cfg.chimes_enabled;
+        app.dur_scale = cfg.dur_scale;
+        if sleep_gate.state() == SleepState::Dormant {
+            app.state = TurnState::Dormant;
+        }
 
         let orch = Self {
             cfg,
@@ -162,6 +179,9 @@ impl VoiceOrchestrator {
             ref_ring,
             ref_pcm,
             aec: NlmsAec::new(),
+            sleep_gate,
+            power,
+            wake_window_until: None,
             far_end_buf: Vec::with_capacity(isr_audio::PACKET_SAMPLES),
             sink,
             barge_in,
@@ -244,6 +264,79 @@ impl VoiceOrchestrator {
         app.status_toast = Some(format!("Voice speaker #{next}"));
     }
 
+    pub fn toggle_sleep_gate(&mut self, app: &mut AppState) {
+        let next = !self.sleep_gate.is_enabled();
+        self.sleep_gate.set_enabled(next);
+        app.sleep_gate_enabled = next;
+        if !next && app.state == TurnState::Dormant {
+            app.state = TurnState::Listening;
+        }
+        app.status_toast = Some(
+            if next {
+                "Low-Power Sleep Gate: AUTO (Sentinel-0)"
+            } else {
+                "Low-Power Sleep Gate: ALWAYS-HOT"
+            }
+            .into(),
+        );
+    }
+
+    pub fn toggle_wake_word(&mut self, app: &mut AppState) {
+        if self.cfg.wake_word.is_some() {
+            self.cfg.wake_word = None;
+            self.wake_window_until = None;
+            app.wake_word = None;
+            app.wake_window_remaining_s = None;
+            app.status_toast = Some("Wake-word guard OFF (direct mode)".into());
+        } else {
+            self.cfg.wake_word = Some("jarvis".to_owned());
+            app.wake_word = Some("jarvis".to_owned());
+            app.status_toast = Some("Wake-word guard ON: say 'Jarvis'".into());
+        }
+    }
+
+    pub fn toggle_chimes(&mut self, app: &mut AppState) {
+        self.cfg.chimes_enabled = !self.cfg.chimes_enabled;
+        app.chimes_enabled = self.cfg.chimes_enabled;
+        if self.cfg.chimes_enabled {
+            self.play_chime(ChimeKind::Wake);
+        }
+        app.status_toast = Some(
+            if self.cfg.chimes_enabled {
+                "JARVIS tactile chimes ON"
+            } else {
+                "JARVIS tactile chimes OFF"
+            }
+            .into(),
+        );
+    }
+
+    pub fn adjust_speed(&mut self, delta: f32, app: &mut AppState) {
+        // Lower dur_scale speaks faster in XSR duration predictor; expose intuitive speed multiplier.
+        let cur_speed = (1.0 / self.cfg.dur_scale.max(0.5)).clamp(0.70, 1.50);
+        let new_speed = (cur_speed + delta).clamp(0.75, 1.45);
+        self.cfg.dur_scale = (1.0 / new_speed).clamp(0.68, 1.35);
+        app.dur_scale = self.cfg.dur_scale;
+        app.status_toast = Some(format!("Speaking speed: {:.2}x", new_speed));
+    }
+
+    pub fn new_session(&mut self, app: &mut AppState) {
+        self.trigger_manual_interrupt(app);
+        self.history.clear();
+        self.session_id = Uuid::new_v4().to_string();
+        app.turns.clear();
+        app.selected_turn = None;
+        app.live_partial.clear();
+        app.status_toast = Some("Started fresh session (memory & dataset preserved)".into());
+    }
+
+    fn play_chime(&self, kind: ChimeKind) {
+        if self.cfg.chimes_enabled && !self.cfg.no_audio && !self.sink.is_playing() {
+            let gen = self.sink.current_gen();
+            self.sink.push_pcm(gen, synthesize_chime(kind));
+        }
+    }
+
     pub fn trigger_manual_interrupt(&mut self, app: &mut AppState) {
         if self.active.is_some() || self.sink.is_playing() {
             let preroll = self.barge_in.trigger_hard_interrupt();
@@ -320,10 +413,20 @@ impl VoiceOrchestrator {
             }
         }
 
-        // 7. Refresh audio playback telemetry for TUI sparkline
+        // 7. Refresh audio playback telemetry & OS PowerMonitor snapshot
         let sink_tel = self.sink.telemetry();
         app.tts_waveform = sink_tel.waveform;
         app.tts_gain = sink_tel.gain;
+        app.wake_window_remaining_s = self.wake_window_until.and_then(|until| {
+            let now = Instant::now();
+            (until > now).then(|| (until - now).as_secs().max(1) as u32)
+        });
+        let (_dur, fps) = crate::tui::fx::AdaptiveCadence::poll_interval(app.state, app.input_mode);
+        app.power = self.power.maybe_sample(
+            self.sleep_gate.sleep_duty_pct(),
+            fps,
+            self.sleep_gate.wake_count(),
+        );
     }
 
     fn poll_audio_and_asr(&mut self, app: &mut AppState) {
@@ -379,9 +482,40 @@ impl VoiceOrchestrator {
                         BargeInSignal::None => {}
                     }
 
-                    // Only feed JSR live ASR when listening (not during playback unless ducked).
+                    // Only feed JSR live ASR when listening (and awake via low-power Sentinel-0 SleepGate!).
                     if !assistant_speaking && !self.capture.is_muted() {
-                        self.feed_asr_pcm(&clean_pcm, app);
+                        let hold_awake = self.active.is_some()
+                            || !app.live_partial.is_empty()
+                            || self.wake_window_until.is_some_and(|u| u > Instant::now());
+                        match self.sleep_gate.process_packet(&clean_pcm, hold_awake) {
+                            SleepEvent::StayDormant => {
+                                if !app.muted && self.active.is_none() {
+                                    app.state = TurnState::Dormant;
+                                }
+                            }
+                            SleepEvent::Wake { preroll_pcm } => {
+                                self.play_chime(ChimeKind::Wake);
+                                app.state = TurnState::Listening;
+                                for chunk in preroll_pcm.chunks(isr_audio::PACKET_SAMPLES) {
+                                    self.feed_asr_pcm(chunk, app);
+                                }
+                            }
+                            SleepEvent::StayActive => {
+                                if app.state == TurnState::Dormant {
+                                    app.state = TurnState::Listening;
+                                }
+                                self.feed_asr_pcm(&clean_pcm, app);
+                            }
+                            SleepEvent::EnterSleep => {
+                                if let Some(asr) = self.asr.as_mut() {
+                                    asr.reset_active();
+                                }
+                                app.live_partial.clear();
+                                if !app.muted && self.active.is_none() {
+                                    app.state = TurnState::Dormant;
+                                }
+                            }
+                        }
                     } else if app.state == TurnState::SoftDucking {
                         // Optional echo-filtered confirmation during SoftDuck:
                         if let Some(asr) = self.asr.as_mut() {
@@ -461,7 +595,34 @@ impl VoiceOrchestrator {
                     live_ms,
                 } => {
                     app.live_partial.clear();
-                    self.start_fast_turn(turn_id, live_text, live_ms, app);
+                    // Apply optional Wake-Word Guard when outside the active conversation window.
+                    let query = if let Some(ww) = &self.cfg.wake_word {
+                        let window_open =
+                            self.wake_window_until.is_some_and(|u| u > Instant::now());
+                        if let Some(stripped) = match_wake_word(&live_text, ww) {
+                            self.wake_window_until = Some(
+                                Instant::now()
+                                    + Duration::from_secs(u64::from(self.cfg.wake_window_s)),
+                            );
+                            if stripped.is_empty() {
+                                "Yes, I am here.".to_owned()
+                            } else {
+                                stripped
+                            }
+                        } else if window_open {
+                            self.wake_window_until = Some(
+                                Instant::now()
+                                    + Duration::from_secs(u64::from(self.cfg.wake_window_s)),
+                            );
+                            live_text
+                        } else {
+                            app.status_toast = Some(format!("Ignored room speech (say '{ww}')"));
+                            continue;
+                        }
+                    } else {
+                        live_text
+                    };
+                    self.start_fast_turn(turn_id, query, live_ms, app);
                 }
             }
         }
@@ -517,6 +678,7 @@ impl VoiceOrchestrator {
             },
             teacher_review: None,
             human_override: None,
+            tool_badge: None,
         });
 
         self.active = Some(ActiveTurn {
@@ -562,9 +724,59 @@ impl VoiceOrchestrator {
                     }
                 }
                 StreamDelta::Route(tool) => {
-                    if tool.name == "memory_save" {
-                        if let Some(fact) = tool.arguments.get("query").and_then(|v| v.as_str()) {
-                            if self.memory.add_fact(fact, "fast_router") {
+                    let arg = tool
+                        .arguments
+                        .get("query")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim();
+                    let badge = match tool.name.as_str() {
+                        "get_time" => {
+                            let now_str = chrono::Local::now()
+                                .format("It is %I:%M %p on %A, %B %-d.")
+                                .to_string();
+                            let sep = if act.full_response.is_empty() {
+                                ""
+                            } else {
+                                " "
+                            };
+                            let addition = format!("{sep}{now_str}");
+                            act.full_response.push_str(&addition);
+                            act.alignment.record_text_push(addition.len());
+                            if let Some(tts) = &self.tts {
+                                tts.push_text(act.gen, addition.clone());
+                            }
+                            if let Some(dt) = app.turns.last_mut() {
+                                if dt.turn_id == act.turn_id {
+                                    dt.assistant_spoken.push_str(&addition);
+                                }
+                            }
+                            "get_time".to_owned()
+                        }
+                        "set_speed" => {
+                            let delta = if arg.eq_ignore_ascii_case("faster") {
+                                0.14
+                            } else if arg.eq_ignore_ascii_case("slower") {
+                                -0.14
+                            } else {
+                                0.0
+                            };
+                            if delta != 0.0 {
+                                let cur = (1.0 / self.cfg.dur_scale.max(0.5)).clamp(0.70, 1.50);
+                                let next = (cur + delta).clamp(0.75, 1.45);
+                                self.cfg.dur_scale = (1.0 / next).clamp(0.68, 1.35);
+                                app.dur_scale = self.cfg.dur_scale;
+                            }
+                            format!("speed:{arg}")
+                        }
+                        "set_voice" => {
+                            let n = app.num_speakers.max(1);
+                            self.cfg.speaker_id = (self.cfg.speaker_id + 1) % n;
+                            app.speaker_id = self.cfg.speaker_id;
+                            format!("voice:#{}", self.cfg.speaker_id)
+                        }
+                        "memory_save" => {
+                            if !arg.is_empty() && self.memory.add_fact(arg, "fast_router") {
                                 app.memory_facts = self
                                     .memory
                                     .all_facts()
@@ -572,15 +784,23 @@ impl VoiceOrchestrator {
                                     .map(|f| f.fact.clone())
                                     .collect();
                             }
+                            "memory saved".to_owned()
                         }
-                    } else if tool.name == "escalate_deep" && self.teacher_client.is_enabled() {
-                        let q = tool
-                            .arguments
-                            .get("query")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&act.asr_live)
-                            .to_owned();
-                        route_to_escalate = Some((act.turn_id.clone(), act.gen, q));
+                        "escalate_deep" if self.teacher_client.is_enabled() => {
+                            let q = if arg.is_empty() {
+                                act.asr_live.clone()
+                            } else {
+                                arg.to_owned()
+                            };
+                            route_to_escalate = Some((act.turn_id.clone(), act.gen, q));
+                            "deep think".to_owned()
+                        }
+                        other => other.to_owned(),
+                    };
+                    if let Some(dt) = app.turns.last_mut() {
+                        if dt.turn_id == act.turn_id {
+                            dt.tool_badge = Some(badge);
+                        }
                     }
                     act.routed_tool = Some(tool);
                 }
@@ -610,6 +830,7 @@ impl VoiceOrchestrator {
         }
 
         if let Some((turn_id, gen, query)) = route_to_escalate {
+            self.play_chime(ChimeKind::Escalate);
             let (tx, rx) = mpsc::channel(1);
             let tc = self.teacher_client.clone();
             let ctx = self
@@ -820,6 +1041,8 @@ impl VoiceOrchestrator {
         }
 
         // Reset ASR and immediately replay preserved pre-roll PCM so zero interrupting words are lost!
+        self.sleep_gate.force_wake();
+        self.play_chime(ChimeKind::Interrupt);
         app.state = TurnState::Interrupted;
         if let Some(asr) = self.asr.as_mut() {
             asr.reset_active();
@@ -832,5 +1055,41 @@ impl VoiceOrchestrator {
         if !app.muted {
             app.state = TurnState::Listening;
         }
+    }
+}
+
+/// Match a wake word (case-insensitive word boundary, e.g. "Hey Jarvis, what time is it?")
+/// and return the stripped command tail if addressed.
+pub fn match_wake_word(utterance: &str, wake_word: &str) -> Option<String> {
+    let ww = wake_word.trim().to_ascii_lowercase();
+    if ww.is_empty() {
+        return Some(utterance.trim().to_owned());
+    }
+    let words: Vec<&str> = utterance.split_whitespace().collect();
+    for (idx, w) in words.iter().enumerate() {
+        let clean = w
+            .trim_matches(|c: char| !c.is_alphanumeric())
+            .to_ascii_lowercase();
+        if clean == ww {
+            let tail = words[idx + 1..].join(" ");
+            return Some(tail.trim().to_owned());
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wake_word_matches_and_strips_prefix() {
+        assert_eq!(
+            match_wake_word("Hey Jarvis, what time is it?", "jarvis"),
+            Some("what time is it?".to_owned())
+        );
+        assert_eq!(match_wake_word("JARVIS", "jarvis"), Some(String::new()));
+        assert_eq!(match_wake_word("talking to someone else", "jarvis"), None);
+        assert_eq!(match_wake_word("jarvisian philosophy", "jarvis"), None);
     }
 }

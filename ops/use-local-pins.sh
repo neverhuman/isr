@@ -23,6 +23,7 @@ CARGO_INCREMENTAL = "0"
 [patch."https://github.com/neverhuman/jsr.git"]
 ultra-engine = { path = "${HOME}/jsr/crates/ultra-engine" }
 ultra-frontend = { path = "${HOME}/jsr/crates/ultra-frontend" }
+ultra-gate = { path = "${HOME}/jsr/crates/ultra-gate" }
 
 [patch."https://github.com/neverhuman/xsr.git"]
 xsr-engine = { path = "${HOME}/xsr/crates/xsr-engine" }

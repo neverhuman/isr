@@ -4,7 +4,9 @@ A single pure-Rust full-duplex voice assistant TUI pinning:
 - **[`neverhuman/jsr`](https://github.com/neverhuman/jsr)** (`eedd37be`): always-on 160 ms streaming INT8 ASR on 1 CPU core (`31.5×` RT) + async commit-pass refinement
 - **[`neverhuman/xsr`](https://github.com/neverhuman/xsr)** (`8835980f`, `v1.0.0`): dual-streaming INT8 TTS (`XsrStream::push_text`, `7.75 ms` TTFA on Apple Silicon / `21.2 ms` on Zen 2)
 - **Ultra-Fast Local Reasoning Model**: OpenAI-compatible SSE streaming (`mlx_lm.server` on Mac or `llama-server`/`vLLM` on Linux) defaulting to **`Qwen3.5-4B-4bit`** with **`enable_thinking: false`** on the fast path, plus presets for `Qwen3.5-2B-4bit` (`2b`) and `LFM2.5-1.2B-Instruct-4bit` (`1b`), compact local memory injection, and fast route/tool interception (`escalate_deep`, `memory_save`).
-- **Natural Open-Speaker Interruptions (Pure-Rust NLMS AEC + 2-Stage Barge-In)**: Delay-aligned 256-tap **Normalized LMS Acoustic Echo Canceller** with Double-Talk Detection (`isr-audio::aec`) subtracts speaker echo before `earshot` neural VAD and JSR ASR -> ~60 ms click-free **Soft Duck** (15% gain) -> ~140 ms **Hard Interrupt** (or instant recovery on brief noise/cough), preserving a 350 ms pre-roll PCM buffer so zero interrupting words are lost and recording the exact **`spoken_prefix`** heard before interruption.
+- **Zero-Compute Low-Power Always-On Sleep Gate (`ultra-gate::Sentinel0`)**: Pure-integer 10 ms wake gate from `neverhuman/jsr` pauses JSR Conformer ASR completely (**0% ASR compute**) after 2.0 s of silence while maintaining a **600 ms pre-roll journal** so first syllables are never clipped on wake. Paired with an **adaptive TUI cadence** (**4 Hz** in `Dormant` sleep vs **35 Hz** active) and a live OS **CPU% / RSS MB / Sleep-duty %** power HUD.
+- **JARVIS Visual Presence & Tactile Feel**: High-resolution Unicode Braille (`2×4` subpixel) animated **Arc Core orb** with critically-damped `Spring` physics (`ω=14 rad/s`), dual-channel 4-frame phosphor oscilloscope, **JARVIS Zen vs Studio** layout toggle (`z`), optional zero-asset synthesized harmonic chimes (`c`), optional **Wake-Word Guard** (`w` / `--wake-word jarvis` with 15 s conversational window), and instant fast-path local tools (`get_time`, `set_speed`, `set_voice`, `memory_save`, `escalate_deep`).
+- **Natural Open-Speaker Interruptions (Pure-Rust NLMS AEC + 2-Stage Barge-In)**: Delay-aligned 256-tap **Normalized LMS Acoustic Echo Canceller** with Double-Talk Detection (`isr-audio::aec`, **20.7 dB ERLE** on simulated room echo) subtracts speaker echo before `earshot` neural VAD and JSR ASR -> ~80 ms click-free **Soft Duck** (15% gain) -> clean **Hard Interrupt** with 350 ms pre-roll preservation and exact **`spoken_prefix`** history.
 - **Async Large-Model Teacher QA & Live Dataset Curation Studio**: After every completed turn (completely off the critical path), sends `{history, asr_live, asr_commit, fast_response, spoken_prefix, interruption_meta}` to a configurable large reasoning model (**Anthropic Claude**, **Google Gemini**, **OpenAI / OpenRouter**) to score, critique, write a more natural/useful ideal spoken reply, update durable memory, and log into `~/.local/share/isr/dataset/turns.jsonl`. Scroll any past turn directly inside the TUI (`↑`/`↓`), override train-worthiness (`y`/`n`), and export **`mlx_lm.lora` SFT and DPO preference JSONL** with one keypress (`x`).
 
 ---
@@ -22,12 +24,17 @@ Or run each step manually:
 ```bash
 ./ops/install-models.sh                 # downloads pinned JSR (v4.2.0) & XSR (v1.0.0) INT8 bundles
 ./ops/start-fast-llm-mac.sh 4b          # Terminal 1: Qwen3.5-4B-4bit (or 2b / 1b)
-cargo run --release -p isr-cli -- tui   # Terminal 2: full-duplex TUI
+cargo run --release -p isr-cli -- tui   # Terminal 2: full-duplex TUI (add --zen for full-focus JARVIS mode)
 ```
 
 ### Interactive TUI Controls
-- **Speak naturally**: Live ASR partials appear in real time; pause (~320 ms) to hear the response stream back via XSR.
+- **Speak naturally**: Sentinel-0 wakes JSR instantaneously from `Dormant` sleep (replaying 600 ms pre-roll); live partials appear in real time and XSR begins speaking in ~8–25 ms.
 - **Interrupt anytime**: Speak over the assistant for automatic NLMS-AEC 2-stage barge-in, or press **`Space` / `Esc`** to cut immediately.
+- **`z`**: Toggle **JARVIS Zen** mode (hero Arc Core + clean subtitles) vs **Studio** mode (dual Braille oscilloscopes + AEC + Teacher Curation Studio).
+- **`s`**: Toggle Low-Power **Sleep Gate** (`AUTO-SLEEP` Sentinel-0 vs `ALWAYS-HOT`).
+- **`w`**: Toggle **Wake-Word Guard** (`Direct` vs `Wake: "Jarvis"` with 15 s active conversation window).
+- **`c`**: Toggle subtle synthesized JARVIS tactile chimes (`ON` / `OFF`).
+- **`[` / `]`**: Adjust XSR speaking speed (`0.75×` – `1.45×`) live.
 - **`i`**: Type a prompt directly (works even in headless SSH sessions with `--no-audio`).
 - **`m`**: Mute / unmute microphone.
 - **`e`**: Cycle barge-in mode (`AUTO-AEC` -> `HEADPHONES` -> `STRICT-AEC` -> `PUSH-TO-TALK`).
@@ -35,8 +42,8 @@ cargo run --release -p isr-cli -- tui   # Terminal 2: full-duplex TUI
 - **`↑` / `↓`** (or **`k` / `j`**): Scroll historical turns in the Teacher Studio inspector (`End`/`g` snaps back to Live).
 - **`y` / `n`**: Human-in-the-loop override — accept (`✓ TRAIN`) or reject (`✗ SKIP`) the selected turn for fine-tuning (persisted to `turns.jsonl`).
 - **`x`**: Export `mlx_lm.lora` SFT + DPO datasets immediately from inside the TUI.
-- **`t`**: Toggle the right-hand Audio, AEC & Teacher Studio pane.
 - **`F2`**: Cycle color themes (`Obsidian`, `Ember`, `Phosphor`, `Nord`).
+- **`Ctrl+N`**: Start a fresh conversation session (keeps memory & dataset).
 - **`Ctrl+Q`**: Quit.
 
 ---

@@ -12,6 +12,7 @@ earshot.workspace = true
 isr-core.workspace = true
 rtrb.workspace = true
 ultra-frontend.workspace = true
+ultra-gate.workspace = true
 xsr-audio.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

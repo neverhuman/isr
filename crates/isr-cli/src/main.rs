@@ -5,6 +5,7 @@ mod bench;
 mod bench_interrupt;
 mod doctor;
 mod orchestrator;
+mod power;
 mod tui;
 
 use std::path::PathBuf;
@@ -39,6 +40,11 @@ fn usage() {
            --teacher-url URL              Optional custom base URL for teacher provider\n  \
            --barge-in MODE                auto | headphones | strict | ptt (default auto)\n  \
            --hangover-ms N                Endpointing silence hangover ms (default 320)\n  \
+           --no-sleep-gate                Disable low-power Sentinel-0 ASR sleep gate\n  \
+           --sleep-after-ms N             Quiet ms before entering Dormant sleep (default 2000)\n  \
+           --wake-word WORD               Optional wake word (e.g. jarvis) + 15s active window\n  \
+           --no-chimes                    Disable subtle synthesized tactile chimes\n  \
+           --zen                          Start in full-focus JARVIS Zen layout\n  \
            --speaker N                    XSR voice index 0..2337 (default 0)\n  \
            --dur-scale F                  Speaking speed scale (default 1.0)\n  \
            --theme NAME                   obsidian | ember | phosphor | nord\n  \
@@ -82,6 +88,22 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     }
     if let Some(b) = get_opt("--barge-in") {
         cfg.barge_in_mode = BargeInMode::parse(&b)?;
+    }
+    if has_flag("--no-sleep-gate") {
+        cfg.sleep_gate_enabled = false;
+    }
+    if let Some(sa) = get_opt("--sleep-after-ms") {
+        cfg.sleep_after_ms = sa.parse().map_err(|e| format!("--sleep-after-ms: {e}"))?;
+    }
+    if let Some(ww) = get_opt("--wake-word") {
+        let clean = ww.trim().to_owned();
+        cfg.wake_word = if clean.is_empty() { None } else { Some(clean) };
+    }
+    if has_flag("--no-chimes") || cfg.no_audio {
+        cfg.chimes_enabled = false;
+    }
+    if has_flag("--zen") {
+        cfg.zen_mode = true;
     }
     if let Some(s) = get_opt("--speaker") {
         cfg.speaker_id = s.parse().map_err(|e| format!("--speaker: {e}"))?;

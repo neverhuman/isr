@@ -1,10 +1,12 @@
-//! TUI presentation state shared between the voice orchestrator and `ratatui` renderer.
+//! TUI presentation state shared between the voice orchestrator, Cinema FX engine, and `ratatui`.
 
 use std::collections::VecDeque;
 
 use isr_audio::{AecStats, BargeInTelemetry, WAVEFORM_BINS};
 use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState};
 
+use crate::power::PowerSnapshot;
+use crate::tui::fx::{Spring, WaveTrail};
 use crate::tui::theme::ThemeKind;
 
 #[derive(Debug, Clone)]
@@ -21,18 +23,26 @@ pub struct DisplayTurn {
     pub teacher_review: Option<TeacherReview>,
     /// Human-in-the-loop curation override (`Some(true)` = accept, `Some(false)` = skip).
     pub human_override: Option<bool>,
+    /// Optional fast-path tool/route badge (e.g. `get_time`, `memory saved`, `deep think`).
+    pub tool_badge: Option<String>,
 }
 
 pub struct AppState {
     pub state: TurnState,
     pub theme: ThemeKind,
+    pub zen_mode: bool,
     pub show_inspector: bool,
     pub input_mode: bool,
     pub input_buf: String,
     pub muted: bool,
     pub barge_in_mode: BargeInMode,
+    pub sleep_gate_enabled: bool,
+    pub wake_word: Option<String>,
+    pub wake_window_remaining_s: Option<u32>,
+    pub chimes_enabled: bool,
     pub speaker_id: usize,
     pub num_speakers: usize,
+    pub dur_scale: f32,
 
     pub fast_model_label: String,
     pub teacher_label: String,
@@ -49,12 +59,20 @@ pub struct AppState {
     pub last_error: Option<String>,
     pub status_toast: Option<String>,
 
-    // Audio telemetry
+    // Audio, AEC & Power telemetry
     pub mic_waveform: VecDeque<f32>,
     pub tts_waveform: Vec<f32>,
     pub tts_gain: f32,
     pub barge_telemetry: BargeInTelemetry,
     pub aec_stats: AecStats,
+    pub power: PowerSnapshot,
+
+    // Cinema FX state
+    pub phase_s: f32,
+    pub mic_spring: Spring,
+    pub tts_spring: Spring,
+    pub mic_trail: WaveTrail,
+    pub tts_trail: WaveTrail,
 
     // Teacher & dataset telemetry
     pub latest_review: Option<TeacherReview>,
@@ -85,13 +103,19 @@ impl AppState {
         Self {
             state: TurnState::Listening,
             theme,
+            zen_mode: false,
             show_inspector: true,
             input_mode: false,
             input_buf: String::new(),
             muted: false,
             barge_in_mode,
+            sleep_gate_enabled: true,
+            wake_word: None,
+            wake_window_remaining_s: None,
+            chimes_enabled: true,
             speaker_id,
             num_speakers: num_speakers.max(1),
+            dur_scale: 1.0,
             fast_model_label,
             teacher_label,
             mic_label,
@@ -109,6 +133,12 @@ impl AppState {
             tts_gain: 1.0,
             barge_telemetry: BargeInTelemetry::default(),
             aec_stats: AecStats::default(),
+            power: PowerSnapshot::default(),
+            phase_s: 0.0,
+            mic_spring: Spring::default(),
+            tts_spring: Spring::default(),
+            mic_trail: WaveTrail::default(),
+            tts_trail: WaveTrail::default(),
             latest_review: None,
             memory_facts: Vec::new(),
             dataset_turns: 0,
@@ -122,6 +152,23 @@ impl AppState {
             self.mic_waveform.pop_front();
         }
         self.mic_waveform.push_back(peak.clamp(0.0, 1.0));
+    }
+
+    pub fn step_fx(&mut self, dt_s: f32) {
+        self.phase_s += dt_s.clamp(0.0, 0.35);
+        let mic_target = self.mic_waveform.back().copied().unwrap_or(0.0);
+        let tts_target = self
+            .tts_waveform
+            .iter()
+            .rev()
+            .take(4)
+            .copied()
+            .fold(0.0f32, f32::max);
+        self.mic_spring.step(mic_target, dt_s);
+        self.tts_spring.step(tts_target, dt_s);
+        let mic_slice: Vec<f32> = self.mic_waveform.iter().copied().collect();
+        self.mic_trail.push(&mic_slice);
+        self.tts_trail.push(&self.tts_waveform);
     }
 
     pub fn attach_commit_refinement(&mut self, turn_id: &str, commit_text: String) {
@@ -175,7 +222,7 @@ impl AppState {
         }
         let cur = self.inspected_index().unwrap_or(0);
         if cur + 1 >= self.turns.len() {
-            self.selected_turn = None; // Snap back to live tail
+            self.selected_turn = None;
         } else {
             self.selected_turn = Some(cur + 1);
         }

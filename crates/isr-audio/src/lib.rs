@@ -4,12 +4,16 @@
 pub mod aec;
 pub mod barge_in;
 pub mod capture;
+pub mod chimes;
 pub mod playback;
+pub mod sleep_gate;
 
 pub use aec::{AecStats, NlmsAec, RefPcmRing};
 pub use barge_in::{BargeInDetector, BargeInSignal, BargeInTelemetry, RefEnergyRing};
 pub use capture::{AudioCapture, AudioPacket, CaptureFormat, DeviceInfo, PACKET_SAMPLES};
+pub use chimes::{synthesize_chime, ChimeKind};
 pub use playback::{AudioSink, AudioTelemetry, CubicResampler, WAVEFORM_BINS};
+pub use sleep_gate::{SleepEvent, SleepGate, SleepState};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 

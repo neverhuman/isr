@@ -133,12 +133,18 @@ pub struct IsrConfig {
     pub wav_input: Option<PathBuf>,
     pub no_audio: bool,
 
-    // Conversational ASR & Barge-in
+    // Conversational ASR, Low-Power Sleep & Barge-in
     pub asr_threads: usize,
     pub hangover_ms: u32,
     pub barge_in_mode: BargeInMode,
     pub soft_duck_ms: u32,
     pub hard_interrupt_ms: u32,
+    pub sleep_gate_enabled: bool,
+    pub sleep_after_ms: u32,
+    pub wake_word: Option<String>,
+    pub wake_window_s: u32,
+    pub chimes_enabled: bool,
+    pub zen_mode: bool,
 
     // XSR TTS
     pub speaker_id: usize,
@@ -178,6 +184,12 @@ impl Default for IsrConfig {
             barge_in_mode: BargeInMode::Auto,
             soft_duck_ms: 60,
             hard_interrupt_ms: 120,
+            sleep_gate_enabled: true,
+            sleep_after_ms: 2_000,
+            wake_word: None,
+            wake_window_s: 15,
+            chimes_enabled: true,
+            zen_mode: false,
             speaker_id: 0,
             dur_scale: 1.0,
             chunk_schedule: "4,8,16".to_owned(),

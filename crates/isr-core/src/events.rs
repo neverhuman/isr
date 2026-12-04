@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "snake_case")]
 pub enum TurnState {
     Idle,
+    Dormant,
     Listening,
     Thinking,
     Speaking,
@@ -18,6 +19,7 @@ impl TurnState {
     pub fn badge(self) -> &'static str {
         match self {
             Self::Idle => "IDLE",
+            Self::Dormant => "DORMANT",
             Self::Listening => "LISTENING",
             Self::Thinking => "THINKING",
             Self::Speaking => "SPEAKING",

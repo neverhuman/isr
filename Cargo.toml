@@ -21,6 +21,7 @@ rust-version = "1.89"
 # Pinned upstream pure-Rust ASR (neverhuman/jsr) and TTS (neverhuman/xsr)
 ultra-engine = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2", default-features = false }
 ultra-frontend = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2" }
+ultra-gate = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2" }
 xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
 xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
 xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
@@ -40,6 +41,7 @@ crossbeam-channel = "0.5"
 crossterm = "=0.29.0"
 earshot = "=1.2.2"
 futures-util = "0.3"
+libc = "0.2"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rtrb = "=0.3.5"
