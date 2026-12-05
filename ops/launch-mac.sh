@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-friction one-command Apple Silicon Mac launcher for ISR:
-# 1. Installs pinned JSR (v4.2.0) & XSR (v1.0.0) INT8 bundles if missing.
+# 1. Installs pinned JSR (v5.2.0) & XSR (v1.1.0) INT8 bundles if missing.
 # 2. Starts mlx_lm.server on 127.0.0.1:8080 if not already running (and cleans it up on exit).
 # 3. Launches the full-duplex ISR voice TUI.
 #
@@ -14,6 +14,17 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+ISR_BIN="${REPO_ROOT}/target/release/isr"
+
+for arg in "$@"; do
+  if [ "${arg}" = "--help" ] || [ "${arg}" = "-h" ]; then
+    if [ -x "${ISR_BIN}" ]; then
+      exec "${ISR_BIN}" --help
+    fi
+    break
+  fi
+done
+
 PRESET="4b"
 if [ $# -ge 1 ] && [[ "${1}" != -* ]]; then
   PRESET="$1"
@@ -53,9 +64,11 @@ else
   SERVER_PID=$!
 
   echo -n "[isr-mac] Waiting for local fast LLM server"
-  for _ in $(seq 1 90); do
+  READY=0
+  for _ in $(seq 1 180); do
     if curl -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
       echo " ready!"
+      READY=1
       break
     fi
     if ! kill -0 "${SERVER_PID}" 2>/dev/null; then
@@ -67,9 +80,14 @@ else
     echo -n "."
     sleep 1
   done
+  if [ "${READY}" -ne 1 ]; then
+    echo ""
+    echo "[isr-mac] Timed out waiting for mlx_lm.server on http://${HOST}:${PORT}/v1. Tail of ${LOG_FILE}:" >&2
+    tail -n 30 "${LOG_FILE}" >&2 || true
+    exit 1
+  fi
 fi
 
-ISR_BIN="${REPO_ROOT}/target/release/isr"
 if [ ! -x "${ISR_BIN}" ]; then
   echo "[isr-mac] Building release binary..."
   (cd "${REPO_ROOT}" && cargo build --release -p isr-cli)
@@ -81,4 +99,5 @@ elif [ -n "${XSR_SPEED:-}" ]; then
   echo "[isr-mac] TTS Speed  : ${XSR_SPEED}x (from \$XSR_SPEED)"
 fi
 
-exec "${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "http://${HOST}:${PORT}/v1" "$@"
+# Do not `exec` here so `trap cleanup EXIT` reliably stops our managed mlx_lm.server on TUI exit.
+"${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "http://${HOST}:${PORT}/v1" "$@"

@@ -25,6 +25,8 @@ echo "[isr-mlx] Starting mlx_lm.server on http://${HOST}:${PORT}/v1"
 echo "[isr-mlx] Model: ${MODEL} (fast path sends enable_thinking=false)"
 echo "[isr-mlx] Extra args: $*"
 
+export PATH="${HOME}/.local/bin:/opt/homebrew/bin:${PATH}"
+
 if command -v uvx >/dev/null 2>&1; then
   exec uvx --from mlx-lm mlx_lm.server --model "${MODEL}" --host "${HOST}" --port "${PORT}" "$@"
 else
