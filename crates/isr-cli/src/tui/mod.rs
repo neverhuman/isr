@@ -15,7 +15,7 @@ use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
-use isr_core::{IsrConfig, LatencyStats, TeacherReview, TeacherScores, TurnState};
+use isr_core::{IsrConfig, LatencyStats, TeacherReview, TeacherScores, TurnState, TTS_SPEED_STEP};
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::Terminal;
 
@@ -67,15 +67,51 @@ fn run_loop(
         let (poll_dur, _fps) = AdaptiveCadence::poll_interval(app.state, app.input_mode);
         if event::poll(poll_dur).map_err(|e| e.to_string())? {
             if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if key.modifiers.contains(KeyModifiers::CONTROL) {
+                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+                let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+                if ctrl {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Char('c') => break,
                         KeyCode::Char('n') => {
                             orch.new_session(app);
                             continue;
                         }
+                        KeyCode::Char(']') => {
+                            orch.adjust_speed(TTS_SPEED_STEP, app);
+                            continue;
+                        }
+                        KeyCode::Char('[') => {
+                            orch.adjust_speed(-TTS_SPEED_STEP, app);
+                            continue;
+                        }
+                        KeyCode::Char('0') => {
+                            orch.reset_speed(app);
+                            continue;
+                        }
                         _ => {}
                     }
+                }
+
+                // XSR-compatible global speed shortcuts (work even while typing in input mode).
+                match key.code {
+                    KeyCode::F(10) => {
+                        orch.adjust_speed(TTS_SPEED_STEP, app);
+                        continue;
+                    }
+                    KeyCode::F(9) => {
+                        orch.adjust_speed(-TTS_SPEED_STEP, app);
+                        continue;
+                    }
+                    KeyCode::Right if alt => {
+                        orch.adjust_speed(TTS_SPEED_STEP, app);
+                        continue;
+                    }
+                    KeyCode::Left if alt => {
+                        orch.adjust_speed(-TTS_SPEED_STEP, app);
+                        continue;
+                    }
+                    _ => {}
                 }
 
                 if app.input_mode {
@@ -92,7 +128,7 @@ fn run_loop(
                         KeyCode::Backspace => {
                             app.input_buf.pop();
                         }
-                        KeyCode::Char(c) => {
+                        KeyCode::Char(c) if !ctrl && !alt => {
                             app.input_buf.push(c);
                         }
                         _ => {}
@@ -129,10 +165,13 @@ fn run_loop(
                         orch.toggle_chimes(app);
                     }
                     KeyCode::Char('[') => {
-                        orch.adjust_speed(-0.10, app);
+                        orch.adjust_speed(-TTS_SPEED_STEP, app);
                     }
                     KeyCode::Char(']') => {
-                        orch.adjust_speed(0.10, app);
+                        orch.adjust_speed(TTS_SPEED_STEP, app);
+                    }
+                    KeyCode::Char('0') => {
+                        orch.reset_speed(app);
                     }
                     KeyCode::Char('m') => {
                         orch.toggle_mute(app);

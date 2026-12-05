@@ -443,14 +443,14 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
     let paused = Arc::new(AtomicBool::new(false));
     let paused_cb = Arc::clone(&paused);
 
-    let err_fn = |err: cpal::StreamError| {
+    let err_fn = |err: cpal::Error| {
         let _ = err;
     };
 
     let stream = match sample_fmt {
         cpal::SampleFormat::F32 => device
             .build_input_stream(
-                &config.into(),
+                config.into(),
                 move |data: &[f32], _| {
                     if paused_cb.load(Ordering::Relaxed) {
                         return;
@@ -468,7 +468,7 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
             .map_err(|e| format!("CoreAudio build_input_stream failed: {e}"))?,
         cpal::SampleFormat::I16 => device
             .build_input_stream(
-                &config.into(),
+                config.into(),
                 move |data: &[i16], _| {
                     if paused_cb.load(Ordering::Relaxed) {
                         return;
@@ -498,7 +498,6 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
     let reader = thread::spawn(move || {
         let mut resampler = Resampler16k::new(in_rate).ok();
         let mut native_buf = Vec::with_capacity(1024);
-        let mut out_16k = Vec::with_capacity(512);
         while !stop_r.load(Ordering::Acquire) {
             native_buf.clear();
             while native_buf.len() < 960 {
@@ -511,14 +510,15 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
                 thread::sleep(Duration::from_millis(4));
                 continue;
             }
-            out_16k.clear();
-            if in_rate == SAMPLE_RATE {
-                out_16k.extend_from_slice(&native_buf);
+            let out_16k = if in_rate == SAMPLE_RATE {
+                native_buf.clone()
             } else if let Some(rs) = resampler.as_mut() {
-                rs.process(&native_buf, &mut out_16k);
-            }
+                rs.push(&native_buf)
+            } else {
+                Vec::new()
+            };
             if !out_16k.is_empty() {
-                let _ = tx.try_send(Ok(out_16k.clone()));
+                let _ = tx.try_send(Ok(out_16k));
             }
         }
     });

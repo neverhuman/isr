@@ -11,7 +11,7 @@ Rules:
 - If a previous assistant message ends with '[user interrupted]', the user stopped you at that exact word; respond naturally to what they just said without repeating what they already heard.
 - Fast-path local tools (emit inline only when clearly needed):
   - [[ROUTE:get_time|]] when asked the current time or date.
-  - [[ROUTE:set_speed|faster]] or [[ROUTE:set_speed|slower]] when asked to speak faster or slower.
+  - [[ROUTE:set_speed|faster]], [[ROUTE:set_speed|slower]], [[ROUTE:set_speed|reset]], or [[ROUTE:set_speed|1.50]] when asked to change speaking speed.
   - [[ROUTE:set_voice|next]] when asked to change your voice.
   - [[ROUTE:memory_save|concise fact]] when the user shares a durable preference or personal fact to remember.
   - [[ROUTE:escalate_deep|brief query]] only when a question genuinely needs deep multi-step reasoning.";

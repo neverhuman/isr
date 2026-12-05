@@ -4,12 +4,60 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const JSR_PIN_REV: &str = "eedd37be1e6def74a913542a5dc55312266696a2";
-pub const XSR_PIN_REV: &str = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9";
+pub const JSR_PIN_REV: &str = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e";
+pub const XSR_PIN_REV: &str = "491381dfeba207b4fc62cc86bb65d703758e08d4";
 
 pub const DEFAULT_FAST_MODEL_4B: &str = "mlx-community/Qwen3.5-4B-4bit";
 pub const DEFAULT_FAST_MODEL_2B: &str = "mlx-community/Qwen3.5-2B-4bit";
 pub const DEFAULT_FAST_MODEL_1B: &str = "mlx-community/LFM2.5-1.2B-Instruct-4bit";
+
+/// Default intuitive XSR TTS speaking speed multiplier (`1.50` = 50% faster).
+pub const DEFAULT_TTS_SPEED: f32 = 1.50;
+/// Minimum allowed speaking speed multiplier (`0.50` = half speed).
+pub const MIN_TTS_SPEED: f32 = 0.50;
+/// Maximum allowed speaking speed multiplier (`2.00` = double speed).
+pub const MAX_TTS_SPEED: f32 = 2.00;
+/// Step increment for live TUI speed adjustment (`0.05x`).
+pub const TTS_SPEED_STEP: f32 = 0.05;
+
+/// Validate an intuitive TTS speed multiplier against `[MIN_TTS_SPEED, MAX_TTS_SPEED]`.
+pub fn validate_tts_speed(speed: f32) -> Result<f32, String> {
+    if !speed.is_finite() || !(MIN_TTS_SPEED..=MAX_TTS_SPEED).contains(&speed) {
+        return Err(format!(
+            "speed must be within [{MIN_TTS_SPEED:.2}, {MAX_TTS_SPEED:.2}], got {speed}"
+        ));
+    }
+    Ok(speed)
+}
+
+/// Step TTS speed cleanly to the nearest `0.05x` increment (zero float drift) within `[0.50, 2.00]`.
+#[inline]
+pub fn step_tts_speed(current: f32, delta: f32) -> f32 {
+    let base = if current.is_finite() {
+        current
+    } else {
+        DEFAULT_TTS_SPEED
+    };
+    let stepped = ((base + delta) * 20.0).round() / 20.0;
+    stepped.clamp(MIN_TTS_SPEED, MAX_TTS_SPEED)
+}
+
+/// Read default TTS speed from `$ISR_SPEED` or `$XSR_SPEED`, falling back to `DEFAULT_TTS_SPEED`.
+pub fn default_tts_speed_from_env() -> f32 {
+    for var in ["ISR_SPEED", "XSR_SPEED"] {
+        if let Ok(raw) = std::env::var(var) {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if let Ok(v) = trimmed.parse::<f32>() {
+                    if let Ok(valid) = validate_tts_speed(v) {
+                        return valid;
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_TTS_SPEED
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,8 +196,11 @@ pub struct IsrConfig {
 
     // XSR TTS
     pub speaker_id: usize,
-    pub dur_scale: f32,
+    /// Intuitive speaking speed multiplier in `[0.50, 2.00]` (`1.50` = 50% faster).
+    pub tts_speed: f32,
     pub chunk_schedule: String,
+    /// Trim XSR synthesized leading silence down to a 20 ms click-free pre-pad (default: true).
+    pub trim_leading_silence: bool,
 
     // Fast reasoning LLM
     pub fast_backend: FastBackend,
@@ -191,8 +242,9 @@ impl Default for IsrConfig {
             chimes_enabled: true,
             zen_mode: false,
             speaker_id: 0,
-            dur_scale: 1.0,
+            tts_speed: default_tts_speed_from_env(),
             chunk_schedule: "4,8,16".to_owned(),
+            trim_leading_silence: true,
             fast_backend: FastBackend::OpenAiCompat,
             fast_url: std::env::var("ISR_FAST_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_owned()),
@@ -209,6 +261,14 @@ impl Default for IsrConfig {
             teacher_api_key,
             auto_memory_update: true,
         }
+    }
+}
+
+impl IsrConfig {
+    /// Inverse internal duration scale (`1.0 / tts_speed`) for legacy diagnostics.
+    #[inline]
+    pub fn dur_scale(&self) -> f32 {
+        1.0 / self.tts_speed.clamp(MIN_TTS_SPEED, MAX_TTS_SPEED)
     }
 }
 
@@ -394,5 +454,26 @@ mod tests {
         assert_eq!(m, BargeInMode::PushToTalk);
         m = m.cycle();
         assert_eq!(m, BargeInMode::Auto);
+    }
+
+    #[test]
+    fn tts_speed_defaults_steps_and_clamps_cleanly() {
+        assert!((DEFAULT_TTS_SPEED - 1.50).abs() < 1e-6);
+        assert!((step_tts_speed(1.50, 0.05) - 1.55).abs() < 1e-6);
+        assert!((step_tts_speed(1.50, -0.05) - 1.45).abs() < 1e-6);
+        assert!((step_tts_speed(2.00, 0.05) - MAX_TTS_SPEED).abs() < 1e-6);
+        assert!((step_tts_speed(0.50, -0.05) - MIN_TTS_SPEED).abs() < 1e-6);
+
+        // Repeated 0.05 steps stay drift-free across full range.
+        let mut s = 1.50;
+        for _ in 0..10 {
+            s = step_tts_speed(s, -TTS_SPEED_STEP);
+        }
+        assert!((s - 1.00).abs() < 1e-6, "expected 1.00, got {s}");
+
+        assert!(validate_tts_speed(1.50).is_ok());
+        assert!(validate_tts_speed(0.49).is_err());
+        assert!(validate_tts_speed(2.01).is_err());
+        assert!(validate_tts_speed(f32::NAN).is_err());
     }
 }

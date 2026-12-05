@@ -10,7 +10,8 @@ use isr_audio::{
     NlmsAec, RefEnergyRing, RefPcmRing, SleepEvent, SleepGate, SleepState, SAMPLE_RATE,
 };
 use isr_core::{
-    BargeInMode, ChatMessage, ChatRole, IsrConfig, LatencyStats, RoutedTool, TurnRecord, TurnState,
+    step_tts_speed, BargeInMode, ChatMessage, ChatRole, IsrConfig, LatencyStats, RoutedTool,
+    TurnRecord, TurnState, DEFAULT_TTS_SPEED, MAX_TTS_SPEED, MIN_TTS_SPEED,
 };
 use isr_llm::{
     build_fast_messages, format_interrupted_assistant, FastLlmClient, MemoryStore, StreamDelta,
@@ -167,7 +168,7 @@ impl VoiceOrchestrator {
         app.sleep_gate_enabled = sleep_gate.is_enabled();
         app.wake_word = cfg.wake_word.clone();
         app.chimes_enabled = cfg.chimes_enabled;
-        app.dur_scale = cfg.dur_scale;
+        app.tts_speed = cfg.tts_speed;
         if sleep_gate.state() == SleepState::Dormant {
             app.state = TurnState::Dormant;
         }
@@ -312,12 +313,17 @@ impl VoiceOrchestrator {
     }
 
     pub fn adjust_speed(&mut self, delta: f32, app: &mut AppState) {
-        // Lower dur_scale speaks faster in XSR duration predictor; expose intuitive speed multiplier.
-        let cur_speed = (1.0 / self.cfg.dur_scale.max(0.5)).clamp(0.70, 1.50);
-        let new_speed = (cur_speed + delta).clamp(0.75, 1.45);
-        self.cfg.dur_scale = (1.0 / new_speed).clamp(0.68, 1.35);
-        app.dur_scale = self.cfg.dur_scale;
-        app.status_toast = Some(format!("Speaking speed: {:.2}x", new_speed));
+        let new_speed = step_tts_speed(self.cfg.tts_speed, delta);
+        self.cfg.tts_speed = new_speed;
+        app.tts_speed = new_speed;
+        let dir = if delta > 0.0 { "faster" } else { "slower" };
+        app.status_toast = Some(format!("TTS speed -> {:.2}× ({dir})", new_speed));
+    }
+
+    pub fn reset_speed(&mut self, app: &mut AppState) {
+        self.cfg.tts_speed = DEFAULT_TTS_SPEED;
+        app.tts_speed = DEFAULT_TTS_SPEED;
+        app.status_toast = Some(format!("TTS speed -> {:.2}× (reset)", DEFAULT_TTS_SPEED));
     }
 
     pub fn new_session(&mut self, app: &mut AppState) {
@@ -649,8 +655,9 @@ impl VoiceOrchestrator {
                 turn_id.clone(),
                 gen,
                 self.cfg.speaker_id,
-                self.cfg.dur_scale,
+                self.cfg.tts_speed,
                 self.schedule.clone(),
+                self.cfg.trim_leading_silence,
             );
         }
 
@@ -754,20 +761,30 @@ impl VoiceOrchestrator {
                             "get_time".to_owned()
                         }
                         "set_speed" => {
-                            let delta = if arg.eq_ignore_ascii_case("faster") {
-                                0.14
+                            let clean = arg.trim().trim_end_matches(['x', 'X', '×']);
+                            let next = if arg.eq_ignore_ascii_case("faster") {
+                                Some(step_tts_speed(self.cfg.tts_speed, 0.15))
                             } else if arg.eq_ignore_ascii_case("slower") {
-                                -0.14
+                                Some(step_tts_speed(self.cfg.tts_speed, -0.15))
+                            } else if arg.eq_ignore_ascii_case("reset")
+                                || arg.eq_ignore_ascii_case("default")
+                            {
+                                Some(DEFAULT_TTS_SPEED)
+                            } else if let Ok(v) = clean.parse::<f32>() {
+                                if v.is_finite() {
+                                    Some(step_tts_speed(v.clamp(MIN_TTS_SPEED, MAX_TTS_SPEED), 0.0))
+                                } else {
+                                    None
+                                }
                             } else {
-                                0.0
+                                None
                             };
-                            if delta != 0.0 {
-                                let cur = (1.0 / self.cfg.dur_scale.max(0.5)).clamp(0.70, 1.50);
-                                let next = (cur + delta).clamp(0.75, 1.45);
-                                self.cfg.dur_scale = (1.0 / next).clamp(0.68, 1.35);
-                                app.dur_scale = self.cfg.dur_scale;
+                            if let Some(speed) = next {
+                                self.cfg.tts_speed = speed;
+                                app.tts_speed = speed;
+                                app.status_toast = Some(format!("TTS speed -> {:.2}×", speed));
                             }
-                            format!("speed:{arg}")
+                            format!("speed:{:.2}×", self.cfg.tts_speed)
                         }
                         "set_voice" => {
                             let n = app.num_speakers.max(1);

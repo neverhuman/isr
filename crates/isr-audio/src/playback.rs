@@ -10,6 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use xsr_audio::SAMPLE_RATE;
+#[cfg(target_os = "macos")]
+use xsr_audio::{OutputConditioner, PolyphaseSincResampler};
 
 use crate::aec::RefPcmRing;
 use crate::barge_in::RefEnergyRing;
@@ -362,6 +364,7 @@ fn step_gain(cur: &mut f32, target: f32, rate_hz: f32) -> f32 {
     *cur
 }
 
+#[cfg(any(not(target_os = "macos"), test))]
 fn apply_gain_block(pcm: &[i16], cur_gain: &mut f32, target: f32, out_bytes: &mut Vec<u8>) {
     out_bytes.clear();
     out_bytes.reserve(pcm.len() * 2);
@@ -548,6 +551,8 @@ fn spawn_macos_cpal(
     let st_cb = Arc::clone(&state);
     let mut last_out_sample = 0.0f32;
     let mut cur_gain = 1.0f32;
+    // Sample-rate-invariant 5 ms exponential decay on stop/underrun (no click, no rate bias).
+    let decay_per_sample = (-4.6f32 / (0.005 * out_rate.max(8000) as f32)).exp();
     let write_samples = move |data: &mut [f32]| {
         let mut any = false;
         let mut sum_sq = 0.0f64;
@@ -565,7 +570,7 @@ fn spawn_macos_cpal(
                     }
                     Ok(_) => continue,
                     Err(_) => {
-                        last_out_sample *= 0.92;
+                        last_out_sample *= decay_per_sample;
                         if last_out_sample.abs() < 1e-5 {
                             last_out_sample = 0.0;
                         }
@@ -615,24 +620,25 @@ fn spawn_macos_cpal(
         cpal::SampleFormat::F32 => {
             let mut f = write_samples;
             device
-                .build_output_stream(
-                    &cfg.into(),
-                    move |data: &mut [f32], _| f(data),
-                    err_fn,
-                    None,
-                )
+                .build_output_stream(cfg.into(), move |data: &mut [f32], _| f(data), err_fn, None)
                 .ok()?
         }
         cpal::SampleFormat::I16 => {
             let mut f = write_samples;
+            // Zero-allocation real-time callback using pre-allocated scratch buffer.
+            let chunk_cap = 256 * channels.max(1);
+            let mut scratch = vec![0.0f32; chunk_cap];
             device
                 .build_output_stream(
-                    &cfg.into(),
+                    cfg.into(),
                     move |data: &mut [i16], _| {
-                        let mut tmp = vec![0.0f32; data.len()];
-                        f(&mut tmp);
-                        for (dst, &src) in data.iter_mut().zip(&tmp) {
-                            *dst = (src.clamp(-1.0, 1.0) * 32767.0) as i16;
+                        let step = scratch.len().max(channels.max(1));
+                        for out_chunk in data.chunks_mut(step) {
+                            let n = out_chunk.len();
+                            f(&mut scratch[..n]);
+                            for (dst, &src) in out_chunk.iter_mut().zip(&scratch[..n]) {
+                                *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            }
                         }
                     },
                     err_fn,
@@ -647,19 +653,25 @@ fn spawn_macos_cpal(
     let st_feed = Arc::clone(&state);
     std::thread::spawn(move || {
         let _keep_alive = stream;
-        let mut resampler = CubicResampler::new(SAMPLE_RATE, out_rate);
+        let mut resampler = PolyphaseSincResampler::new(SAMPLE_RATE, out_rate);
+        let mut conditioner = OutputConditioner::new(out_rate);
+        let mut scratch_f32 = Vec::with_capacity(16 * 4 * 160 + 256);
         let mut resampled = Vec::with_capacity(out_rate as usize / 2);
         let mut active_gen = 0u64;
         while let Ok(cmd) = rx.recv() {
             match cmd {
                 AudioCmd::Shutdown => break,
-                AudioCmd::Clear => resampler.reset(),
+                AudioCmd::Clear => {
+                    resampler.reset();
+                    conditioner.reset();
+                }
                 AudioCmd::Push { gen, pcm } => {
                     if st_feed.is_stale(gen) {
                         continue;
                     }
                     if gen != active_gen {
                         resampler.reset();
+                        conditioner.reset();
                         active_gen = gen;
                     }
                     // Update waveform visualization ring & far-end PCM ring from 16 kHz PCM
@@ -677,7 +689,8 @@ fn spawn_macos_cpal(
                             wf.push_back(mx.clamp(0.0, 1.0));
                         }
                     }
-                    resampler.resample_chunk(&pcm, &mut resampled);
+                    resampler.resample_i16(&pcm, &mut scratch_f32, &mut resampled);
+                    conditioner.process_inplace(&mut resampled);
                     for &sample in &resampled {
                         while prod.push((gen, sample)).is_err() {
                             if st_feed.is_stale(gen) {
@@ -694,7 +707,7 @@ fn spawn_macos_cpal(
         }
     });
 
-    Some(format!("CoreAudio ({dev_name} @ {out_rate}Hz)"))
+    Some(format!("CoreAudio ({dev_name} @ {out_rate}Hz FIR)"))
 }
 
 #[cfg(test)]

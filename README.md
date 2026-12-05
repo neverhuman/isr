@@ -1,8 +1,8 @@
 # ISR — Ultra-Fast Full-Duplex Voice TUI (JSR + Fast LLM + XSR + Async Teacher)
 
 A single pure-Rust full-duplex voice assistant TUI pinning:
-- **[`neverhuman/jsr`](https://github.com/neverhuman/jsr)** (`eedd37be`): always-on 160 ms streaming INT8 ASR on 1 CPU core (`31.5×` RT) + async commit-pass refinement
-- **[`neverhuman/xsr`](https://github.com/neverhuman/xsr)** (`8835980f`, `v1.0.0`): dual-streaming INT8 TTS (`XsrStream::push_text`, `7.75 ms` TTFA on Apple Silicon / `21.2 ms` on Zen 2)
+- **[`neverhuman/jsr`](https://github.com/neverhuman/jsr)** (`5b69bf1a`, `v5.2.0`): always-on 160 ms streaming INT8 ASR on 1 CPU core (`31.5×` RT Zen 2 / `70–88×` RT M4 Max), compute-gated SIMD phonemes (`--phonemes off` low-power default), 20 ms fine-grained hangover, and async commit-pass refinement
+- **[`neverhuman/xsr`](https://github.com/neverhuman/xsr)** (`491381df`, `v1.1.0`): dual-streaming INT8 TTS (`create_stream_with_speed`, default `1.50×`, `0.50×–2.00×`, `win_samples=480` + `periodic_hann`, native 30 ms lead-silence clamp, 32-tap Polyphase Kaiser-Sinc `>95 dB` CoreAudio resampler + zero-alloc playback)
 - **Ultra-Fast Local Reasoning Model**: OpenAI-compatible SSE streaming (`mlx_lm.server` on Mac or `llama-server`/`vLLM` on Linux) defaulting to **`Qwen3.5-4B-4bit`** with **`enable_thinking: false`** on the fast path, plus presets for `Qwen3.5-2B-4bit` (`2b`) and `LFM2.5-1.2B-Instruct-4bit` (`1b`), compact local memory injection, and fast route/tool interception (`escalate_deep`, `memory_save`).
 - **Zero-Compute Low-Power Always-On Sleep Gate (`ultra-gate::Sentinel0`)**: Pure-integer 10 ms wake gate from `neverhuman/jsr` pauses JSR Conformer ASR completely (**0% ASR compute**) after 2.0 s of silence while maintaining a **600 ms pre-roll journal** so first syllables are never clipped on wake. Paired with an **adaptive TUI cadence** (**4 Hz** in `Dormant` sleep vs **35 Hz** active) and a live OS **CPU% / RSS MB / Sleep-duty %** power HUD.
 - **JARVIS Visual Presence & Tactile Feel**: High-resolution Unicode Braille (`2×4` subpixel) animated **Arc Core orb** with critically-damped `Spring` physics (`ω=14 rad/s`), dual-channel 4-frame phosphor oscilloscope, **JARVIS Zen vs Studio** layout toggle (`z`), optional zero-asset synthesized harmonic chimes (`c`), optional **Wake-Word Guard** (`w` / `--wake-word jarvis` with 15 s conversational window), and instant fast-path local tools (`get_time`, `set_speed`, `set_voice`, `memory_save`, `escalate_deep`).
@@ -34,7 +34,7 @@ cargo run --release -p isr-cli -- tui   # Terminal 2: full-duplex TUI (add --zen
 - **`s`**: Toggle Low-Power **Sleep Gate** (`AUTO-SLEEP` Sentinel-0 vs `ALWAYS-HOT`).
 - **`w`**: Toggle **Wake-Word Guard** (`Direct` vs `Wake: "Jarvis"` with 15 s active conversation window).
 - **`c`**: Toggle subtle synthesized JARVIS tactile chimes (`ON` / `OFF`).
-- **`[` / `]`**: Adjust XSR speaking speed (`0.75×` – `1.45×`) live.
+- **`[` / `]`**, **`Ctrl+[` / `Ctrl+]`**, **`Alt+Left` / `Alt+Right`**, **`F9` / `F10`**: Adjust XSR speaking speed live in `0.05×` steps (`0.50×` – `2.00×`, default **`1.50×`**; works even while typing). Press **`Ctrl+0`** (or **`0`**) to reset to `1.50×`. Pass `--speed 1.50` or set `$ISR_SPEED` / `$XSR_SPEED`.
 - **`i`**: Type a prompt directly (works even in headless SSH sessions with `--no-audio`).
 - **`m`**: Mute / unmute microphone.
 - **`e`**: Cycle barge-in mode (`AUTO-AEC` -> `HEADPHONES` -> `STRICT-AEC` -> `PUSH-TO-TALK`).

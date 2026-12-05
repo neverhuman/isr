@@ -1,7 +1,7 @@
 //! Pure-Rust JARVIS-grade `ratatui` renderer with high-res Unicode Braille Arc Core orb,
 //! dual-channel phosphor oscilloscope, low-power HUD, and Zen vs Studio layouts.
 
-use isr_core::TurnState;
+use isr_core::{TurnState, MAX_TTS_SPEED, MIN_TTS_SPEED};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -72,6 +72,12 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         (None, _) => "Direct".to_owned(),
     };
 
+    let speed_style = if (app.tts_speed - 1.0).abs() > 1e-3 {
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(p.fg)
+    };
+
     let line = Line::from(vec![
         Span::styled(
             format!(" {icon} {} ", app.state.badge()),
@@ -87,22 +93,21 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         ),
         Span::styled(
             format!(
-                "  JSR:{} │ {} │ {} │ {}",
+                "  JSR:{} │ {} │ ",
                 if app.asr_ready { "INT8" } else { "OFF" },
                 short_model(&app.fast_model_label),
-                if app.tts_ready {
-                    format!(
-                        "XSR#{}/{:.1}x",
-                        app.speaker_id,
-                        1.0 / app.dur_scale.max(0.5)
-                    )
-                } else {
-                    "XSR:OFF".to_owned()
-                },
-                wake_pill,
             ),
             Style::default().fg(p.fg),
         ),
+        if app.tts_ready {
+            Span::styled(
+                format!("XSR#{} {:.2}×", app.speaker_id, app.tts_speed),
+                speed_style,
+            )
+        } else {
+            Span::styled("XSR:OFF", Style::default().fg(p.dim))
+        },
+        Span::styled(format!(" │ {wake_pill}"), Style::default().fg(p.fg)),
         Span::raw("   "),
         Span::styled(
             format!(
@@ -132,9 +137,9 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     let sections = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Min(10),   // Large animated Arc Core orb
+            Constraint::Min(9),    // Large animated Arc Core orb
             Constraint::Length(5), // Live Braille voice ribbon
-            Constraint::Length(6), // Clean status + power readout
+            Constraint::Length(7), // Clean status + TTS speed + power readout
         ])
         .split(area);
 
@@ -181,7 +186,11 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
                     p.assistant,
                     p.border,
                 ),
-                format!(" XSR Voice Stream │ Gain {:3.0}% ", app.tts_gain * 100.0),
+                format!(
+                    " XSR Voice Stream │ {:.2}× │ Gain {:3.0}% ",
+                    app.tts_speed,
+                    app.tts_gain * 100.0
+                ),
                 p.assistant,
             )
         } else {
@@ -233,6 +242,17 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
             ),
             Style::default().fg(p.user),
         )),
+        Line::from(vec![
+            Span::styled("TTS Speed ", Style::default().fg(p.dim)),
+            Span::styled(
+                format!("{:.2}×  ", app.tts_speed),
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format_speed_track(app.tts_speed, 12),
+                Style::default().fg(p.assistant),
+            ),
+        ]),
         Line::from(Span::styled(aec_str, Style::default().fg(p.fg))),
         Line::from(Span::styled(
             format!(
@@ -475,7 +495,13 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
     );
     let tts_block = Block::default()
         .title(Span::styled(
-            format!(" XSR {:3.0}% ({}) ", app.tts_gain * 100.0, app.sink_label),
+            format!(
+                " XSR #{} · {:.2}× · {:3.0}% ({}) ",
+                app.speaker_id,
+                app.tts_speed,
+                app.tts_gain * 100.0,
+                app.sink_label
+            ),
             Style::default().fg(p.assistant),
         ))
         .borders(Borders::ALL)
@@ -483,7 +509,12 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
         .style(Style::default().bg(p.panel));
     f.render_widget(Paragraph::new(tts_scope).block(tts_block), scopes[1]);
 
-    // 3. VAD & NLMS AEC bar
+    // 3. VAD & NLMS AEC gauge (left) + live XSR TTS Speed gauge (right)
+    let gauges = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .split(chunks[2]);
+
     let vad_pct = (app.barge_telemetry.vad_prob.clamp(0.0, 1.0) * 100.0) as u16;
     let gauge_color = if app.barge_telemetry.soft_ducking {
         p.warn
@@ -519,7 +550,29 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
         )
         .gauge_style(Style::default().fg(gauge_color).bg(p.bg))
         .percent(vad_pct);
-    f.render_widget(vad_gauge, chunks[2]);
+    f.render_widget(vad_gauge, gauges[0]);
+
+    let speed_norm =
+        ((app.tts_speed - MIN_TTS_SPEED) / (MAX_TTS_SPEED - MIN_TTS_SPEED)).clamp(0.0, 1.0);
+    let speed_pct = (speed_norm * 100.0).round() as u16;
+    let speed_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .title(Span::styled(
+                    " TTS Speed ([/] F9/F10) ",
+                    Style::default().fg(p.assistant),
+                ))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(p.border))
+                .style(Style::default().bg(p.panel)),
+        )
+        .gauge_style(Style::default().fg(p.accent).bg(p.bg))
+        .percent(speed_pct)
+        .label(Span::styled(
+            format!("{:.2}×", app.tts_speed),
+            Style::default().fg(p.fg).add_modifier(Modifier::BOLD),
+        ));
+    f.render_widget(speed_gauge, gauges[1]);
 
     // 4. Async Teacher QA & Interactive Dataset Curation Studio
     let mut t_lines = vec![Line::from(Span::styled(
@@ -693,7 +746,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             ),
             Span::styled(" mute ", Style::default().fg(p.dim)),
             Span::styled(
-                "[/]",
+                "[/] F9/10",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" spd ", Style::default().fg(p.dim)),
@@ -738,4 +791,23 @@ fn state_caption(state: TurnState) -> &'static str {
 
 fn short_model(m: &str) -> &str {
     m.rsplit('/').next().unwrap_or(m)
+}
+
+fn format_speed_track(speed: f32, slots: usize) -> String {
+    let n = slots.max(4);
+    let frac = ((speed - MIN_TTS_SPEED) / (MAX_TTS_SPEED - MIN_TTS_SPEED)).clamp(0.0, 1.0);
+    let pos = (frac * (n - 1) as f32).round() as usize;
+    let mut bar = String::with_capacity(n * 3 + 16);
+    bar.push_str("0.5× [");
+    for i in 0..n {
+        if i == pos {
+            bar.push('●');
+        } else if i < pos {
+            bar.push('━');
+        } else {
+            bar.push('─');
+        }
+    }
+    bar.push_str("] 2.0×");
+    bar
 }

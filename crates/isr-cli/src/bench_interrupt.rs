@@ -12,7 +12,7 @@ use std::path::Path;
 use isr_asr::{AsrModelDir, AsrStreamer};
 use isr_audio::{measure_pcm_levels, BargeInDetector, BargeInSignal, NlmsAec, PACKET_SAMPLES};
 use isr_core::{BargeInMode, IsrConfig};
-use isr_tts::AlignmentTracker;
+use isr_tts::{AlignmentTracker, LeadingSilenceTrimmer};
 use ultra_frontend::read_audio_16k_mono;
 use uuid::Uuid;
 use xsr_audio::SAMPLE_RATE;
@@ -38,16 +38,21 @@ pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String
     let schedule = ChunkSchedule::parse(&cfg.chunk_schedule)
         .unwrap_or_else(|_| ChunkSchedule::adaptive_default());
     let mut xsr_stream = xsr
-        .create_stream(
+        .create_stream_with_speed(
             cfg.speaker_id % xsr.model.arch.acoustic.num_speakers.max(1),
             schedule,
-            cfg.dur_scale,
+            cfg.tts_speed,
         )
         .map_err(|e| e.to_string())?;
+    if cfg.trim_leading_silence {
+        xsr_stream.set_max_lead_sil_ms(30);
+    }
 
     let mut alignment = AlignmentTracker::new();
+    let mut trimmer = LeadingSilenceTrimmer::new(cfg.trim_leading_silence);
     let mut assistant_pcm = Vec::new();
     let mut pcm_tmp = Vec::with_capacity(16 * 4 * 160 + 256);
+    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * 160 + 512);
     let mut mel_tmp = Vec::with_capacity(16 * 4 * xsr.model.arch.acoustic.n_mels);
     for word in ASSISTANT_SCRIPT.split_inclusive(' ') {
         alignment.record_text_push(word.len());
@@ -56,8 +61,11 @@ pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String
             .poll_chunk_into(&mut pcm_tmp, &mut mel_tmp)
             .is_some()
         {
-            alignment.record_audio_chunk(pcm_tmp.len() as u64);
-            assistant_pcm.extend_from_slice(&pcm_tmp);
+            trimmer.process(&pcm_tmp, &mut trimmed_tmp);
+            if !trimmed_tmp.is_empty() {
+                alignment.record_audio_chunk(trimmed_tmp.len() as u64);
+                assistant_pcm.extend_from_slice(&trimmed_tmp);
+            }
         }
     }
     xsr_stream.finish_text().map_err(|e| e.to_string())?;
@@ -65,8 +73,16 @@ pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String
         .poll_chunk_into(&mut pcm_tmp, &mut mel_tmp)
         .is_some()
     {
-        alignment.record_audio_chunk(pcm_tmp.len() as u64);
-        assistant_pcm.extend_from_slice(&pcm_tmp);
+        trimmer.process(&pcm_tmp, &mut trimmed_tmp);
+        if !trimmed_tmp.is_empty() {
+            alignment.record_audio_chunk(trimmed_tmp.len() as u64);
+            assistant_pcm.extend_from_slice(&trimmed_tmp);
+        }
+    }
+    trimmer.flush(&mut trimmed_tmp);
+    if !trimmed_tmp.is_empty() {
+        alignment.record_audio_chunk(trimmed_tmp.len() as u64);
+        assistant_pcm.extend_from_slice(&trimmed_tmp);
     }
 
     if assistant_pcm.len() < 16_000 * 2 {

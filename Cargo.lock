@@ -2325,7 +2325,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ultra-core"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "serde",
  "serde_json",
@@ -2336,7 +2336,7 @@ dependencies = [
 [[package]]
 name = "ultra-engine"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "mach2",
  "nix",
@@ -2354,7 +2354,7 @@ dependencies = [
 [[package]]
 name = "ultra-frontend"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2364,7 +2364,7 @@ dependencies = [
 [[package]]
 name = "ultra-gate"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "libc",
 ]
@@ -2372,7 +2372,7 @@ dependencies = [
 [[package]]
 name = "ultra-gp"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "serde",
  "serde_json",
@@ -2384,7 +2384,7 @@ dependencies = [
 [[package]]
 name = "ultra-kernels"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=eedd37be1e6def74a913542a5dc55312266696a2#eedd37be1e6def74a913542a5dc55312266696a2"
+source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
 dependencies = [
  "thiserror 2.0.21",
  "ultra-core",
@@ -2840,16 +2840,16 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xsr-audio"
-version = "0.1.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9#8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]
 
 [[package]]
 name = "xsr-core"
-version = "0.1.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9#8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "serde",
  "serde_json",
@@ -2859,8 +2859,8 @@ dependencies = [
 
 [[package]]
 name = "xsr-engine"
-version = "0.1.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9#8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "serde_json",
  "xsr-audio",
@@ -2871,16 +2871,16 @@ dependencies = [
 
 [[package]]
 name = "xsr-kernels"
-version = "0.1.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9#8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]
 
 [[package]]
 name = "xsr-text"
-version = "0.1.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9#8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
+version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]

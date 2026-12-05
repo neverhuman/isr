@@ -17,6 +17,10 @@ use crate::model::AsrModelDir;
 const SAMPLES_PER_ENC_FRAME: u64 = 640;
 const PREROLL_MS: usize = 300;
 const LIVE_CHUNK: usize = 4;
+/// Minimum blank JSR chunk (160 ms) required before sub-chunk 20 ms acoustic hangover can fire.
+const MIN_SILENT_CHUNK_SAMPLES: u64 = (LIVE_CHUNK as u64) * SAMPLES_PER_ENC_FRAME;
+/// Acoustic silence threshold for sub-chunk 20 ms hangover progression.
+const QUIET_PACKET_DBFS: f32 = -42.0;
 const LIVE_BEAM: usize = 12;
 const LIVE_BEAM_MARGIN: f32 = 4.0;
 const LIVE_BLANK_PENALTY: f32 = 0.24;
@@ -62,6 +66,7 @@ pub struct AsrStreamer {
     last_hyp: String,
     speech_armed: bool,
     trailing_blank: u64,
+    quiet_since_chunk: u64,
     commit_tx: Option<Sender<CommitJob>>,
     commit_rx: Receiver<CommitRefinement>,
     refiner_handle: Option<JoinHandle<()>>,
@@ -133,7 +138,9 @@ impl AsrStreamer {
                     })?;
             sess = sess.with_commit_lm(Some(clm)).map_err(|e| e.to_string())?;
         }
-        sess.set_token_confidence(true);
+        // JSR v5.2.0 low-power optimization: live token confidences are unused on the live path
+        // (word confidences are computed off-path during the async commit pass).
+        sess.set_token_confidence(false);
 
         // Background commit refiner thread (completely off the real-time voice path).
         let refiner_engine = sess.commit_engine().clone().with_gemm_threads(1);
@@ -176,7 +183,7 @@ impl AsrStreamer {
         });
 
         let preroll = (PREROLL_MS * DEFAULT_SAMPLE_RATE).div_ceil(1000);
-        let clamped_ms = u64::from(hangover_ms.clamp(180, 1_500));
+        let clamped_ms = u64::from(hangover_ms.clamp(160, 1_500));
         Ok(Self {
             sess,
             hangover_samples: (clamped_ms * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000),
@@ -186,6 +193,7 @@ impl AsrStreamer {
             last_hyp: String::new(),
             speech_armed: false,
             trailing_blank: 0,
+            quiet_since_chunk: 0,
             commit_tx: Some(job_tx),
             commit_rx: res_rx,
             refiner_handle: Some(refiner_handle),
@@ -193,7 +201,7 @@ impl AsrStreamer {
     }
 
     pub fn set_hangover_ms(&mut self, ms: u32) {
-        let clamped = u64::from(ms.clamp(180, 1_500));
+        let clamped = u64::from(ms.clamp(160, 1_500));
         self.hangover_samples = (clamped * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000);
     }
 
@@ -207,6 +215,7 @@ impl AsrStreamer {
         self.last_enc_frames = 0;
         self.speech_armed = false;
         self.trailing_blank = 0;
+        self.quiet_since_chunk = 0;
         self.last_hyp.clear();
     }
 
@@ -224,8 +233,28 @@ impl AsrStreamer {
         let steps = self.sess.accept_i16_live(pcm).map_err(|e| e.to_string())?;
         let live_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if steps == 0 {
+            if self.speech_armed && self.trailing_blank >= MIN_SILENT_CHUNK_SAMPLES {
+                if packet_is_quiet(pcm) {
+                    self.quiet_since_chunk =
+                        self.quiet_since_chunk.saturating_add(pcm.len() as u64);
+                    if should_fire_subchunk_hangover(
+                        self.speech_armed,
+                        self.trailing_blank,
+                        self.quiet_since_chunk,
+                        self.hangover_samples,
+                    ) {
+                        if let Some(ev) = self.fire_endpoint(next_turn_id(), live_ms)? {
+                            out.push(ev);
+                        }
+                    }
+                } else {
+                    self.quiet_since_chunk = 0;
+                }
+            }
             return Ok(out);
         }
+
+        self.quiet_since_chunk = 0;
 
         let (cur_tok, cur_frames, _, _) = self.sess.live_progress();
         let delta_frames = cur_frames.saturating_sub(self.last_enc_frames);
@@ -329,9 +358,63 @@ pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
     (matched as f32 / cand.len() as f32) >= 0.70
 }
 
+fn packet_is_quiet(pcm: &[i16]) -> bool {
+    if pcm.is_empty() {
+        return true;
+    }
+    let sum_sq: f64 = pcm
+        .iter()
+        .map(|&s| {
+            let v = f64::from(s) / 32768.0;
+            v * v
+        })
+        .sum();
+    let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
+    let dbfs = 20.0 * rms.max(1e-6).log10();
+    dbfs <= QUIET_PACKET_DBFS
+}
+
+#[inline]
+fn should_fire_subchunk_hangover(
+    speech_armed: bool,
+    trailing_blank: u64,
+    quiet_since_chunk: u64,
+    hangover_samples: u64,
+) -> bool {
+    speech_armed
+        && trailing_blank >= MIN_SILENT_CHUNK_SAMPLES
+        && trailing_blank.saturating_add(quiet_since_chunk) >= hangover_samples
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subchunk_hangover_fires_at_20ms_resolution_after_first_silent_chunk() {
+        let hangover_200 = 3_200; // 200 ms at 16 kHz
+                                  // Cannot fire before at least one 160 ms silent chunk has decoded.
+        assert!(!should_fire_subchunk_hangover(true, 0, 3_200, hangover_200));
+        // After 1 silent chunk (2560) + 1 quiet 20ms packet (320) = 2880 < 3200
+        assert!(!should_fire_subchunk_hangover(
+            true,
+            2_560,
+            320,
+            hangover_200
+        ));
+        // After 1 silent chunk (2560) + 2 quiet 20ms packets (640) = 3200 >= 3200 -> fires!
+        assert!(should_fire_subchunk_hangover(
+            true,
+            2_560,
+            640,
+            hangover_200
+        ));
+
+        let quiet = vec![0i16; 320];
+        let loud = vec![8_000i16; 320];
+        assert!(packet_is_quiet(&quiet));
+        assert!(!packet_is_quiet(&loud));
+    }
 
     #[test]
     fn echo_overlap_rejects_self_bleed_and_accepts_interruption() {

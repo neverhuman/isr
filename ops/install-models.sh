@@ -8,7 +8,7 @@ set -euo pipefail
 JSR_REPO="${JSR_REPO:-neverhuman/jsr}"
 JSR_TAG="${JSR_TAG:-v4.2.0}"
 XSR_REPO="${XSR_REPO:-neverhuman/xsr}"
-XSR_TAG="${XSR_TAG:-v1.0.0}"
+XSR_TAG="${XSR_TAG:-v1.1.0}"
 
 JSR_DIR="${ISOSYLL_MODEL:-${HOME}/.local/share/isosyll/model}"
 XSR_DIR="${XSR_MODEL:-${HOME}/.local/share/xsr/model}"

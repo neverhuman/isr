@@ -5,15 +5,18 @@
 # 3. Launches the full-duplex ISR voice TUI.
 #
 # Usage:
-#   ./ops/launch-mac.sh                 # defaults to Qwen3.5-4B-4bit (preset 4b)
+#   ./ops/launch-mac.sh                 # defaults to Qwen3.5-4B-4bit (preset 4b), 1.50x TTS speed
+#   ./ops/launch-mac.sh --speed 1.25    # pass TUI flags directly (defaults to preset 4b)
 #   ./ops/launch-mac.sh 2b              # Qwen3.5-2B-4bit
 #   ./ops/launch-mac.sh 1b              # LFM2.5-1.2B-Instruct-4bit
-#   ./ops/launch-mac.sh 4b -- --speaker 12 --barge-in auto
+#   ./ops/launch-mac.sh 4b -- --speed 1.50 --speaker 12 --barge-in auto
+#   ISR_SPEED=1.35 ./ops/launch-mac.sh
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
-PRESET="${1:-4b}"
-if [ $# -ge 1 ]; then
+PRESET="4b"
+if [ $# -ge 1 ] && [[ "${1}" != -* ]]; then
+  PRESET="$1"
   shift
 fi
 if [ "${1:-}" = "--" ]; then
@@ -70,6 +73,12 @@ ISR_BIN="${REPO_ROOT}/target/release/isr"
 if [ ! -x "${ISR_BIN}" ]; then
   echo "[isr-mac] Building release binary..."
   (cd "${REPO_ROOT}" && cargo build --release -p isr-cli)
+fi
+
+if [ -n "${ISR_SPEED:-}" ]; then
+  echo "[isr-mac] TTS Speed  : ${ISR_SPEED}x (from \$ISR_SPEED)"
+elif [ -n "${XSR_SPEED:-}" ]; then
+  echo "[isr-mac] TTS Speed  : ${XSR_SPEED}x (from \$XSR_SPEED)"
 fi
 
 exec "${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "http://${HOST}:${PORT}/v1" "$@"

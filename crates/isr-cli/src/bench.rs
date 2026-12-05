@@ -7,6 +7,7 @@ use isr_asr::{AsrModelDir, AsrStreamer};
 use isr_core::{ChatMessage, ChatRole, DatasetEntry, IsrConfig, LatencyStats, TurnRecord};
 use isr_llm::{build_fast_messages, FastLlmClient, StreamDelta};
 use isr_teacher::{export_mlx_datasets, DatasetStore, TeacherClient};
+use isr_tts::LeadingSilenceTrimmer;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use ultra_frontend::read_audio_16k_mono;
@@ -64,12 +65,15 @@ pub async fn run_bench(
     let schedule = ChunkSchedule::parse(&cfg.chunk_schedule)
         .unwrap_or_else(|_| ChunkSchedule::adaptive_default());
     let mut xsr_stream = xsr
-        .create_stream(
+        .create_stream_with_speed(
             cfg.speaker_id % xsr.model.arch.acoustic.num_speakers.max(1),
             schedule,
-            cfg.dur_scale,
+            cfg.tts_speed,
         )
         .map_err(|e| e.to_string())?;
+    if cfg.trim_leading_silence {
+        xsr_stream.set_max_lead_sil_ms(30);
+    }
 
     let prompt_msgs = build_fast_messages(&[ChatMessage::new(ChatRole::User, &user_text)], &[], 6);
     let (tx, mut rx) = mpsc::channel(64);
@@ -83,7 +87,9 @@ pub async fn run_bench(
 
     let mut out_pcm = Vec::new();
     let mut pcm_tmp = Vec::with_capacity(16 * 4 * 160 + 256);
+    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * 160 + 512);
     let mut mel_tmp = Vec::with_capacity(16 * 4 * xsr.model.arch.acoustic.n_mels);
+    let mut trimmer = LeadingSilenceTrimmer::new(cfg.trim_leading_silence);
     let mut full_reply = String::new();
     let mut ttfa_ms = 0.0f64;
     let mut e2e_ms = 0.0f64;
@@ -102,13 +108,16 @@ pub async fn run_bench(
                     .poll_chunk_into(&mut pcm_tmp, &mut mel_tmp)
                     .is_some()
                 {
-                    if ttfa_ms == 0.0 {
-                        ttfa_ms = first_text_at
-                            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-                            .unwrap_or(0.0);
-                        e2e_ms = t_turn0.elapsed().as_secs_f64() * 1000.0;
+                    trimmer.process(&pcm_tmp, &mut trimmed_tmp);
+                    if !trimmed_tmp.is_empty() {
+                        if ttfa_ms == 0.0 {
+                            ttfa_ms = first_text_at
+                                .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                                .unwrap_or(0.0);
+                            e2e_ms = t_turn0.elapsed().as_secs_f64() * 1000.0;
+                        }
+                        out_pcm.extend_from_slice(&trimmed_tmp);
                     }
-                    out_pcm.extend_from_slice(&pcm_tmp);
                 }
             }
             StreamDelta::Route(_) => {}
@@ -124,13 +133,20 @@ pub async fn run_bench(
         .poll_chunk_into(&mut pcm_tmp, &mut mel_tmp)
         .is_some()
     {
-        if ttfa_ms == 0.0 {
-            ttfa_ms = first_text_at
-                .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-                .unwrap_or(0.0);
-            e2e_ms = t_turn0.elapsed().as_secs_f64() * 1000.0;
+        trimmer.process(&pcm_tmp, &mut trimmed_tmp);
+        if !trimmed_tmp.is_empty() {
+            if ttfa_ms == 0.0 {
+                ttfa_ms = first_text_at
+                    .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+                    .unwrap_or(0.0);
+                e2e_ms = t_turn0.elapsed().as_secs_f64() * 1000.0;
+            }
+            out_pcm.extend_from_slice(&trimmed_tmp);
         }
-        out_pcm.extend_from_slice(&pcm_tmp);
+    }
+    trimmer.flush(&mut trimmed_tmp);
+    if !trimmed_tmp.is_empty() {
+        out_pcm.extend_from_slice(&trimmed_tmp);
     }
 
     if let Some(wav_path) = out_wav {
@@ -190,6 +206,7 @@ pub async fn run_bench(
         "fast_reply": full_reply,
         "llm_ttft_ms": llm_metrics.ttft_ms,
         "llm_total_ms": llm_metrics.total_ms,
+        "tts_speed": cfg.tts_speed,
         "tts_ttfa_ms": ttfa_ms,
         "e2e_turn_to_first_audio_ms": e2e_ms,
         "output_audio_s": out_audio_s,

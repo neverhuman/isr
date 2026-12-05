@@ -18,14 +18,14 @@ repository = "https://github.com/neverhuman/isr"
 rust-version = "1.89"
 
 [workspace.dependencies]
-# Pinned upstream pure-Rust ASR (neverhuman/jsr) and TTS (neverhuman/xsr)
-ultra-engine = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2", default-features = false }
-ultra-frontend = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2" }
-ultra-gate = { git = "https://github.com/neverhuman/jsr.git", rev = "eedd37be1e6def74a913542a5dc55312266696a2" }
-xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
-xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
-xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
-xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9" }
+# Pinned upstream pure-Rust ASR (neverhuman/jsr v5.2.0) and TTS (neverhuman/xsr v1.1.0)
+ultra-engine = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e", default-features = false }
+ultra-frontend = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e" }
+ultra-gate = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e" }
+xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
+xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
+xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
+xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
 
 # Internal workspace crates
 isr-core = { path = "crates/isr-core" }

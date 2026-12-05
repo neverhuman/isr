@@ -13,14 +13,16 @@ use xsr_audio::HOP_SAMPLES;
 use xsr_engine::{ChunkSchedule, Isa, Precision, XsrEngine, XsrStream};
 
 use crate::alignment::AlignmentTracker;
+use crate::trimmer::LeadingSilenceTrimmer;
 
 enum TtsCmd {
     StartTurn {
         turn_id: String,
         gen: u64,
         speaker: usize,
-        dur_scale: f32,
+        speed: f32,
         schedule: ChunkSchedule,
+        trim_leading_silence: bool,
     },
     PushText {
         gen: u64,
@@ -112,16 +114,18 @@ impl TtsWorker {
         turn_id: String,
         gen: u64,
         speaker: usize,
-        dur_scale: f32,
+        speed: f32,
         schedule: ChunkSchedule,
+        trim_leading_silence: bool,
     ) {
         self.active_gen.store(gen, Ordering::Release);
         let _ = self.cmd_tx.send(TtsCmd::StartTurn {
             turn_id,
             gen,
             speaker,
-            dur_scale,
+            speed,
             schedule,
+            trim_leading_silence,
         });
     }
 
@@ -154,10 +158,10 @@ impl TtsWorker {
         text: &str,
         speaker: usize,
         schedule: ChunkSchedule,
-        dur_scale: f32,
+        speed: f32,
     ) -> Result<xsr_engine::SynthOutput, String> {
         self.engine
-            .synthesize_scheduled(text, speaker, schedule, dur_scale)
+            .synthesize_with_speed(text, speaker, schedule, speed)
             .map_err(|e| e.to_string())
     }
 }
@@ -176,7 +180,9 @@ struct ActiveSynth {
     turn_id: String,
     gen: u64,
     stream: XsrStream,
+    trimmer: LeadingSilenceTrimmer,
     started_at: Instant,
+    text_received: bool,
     emitted_first: bool,
     alignment: AlignmentTracker,
 }
@@ -190,18 +196,13 @@ fn worker_loop(
 ) {
     let mut active: Option<ActiveSynth> = None;
     let mut pcm_tmp = Vec::with_capacity(16 * 4 * HOP_SAMPLES + 256);
+    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * HOP_SAMPLES + 512);
     let mut mel_tmp = Vec::with_capacity(16 * 4 * engine.model.arch.acoustic.n_mels);
 
-    let drain_ready = |st: &mut ActiveSynth,
-                       active_gen: &AtomicU64,
-                       sink: &AudioSink,
-                       ev_tx: &Sender<TtsEvent>,
-                       pcm_tmp: &mut Vec<i16>,
-                       mel_tmp: &mut Vec<f32>|
-     -> bool {
-        while let Some((_ci, _n25, _ac, _voc, _is)) = st.stream.poll_chunk_into(pcm_tmp, mel_tmp) {
-            if active_gen.load(Ordering::Acquire) != st.gen {
-                return false; // Cancelled mid-synthesis!
+    let emit_pcm =
+        |st: &mut ActiveSynth, sink: &AudioSink, ev_tx: &Sender<TtsEvent>, pcm: &[i16]| {
+            if pcm.is_empty() {
+                return;
             }
             if !st.emitted_first {
                 st.emitted_first = true;
@@ -212,15 +213,29 @@ fn worker_loop(
                     ttfa_ms,
                 });
             }
-            if !pcm_tmp.is_empty() {
-                st.alignment.record_audio_chunk(pcm_tmp.len() as u64);
-                sink.push_pcm(st.gen, pcm_tmp.clone());
-                let _ = ev_tx.try_send(TtsEvent::ChunkProduced {
-                    turn_id: st.turn_id.clone(),
-                    gen: st.gen,
-                    samples: pcm_tmp.len(),
-                });
+            st.alignment.record_audio_chunk(pcm.len() as u64);
+            sink.push_pcm(st.gen, pcm.to_vec());
+            let _ = ev_tx.try_send(TtsEvent::ChunkProduced {
+                turn_id: st.turn_id.clone(),
+                gen: st.gen,
+                samples: pcm.len(),
+            });
+        };
+
+    let drain_ready = |st: &mut ActiveSynth,
+                       active_gen: &AtomicU64,
+                       sink: &AudioSink,
+                       ev_tx: &Sender<TtsEvent>,
+                       pcm_tmp: &mut Vec<i16>,
+                       trimmed_tmp: &mut Vec<i16>,
+                       mel_tmp: &mut Vec<f32>|
+     -> bool {
+        while let Some((_ci, _n25, _ac, _voc, _is)) = st.stream.poll_chunk_into(pcm_tmp, mel_tmp) {
+            if active_gen.load(Ordering::Acquire) != st.gen {
+                return false; // Cancelled mid-synthesis!
             }
+            st.trimmer.process(pcm_tmp, trimmed_tmp);
+            emit_pcm(st, sink, ev_tx, trimmed_tmp);
         }
         true
     };
@@ -239,20 +254,27 @@ fn worker_loop(
                 turn_id,
                 gen,
                 speaker,
-                dur_scale,
+                speed,
                 schedule,
+                trim_leading_silence,
             } => {
                 if active_gen.load(Ordering::Acquire) != gen {
                     continue;
                 }
                 let spk = speaker % engine.model.arch.acoustic.num_speakers.max(1);
-                match engine.create_stream(spk, schedule, dur_scale) {
-                    Ok(stream) => {
+                match engine.create_stream_with_speed(spk, schedule, speed) {
+                    Ok(mut stream) => {
+                        if trim_leading_silence {
+                            // XSR v1.1.0 native 30 ms lead-silence clamp before Vocos synthesis.
+                            stream.set_max_lead_sil_ms(30);
+                        }
                         active = Some(ActiveSynth {
                             turn_id,
                             gen,
                             stream,
+                            trimmer: LeadingSilenceTrimmer::new(trim_leading_silence),
                             started_at: Instant::now(),
+                            text_received: false,
                             emitted_first: false,
                             alignment: AlignmentTracker::new(),
                         });
@@ -270,8 +292,9 @@ fn worker_loop(
                     active = None;
                     continue;
                 }
-                if !st.emitted_first && st.alignment.total_samples() == 0 {
+                if !st.text_received {
                     // Reset TTFA clock to first text arrival so TTFA reflects pure TTS latency.
+                    st.text_received = true;
                     st.started_at = Instant::now();
                 }
                 st.alignment.record_text_push(delta.len());
@@ -280,7 +303,15 @@ fn worker_loop(
                     active = None;
                     continue;
                 }
-                if !drain_ready(st, &active_gen, &sink, &ev_tx, &mut pcm_tmp, &mut mel_tmp) {
+                if !drain_ready(
+                    st,
+                    &active_gen,
+                    &sink,
+                    &ev_tx,
+                    &mut pcm_tmp,
+                    &mut trimmed_tmp,
+                    &mut mel_tmp,
+                ) {
                     active = None;
                 }
             }
@@ -301,8 +332,11 @@ fn worker_loop(
                     &sink,
                     &ev_tx,
                     &mut pcm_tmp,
+                    &mut trimmed_tmp,
                     &mut mel_tmp,
                 ) {
+                    st.trimmer.flush(&mut trimmed_tmp);
+                    emit_pcm(&mut st, &sink, &ev_tx, &trimmed_tmp);
                     let _ = ev_tx.try_send(TtsEvent::SynthesisFinished {
                         turn_id: st.turn_id,
                         gen: st.gen,

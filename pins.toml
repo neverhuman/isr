@@ -6,15 +6,15 @@ version = "isr.pins/v1"
 
 [jsr]
 repo = "https://github.com/neverhuman/jsr"
-git_rev = "eedd37be1e6def74a913542a5dc55312266696a2"
-model_release_tag = "v4.2.0"
+git_rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+model_release_tag = "v5.2.0"
 default_model_dir = "~/.local/share/isosyll/model"
 
 [xsr]
 repo = "https://github.com/neverhuman/xsr"
-git_rev = "8835980f3fec660c5c1c4a7f3cdd7cc67b75eef9"
-model_release_tag = "v1.0.0"
-bundle_asset = "xsr-s-mr-v1.0.0-int8-bundle.tar.gz"
+git_rev = "491381dfeba207b4fc62cc86bb65d703758e08d4"
+model_release_tag = "v1.1.0"
+bundle_asset = "xsr-s-mr-v1.1.0-int8-bundle.tar.gz"
 default_model_dir = "~/.local/share/xsr/model"
 
 [fast_llm]

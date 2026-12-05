@@ -3,7 +3,7 @@
 use std::collections::VecDeque;
 
 use isr_audio::{AecStats, BargeInTelemetry, WAVEFORM_BINS};
-use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState};
+use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState, DEFAULT_TTS_SPEED};
 
 use crate::power::PowerSnapshot;
 use crate::tui::fx::{Spring, WaveTrail};
@@ -42,7 +42,7 @@ pub struct AppState {
     pub chimes_enabled: bool,
     pub speaker_id: usize,
     pub num_speakers: usize,
-    pub dur_scale: f32,
+    pub tts_speed: f32,
 
     pub fast_model_label: String,
     pub teacher_label: String,
@@ -115,7 +115,7 @@ impl AppState {
             chimes_enabled: true,
             speaker_id,
             num_speakers: num_speakers.max(1),
-            dur_scale: 1.0,
+            tts_speed: DEFAULT_TTS_SPEED,
             fast_model_label,
             teacher_label,
             mic_label,

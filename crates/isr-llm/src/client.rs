@@ -14,9 +14,16 @@ use crate::speech_filter::{FilterAction, SpeechTextFilter};
 
 #[derive(Debug, Clone, Default)]
 pub struct FastLlmMetrics {
+    /// Request submitted -> first nonempty token (including reasoning/thinking tokens).
+    pub ttft_any_ms: f64,
+    /// Request submitted -> first visible spoken answer token (excluding `<think>`/control tokens).
     pub ttft_ms: f64,
     pub total_ms: f64,
     pub tokens: usize,
+    pub reasoning_tokens: usize,
+    pub prompt_tokens: Option<usize>,
+    pub completion_tokens: Option<usize>,
+    pub decode_tok_s: f64,
     pub cancelled: bool,
 }
 
@@ -139,19 +146,24 @@ impl FastLlmClient {
 
         let mut filter = SpeechTextFilter::new();
         let mut full_text = String::new();
-        let mut ttft_ms = 0.0;
+        let mut ttft_any_ms = 0.0f64;
+        let mut ttft_ms = 0.0f64;
         let mut tokens = 0usize;
 
         for word in reply.split_inclusive(' ') {
             if cancel.is_cancelled() {
+                let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
                 let _ = out_tx
                     .send(StreamDelta::Done {
                         full_text,
                         metrics: FastLlmMetrics {
+                            ttft_any_ms,
                             ttft_ms,
-                            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            total_ms,
                             tokens,
+                            decode_tok_s: compute_decode_tok_s(tokens, ttft_any_ms, total_ms),
                             cancelled: true,
+                            ..Default::default()
                         },
                     })
                     .await;
@@ -159,14 +171,18 @@ impl FastLlmClient {
             }
             tokio::select! {
                 _ = cancel.cancelled() => {
+                    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let _ = out_tx
                         .send(StreamDelta::Done {
                             full_text,
                             metrics: FastLlmMetrics {
+                                ttft_any_ms,
                                 ttft_ms,
-                                total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                total_ms,
                                 tokens,
+                                decode_tok_s: compute_decode_tok_s(tokens, ttft_any_ms, total_ms),
                                 cancelled: true,
+                                ..Default::default()
                             },
                         })
                         .await;
@@ -175,12 +191,15 @@ impl FastLlmClient {
                 _ = tokio::time::sleep(Duration::from_millis(8)) => {}
             }
             tokens += 1;
-            if ttft_ms == 0.0 {
-                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+            if ttft_any_ms == 0.0 {
+                ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
             }
             for act in filter.push(word) {
                 match act {
                     FilterAction::Speak(s) => {
+                        if ttft_ms == 0.0 && !s.trim().is_empty() {
+                            ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                        }
                         full_text.push_str(&s);
                         let _ = out_tx.send(StreamDelta::Text(s)).await;
                     }
@@ -193,6 +212,9 @@ impl FastLlmClient {
         for act in filter.finish() {
             match act {
                 FilterAction::Speak(s) => {
+                    if ttft_ms == 0.0 && !s.trim().is_empty() {
+                        ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
                     full_text.push_str(&s);
                     let _ = out_tx.send(StreamDelta::Text(s)).await;
                 }
@@ -202,14 +224,18 @@ impl FastLlmClient {
             }
         }
 
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let _ = out_tx
             .send(StreamDelta::Done {
                 full_text,
                 metrics: FastLlmMetrics {
+                    ttft_any_ms,
                     ttft_ms,
-                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    total_ms,
                     tokens,
+                    decode_tok_s: compute_decode_tok_s(tokens, ttft_any_ms, total_ms),
                     cancelled: false,
+                    ..Default::default()
                 },
             })
             .await;
@@ -281,18 +307,28 @@ impl FastLlmClient {
         let mut line_buf = String::new();
         let mut filter = SpeechTextFilter::new();
         let mut full_text = String::new();
+        let mut ttft_any_ms = 0.0f64;
         let mut ttft_ms = 0.0f64;
         let mut tokens = 0usize;
+        let mut reasoning_tokens = 0usize;
+        let mut prompt_tokens: Option<usize> = None;
+        let mut completion_tokens: Option<usize> = None;
 
         loop {
             let next_chunk = tokio::select! {
                 _ = cancel.cancelled() => {
+                    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
                     let _ = out_tx.send(StreamDelta::Done {
                         full_text,
                         metrics: FastLlmMetrics {
+                            ttft_any_ms,
                             ttft_ms,
-                            total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                            total_ms,
                             tokens,
+                            reasoning_tokens,
+                            prompt_tokens,
+                            completion_tokens,
+                            decode_tok_s: compute_decode_tok_s(tokens + reasoning_tokens, ttft_any_ms, total_ms),
                             cancelled: true,
                         },
                     }).await;
@@ -326,15 +362,34 @@ impl FastLlmClient {
                     break;
                 }
                 if let Ok(val) = serde_json::from_str::<Value>(data) {
+                    if let Some(usage) = val.get("usage") {
+                        if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                            prompt_tokens = Some(pt as usize);
+                        }
+                        if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                            completion_tokens = Some(ct as usize);
+                        }
+                    }
+                    if let Some(r_text) = extract_delta_reasoning(&val) {
+                        if !r_text.is_empty() {
+                            reasoning_tokens += 1;
+                            if ttft_any_ms == 0.0 {
+                                ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            }
+                        }
+                    }
                     if let Some(delta_text) = extract_delta_content(&val) {
                         if !delta_text.is_empty() {
                             tokens += 1;
-                            if ttft_ms == 0.0 {
-                                ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                            if ttft_any_ms == 0.0 {
+                                ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
                             }
                             for act in filter.push(delta_text) {
                                 match act {
                                     FilterAction::Speak(s) => {
+                                        if ttft_ms == 0.0 && !s.trim().is_empty() {
+                                            ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        }
                                         full_text.push_str(&s);
                                         let _ = out_tx.send(StreamDelta::Text(s)).await;
                                     }
@@ -352,6 +407,9 @@ impl FastLlmClient {
         for act in filter.finish() {
             match act {
                 FilterAction::Speak(s) => {
+                    if ttft_ms == 0.0 && !s.trim().is_empty() {
+                        ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
                     full_text.push_str(&s);
                     let _ = out_tx.send(StreamDelta::Text(s)).await;
                 }
@@ -361,17 +419,33 @@ impl FastLlmClient {
             }
         }
 
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_gen = completion_tokens.unwrap_or(tokens + reasoning_tokens);
         let _ = out_tx
             .send(StreamDelta::Done {
                 full_text,
                 metrics: FastLlmMetrics {
+                    ttft_any_ms,
                     ttft_ms,
-                    total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    total_ms,
                     tokens,
+                    reasoning_tokens,
+                    prompt_tokens,
+                    completion_tokens,
+                    decode_tok_s: compute_decode_tok_s(total_gen, ttft_any_ms, total_ms),
                     cancelled: false,
                 },
             })
             .await;
+    }
+}
+
+fn compute_decode_tok_s(total_tokens: usize, ttft_any_ms: f64, total_ms: f64) -> f64 {
+    let decode_ms = total_ms - ttft_any_ms;
+    if total_tokens > 1 && decode_ms > 0.5 {
+        (total_tokens - 1) as f64 / (decode_ms / 1000.0)
+    } else {
+        0.0
     }
 }
 
@@ -380,6 +454,14 @@ fn extract_delta_content(val: &Value) -> Option<&str> {
         .get(0)?
         .get("delta")?
         .get("content")?
+        .as_str()
+}
+
+fn extract_delta_reasoning(val: &Value) -> Option<&str> {
+    let delta = val.get("choices")?.get(0)?.get("delta")?;
+    delta
+        .get("reasoning_content")
+        .or_else(|| delta.get("reasoning"))?
         .as_str()
 }
 
