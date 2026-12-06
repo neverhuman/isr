@@ -337,13 +337,13 @@ impl Drop for AsrStreamer {
     }
 }
 
-/// Checks if a short candidate transcript captured during `SoftDuck` is mostly echo from the
-/// assistant's currently spoken window.
+/// Checks if a short candidate transcript captured during `SoftDuck` or right after playback
+/// is mostly echo from the assistant's currently spoken window.
 pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
     let norm = |s: &str| -> Vec<String> {
         s.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .map(|w| w.trim_matches('\'').to_ascii_lowercase())
             .filter(|w| !w.is_empty())
-            .map(|w| w.to_ascii_lowercase())
             .collect()
     };
     let cand = norm(candidate);
@@ -354,8 +354,18 @@ pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
     if ref_words.is_empty() {
         return false;
     }
-    let matched = cand.iter().filter(|w| ref_words.contains(w)).count();
-    (matched as f32 / cand.len() as f32) >= 0.70
+    let matched = cand
+        .iter()
+        .filter(|w| {
+            ref_words.iter().any(|r| {
+                r == *w
+                    || (w.len() >= 3
+                        && r.len() >= 3
+                        && (r.starts_with(w.as_str()) || w.starts_with(r.as_str())))
+            })
+        })
+        .count();
+    (matched as f32 / cand.len() as f32) >= 0.65
 }
 
 fn packet_is_quiet(pcm: &[i16]) -> bool {

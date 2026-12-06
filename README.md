@@ -1,85 +1,85 @@
-# ISR — Ultra-Fast Full-Duplex Voice TUI (JSR + Fast LLM + XSR + Async Teacher)
+# ISR — Heard · Known · Said (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
-A single pure-Rust full-duplex voice assistant TUI pinning:
-- **[`neverhuman/jsr`](https://github.com/neverhuman/jsr)** (`5b69bf1a`, `v5.2.0`): always-on 160 ms streaming INT8 ASR on 1 CPU core (`31.5×` RT Zen 2 / `70–88×` RT M4 Max), compute-gated SIMD phonemes (`--phonemes off` low-power default), 20 ms fine-grained hangover, and async commit-pass refinement
-- **[`neverhuman/xsr`](https://github.com/neverhuman/xsr)** (`491381df`, `v1.1.0`): dual-streaming INT8 TTS (`create_stream_with_speed`, default `1.50×`, `0.50×–2.00×`, `win_samples=480` + `periodic_hann`, native 30 ms lead-silence clamp, 32-tap Polyphase Kaiser-Sinc `>95 dB` CoreAudio resampler + zero-alloc playback)
-- **Ultra-Fast Local Reasoning Model**: OpenAI-compatible SSE streaming (`mlx_lm.server` on Mac or `llama-server`/`vLLM` on Linux) defaulting to **`Qwen3.5-4B-4bit`** with **`enable_thinking: false`** on the fast path, plus presets for `Qwen3.5-2B-4bit` (`2b`) and `LFM2.5-1.2B-Instruct-4bit` (`1b`), compact local memory injection, and fast route/tool interception (`escalate_deep`, `memory_save`).
-- **Zero-Compute Low-Power Always-On Sleep Gate (`ultra-gate::Sentinel0`)**: Pure-integer 10 ms wake gate from `neverhuman/jsr` pauses JSR Conformer ASR completely (**0% ASR compute**) after 2.0 s of silence while maintaining a **600 ms pre-roll journal** so first syllables are never clipped on wake. Paired with an **adaptive TUI cadence** (**4 Hz** in `Dormant` sleep vs **35 Hz** active) and a live OS **CPU% / RSS MB / Sleep-duty %** power HUD.
-- **JARVIS Visual Presence & Tactile Feel**: High-resolution Unicode Braille (`2×4` subpixel) animated **Arc Core orb** with critically-damped `Spring` physics (`ω=14 rad/s`), dual-channel 4-frame phosphor oscilloscope, **JARVIS Zen vs Studio** layout toggle (`z`), optional zero-asset synthesized harmonic chimes (`c`), optional **Wake-Word Guard** (`w` / `--wake-word jarvis` with 15 s conversational window), and instant fast-path local tools (`get_time`, `set_speed`, `set_voice`, `memory_save`, `escalate_deep`).
-- **Natural Open-Speaker Interruptions (Pure-Rust NLMS AEC + 2-Stage Barge-In)**: Delay-aligned 256-tap **Normalized LMS Acoustic Echo Canceller** with Double-Talk Detection (`isr-audio::aec`, **20.7 dB ERLE** on simulated room echo) subtracts speaker echo before `earshot` neural VAD and JSR ASR -> ~80 ms click-free **Soft Duck** (15% gain) -> clean **Hard Interrupt** with 350 ms pre-roll preservation and exact **`spoken_prefix`** history.
-- **Async Large-Model Teacher QA & Live Dataset Curation Studio**: After every completed turn (completely off the critical path), sends `{history, asr_live, asr_commit, fast_response, spoken_prefix, interruption_meta}` to a configurable large reasoning model (**Anthropic Claude**, **Google Gemini**, **OpenAI / OpenRouter**) to score, critique, write a more natural/useful ideal spoken reply, update durable memory, and log into `~/.local/share/isr/dataset/turns.jsonl`. Scroll any past turn directly inside the TUI (`↑`/`↓`), override train-worthiness (`y`/`n`), and export **`mlx_lm.lora` SFT and DPO preference JSONL** with one keypress (`x`).
+[![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
+
+> Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md)
+
+A full-duplex **Rust + TypeScript** voice conversation runtime, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v5.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`v1.1.0`), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+
+## Architecture Highlights
+
+- **Pinned Pure-Rust Speech Spine:** In-process **JSR `v5.2.0`** streaming INT8 ASR + Sentinel-0 sleep gate (`600 ms` pre-roll, zero-drop capture drain) and **XSR `v1.1.0`** multi-segment dual-streaming INT8 TTS (`0.50×–2.00×`, default `1.50×`) with pure-Rust 256-tap NLMS AEC and 2-stage barge-in.
+- **Full-Duplex Floor (`isr-floor`):** F1 dynamic end-of-turn hangover (`160–900 ms`), F3 `300 ms` merge window (no false interrupts during thinking), F4 continuous overlap classification (natural *"mm-hm"* / *"okay"* backchannels keep speaking without killing the answer!), and Initiative Gate (`Info | Warn | Page`).
+- **The Tape (`isr-tape`, `isr.tape/v1`):** Single-writer (`WriterLease`), SHA-256 hash-chained, 6-lane causal log (`heard | known | thought | did | said | meta`) + content-addressed blob store + rebuildable SQLite WAL index (`index.sqlite`) + Private Mode (`p`) & retroactive `isr tape redact` tombstoning.
+- **Bidirectional MCP `2026-07-28` (`isr-mcp` & `isrd`):**
+  - **Outward MCP Server:** `isrd` (or embedded in `isr tui`) serves Streamable HTTP on `127.0.0.1:18910` (`/mcp`, `/health`, live SSE `/events`) and `--stdio` (Claude Code plugin in [`plugin/`](plugin/)).
+  - **Inward MCP Client Hub:** Persistent supervised stdio connections with scrubbed environments, catalog SHA-256 pinning, Policy Gate + taint escalation, and **5 built-in TypeScript MCP servers** (`@isr/mcp-macos-context`, `@isr/mcp-dev-workspace`, `@isr/mcp-fleet-monitor`, `@isr/mcp-calendar-reminders`, `@isr/mcp-web-research`).
+- **ISR Curation & Forensic Studio (`packages/isr-studio`):** Real-time SSE web cockpit (`http://127.0.0.1:18911`) displaying all 6 Tape lanes (`Heard`/`Known`/`Thought`/`Did`/`Said` with strikethrough `unspoken_text`), live World State, 1-keystroke blind A/B calibration (`A`/`B`/`T`/`N`), and an interactive Live Test Console.
+- **Critic v2 & The Forge (`isr-critic`, `isr-forge`):** 10 free deterministic signals + Critic-Clean Rate (`CCR`), reversible local PII redaction (local-by-default privacy — cloud requires explicit `allow_cloud = true`), immutable `H(conversation_id) mod 100` sealed splits (`TRAIN 0–84 / DEV 85–94 / CONFIRM 95–99`), registered gates `G1–G7`, and atomic adapter promotion/rollback.
 
 ---
 
-## Quick Start (Apple Silicon Mac — 1 Command)
+## Quick Start (Live Voice + Studio Testing)
 
 ```bash
-git clone https://github.com/neverhuman/isr && cd isr
-export ANTHROPIC_API_KEY=...            # or GEMINI_API_KEY / OPENAI_API_KEY / OPENROUTER_API_KEY
-./ops/launch-mac.sh 4b                  # installs models, starts mlx_lm.server (Qwen3.5-4B-4bit), launches TUI!
-```
+# 1. Verify environment, models, Tape, and built TypeScript MCP servers
+cargo run -p isr-cli -- doctor
 
-Or run each step manually:
+# 2. Terminal 1 — Start fast local LLM + full-duplex voice TUI (auto-writes 6-lane Tape + serves MCP on :18910)
+./ops/launch-mac.sh 4b
 
-```bash
-./ops/install-models.sh                 # downloads pinned JSR (v4.2.0) & XSR (v1.0.0) INT8 bundles
-./ops/start-fast-llm-mac.sh 4b          # Terminal 1: Qwen3.5-4B-4bit (or 2b / 1b)
-cargo run --release -p isr-cli -- tui   # Terminal 2: full-duplex TUI (add --zen for full-focus JARVIS mode)
+# 3. Terminal 2 — Open ISR Curation & Forensic Studio at http://127.0.0.1:18911
+./ops/launch-studio.sh
 ```
 
 ### Interactive TUI Controls
-- **Speak naturally**: Sentinel-0 wakes JSR instantaneously from `Dormant` sleep (replaying 600 ms pre-roll); live partials appear in real time and XSR begins speaking in ~8–25 ms.
-- **Interrupt anytime**: Speak over the assistant for automatic NLMS-AEC 2-stage barge-in, or press **`Space` / `Esc`** to cut immediately.
-- **`z`**: Toggle **JARVIS Zen** mode (hero Arc Core + clean subtitles) vs **Studio** mode (dual Braille oscilloscopes + AEC + Teacher Curation Studio).
-- **`s`**: Toggle Low-Power **Sleep Gate** (`AUTO-SLEEP` Sentinel-0 vs `ALWAYS-HOT`).
-- **`w`**: Toggle **Wake-Word Guard** (`Direct` vs `Wake: "Jarvis"` with 15 s active conversation window).
-- **`c`**: Toggle subtle synthesized JARVIS tactile chimes (`ON` / `OFF`).
-- **`[` / `]`**, **`Ctrl+[` / `Ctrl+]`**, **`Alt+Left` / `Alt+Right`**, **`F9` / `F10`**: Adjust XSR speaking speed live in `0.05×` steps (`0.50×` – `2.00×`, default **`1.50×`**; works even while typing). Press **`Ctrl+0`** (or **`0`**) to reset to `1.50×`. Pass `--speed 1.50` or set `$ISR_SPEED` / `$XSR_SPEED`.
-- **`i`**: Type a prompt directly (works even in headless SSH sessions with `--no-audio`).
-- **`m`**: Mute / unmute microphone.
-- **`e`**: Cycle barge-in mode (`AUTO-AEC` -> `HEADPHONES` -> `STRICT-AEC` -> `PUSH-TO-TALK`).
-- **`Tab` / `Shift+Tab`**: Cycle XSR speaker voice (`0..2337`).
-- **`↑` / `↓`** (or **`k` / `j`**): Scroll historical turns in the Teacher Studio inspector (`End`/`g` snaps back to Live).
-- **`y` / `n`**: Human-in-the-loop override — accept (`✓ TRAIN`) or reject (`✗ SKIP`) the selected turn for fine-tuning (persisted to `turns.jsonl`).
-- **`x`**: Export `mlx_lm.lora` SFT + DPO datasets immediately from inside the TUI.
-- **`F2`**: Cycle color themes (`Obsidian`, `Ember`, `Phosphor`, `Nord`).
-- **`Ctrl+N`**: Start a fresh conversation session (keeps memory & dataset).
-- **`Ctrl+Q`**: Quit.
+- **Speak naturally**: Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels during replies.
+- **`Space` / `Esc`**: Immediate hard interrupt (logs exact `spoken_text` vs `unspoken_text` to The Tape).
+- **`p`**: Toggle **Private Mode** (`consent{scope:"private"}` — excluded from critics & Forge exports).
+- **`z` / `s` / `w` / `c` / `a` / `m` / `e`**: Zen layout / Sleep Gate / Wake-Word / Chimes / `SAFE ↔ ABLIT` / Mute / Barge-in mode.
+- **`[` / `]` / `0`**: Adjust XSR speaking speed (`0.50×–2.00×`, `0` resets to `1.50×`).
+- **`i`**: Type a prompt directly (works headless with `--no-audio`).
+- **`↑`/`↓` + `y`/`n` + `x`**: Inspect turns, label `TRAIN` / `SKIP` onto The Tape, and export SFT/DPO datasets.
 
 ---
 
-## Diagnostics, Benchmarks & Nightly Fast-Model Fine-Tuning
+## Operator CLI, Critic v2, Forge & Local-Parity CI
 
 ```bash
-# Verify compiled JSR/XSR git pins & model bundles
-cargo run --release -p isr-cli -- verify-pins
+# Full Jankurai local-parity CI gate (hygiene, lockfile trust, Rust fmt/clippy/tests/pins/smoke, TS strict build/lint/tests, schema drift)
+bash scripts/ci-local.sh gates
 
-# Check models, audio devices, fast LLM TTFT, and Teacher configuration
-cargo run --release -p isr-cli -- doctor
+# Inspect & verify The Tape
+cargo run -p isr-cli -- tape verify
+cargo run -p isr-cli -- tape migrate-v1
+cargo run -p isr-cli -- tape redact --turn <TURN_ID>
 
-# End-to-end WAV -> JSR INT8 -> Fast LLM -> XSR INT8 -> WAV + Teacher benchmark
-cargo run --release -p isr-cli -- bench --wav sample.wav --fast-backend mock --teacher-provider mock --out-wav out.wav
+# Probe built-in + live TypeScript MCP servers
+cargo run -p isr-cli -- tool list
+cargo run -p isr-cli -- tool probe
 
-# Deterministic open-speaker NLMS AEC + 2-stage barge-in interruption benchmark
-cargo run --release -p isr-cli -- bench-interrupt --wav sample.wav
+# Run Critic v2 signals + Critic-Clean Rate (CCR) report
+cargo run -p isr-cli -- critic run
 
-# Export Teacher-curated turns into mlx_lm.lora SFT + DPO JSONL
-cargo run --release -p isr-cli -- export-dataset --out ./exports
+# Build immutable sealed-split Forge snapshot & manage adapters
+cargo run -p isr-cli -- forge snapshot --id snap-001
+cargo run -p isr-cli -- adapter status
+cargo run -p isr-cli -- adapter rollback
 
-# Train a nightly LoRA adapter on Mac and serve it back to ISR
-./ops/train-mlx-lora.sh 4b
+# Export & drift-check JSON Schemas + TypeScript contracts
+cargo run -p isr-cli -- schema-export --check
 ```
 
 ---
 
 ## Workspace Layout
 
-| Crate | Purpose |
+| Layer | Crates / Packages |
 |---|---|
-| `crates/isr-core` | Unified config, model auto-discovery, pin manifest, state machine, `isr.turn/v1` dataset schema |
-| `crates/isr-audio` | CoreAudio (`cpal`+`rtrb`) / Linux pipe mic capture, Catmull-Rom cubic playback with smooth gain ducking & `RefEnergyRing`, 2-stage `earshot` VAD barge-in |
-| `crates/isr-asr` | Pinned `ultra-engine` (`neverhuman/jsr`) streaming INT8 ASR + non-blocking async commit-pass refiner + echo-overlap filter |
-| `crates/isr-tts` | Pinned `xsr-engine` (`neverhuman/xsr`) dual-streaming INT8 TTS worker with atomic cancellation + spoken-prefix alignment tracker |
-| `crates/isr-llm` | Ultra-fast OpenAI-compatible SSE streaming client (`enable_thinking: false`), streaming `<think>` / `[[ROUTE:...]]` sanitizer, local persistent `MemoryStore` |
-| `crates/isr-teacher` | Async non-blocking OpenAI-compat / Anthropic / Gemini / Mock Teacher QA worker, append-only `turns.jsonl`, `mlx_lm.lora` SFT + DPO exporter |
-| `crates/isr-cli` | Single interactive `ratatui` TUI (`isr tui`), full-duplex orchestrator, `doctor`, `bench`, `export-dataset`, `verify-pins` |
+| **Pure Contracts & Config** | `crates/isr-core`, `crates/isr-config`, `contracts/schemas/` *(generated)*, `packages/isr-contracts/` *(generated)* |
+| **Causal Ledger (Sole SQLite Owner)** | `crates/isr-tape` |
+| **Real-Time Speech & Floor** | `crates/isr-audio`, `crates/isr-asr`, `crates/isr-tts`, `crates/isr-floor` |
+| **Mind, State, Memory & Tools** | `crates/isr-mind`, `crates/isr-llm`, `crates/isr-state`, `crates/isr-memory`, `crates/isr-tools` |
+| **Headless Runtime & Bidirectional MCP** | `crates/isr-runtime`, `crates/isr-mcp`, `crates/isr-daemon` (`isrd`), `crates/isr-cli` (`isr`), `plugin/` |
+| **Critic v2 & Forge** | `crates/isr-critic`, `crates/isr-teacher`, `crates/isr-forge`, `python/isr_forge/` *(quarantined trainer boundary)* |
+| **TypeScript SDK, Studio & 5 MCP Servers** | `packages/isr-ts-sdk`, `packages/isr-studio`, `packages/mcp-{macos-context,dev-workspace,fleet-monitor,calendar-reminders,web-research}` |

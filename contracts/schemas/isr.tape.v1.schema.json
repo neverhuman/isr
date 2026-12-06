@@ -1,0 +1,82 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.tape.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "conversation_id": {
+      "type": "string"
+    },
+    "entry_sha256": {
+      "type": "string"
+    },
+    "generation_id": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "lane": {
+      "enum": [
+        "heard",
+        "known",
+        "thought",
+        "did",
+        "said",
+        "meta"
+      ]
+    },
+    "payload": {
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    },
+    "prev_sha256": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "isr.tape/v1"
+    },
+    "seq": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "src": {
+      "type": "string"
+    },
+    "t_mono_ns": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "t_wall": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "trace_id": {
+      "type": "string"
+    },
+    "turn_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "schema",
+    "seq",
+    "prev_sha256",
+    "entry_sha256",
+    "t_mono_ns",
+    "t_wall",
+    "session_id",
+    "conversation_id",
+    "generation_id",
+    "lane",
+    "trace_id",
+    "src",
+    "payload"
+  ],
+  "title": "TapeEvent",
+  "type": "object"
+}

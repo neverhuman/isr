@@ -5,14 +5,19 @@ mod bench;
 mod bench_e2e;
 mod bench_interrupt;
 mod doctor;
+mod interrupt_log;
 mod orchestrator;
 mod power;
 mod tui;
+mod ws_bridge;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use isr_core::config::{discover_jsr_model_dir, discover_xsr_model_dir, resolve_fast_model_preset};
+use isr_core::config::{
+    discover_jsr_model_dir, discover_xsr_model_dir, resolve_fast_model_preset,
+    strip_abliterated_suffix,
+};
 use isr_core::{
     validate_tts_speed, BargeInMode, FastBackend, IsrConfig, TeacherProvider, DEFAULT_TTS_SPEED,
     MAX_TTS_SPEED, MIN_TTS_SPEED,
@@ -25,25 +30,38 @@ fn usage() {
     eprintln!(
         "isr — full-duplex pure-Rust voice TUI (pinned JSR ASR + Fast Local LLM + XSR TTS + Async Teacher)\n\n\
          Commands:\n  \
-           isr tui            [OPTIONS]   Launch interactive full-duplex voice TUI\n  \
-           isr doctor         [OPTIONS]   Check models, audio devices, fast LLM TTFT & teacher config\n  \
+           isr tui            [OPTIONS]   Launch interactive full-duplex voice TUI (with live Tape + MCP)\n  \
+           isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
+           isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | redact --turn ID\n  \
+           isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
+           isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
+           isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
+           isr tool           <SUBCMD>    list | probe (built-in + live TypeScript MCP servers)\n  \
+           isr mcp            [--stdio]   Serve MCP 2026-07-28 over stdio or HTTP (127.0.0.1:18910)\n  \
+           isr schema-export  [--check]   Export/verify JSON Schemas & TypeScript contracts\n  \
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
            isr bench-e2e      [OPTIONS]   Single-clock M0–M8 E2E S2S benchmark (--corpus DIR | --wav F)\n  \
            isr bench-interrupt --wav F    Deterministic open-speaker NLMS AEC + barge-in benchmark\n  \
-           isr export-dataset [--out DIR] Export turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
+           isr inspect-interrupts [OPTS]  Forensic summary & frame timeline from interrupts.jsonl\n  \
+           isr export-dataset [--out DIR] Export legacy turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
            isr verify-pins    [--pins F]  Verify pins.toml against compiled JSR/XSR SHAs & bundles\n\n\
          Common Options:\n  \
            --jsr-model DIR                JSR/Isosyll INT8 bundle directory\n  \
            --xsr-model DIR                XSR INT8 bundle directory\n  \
            --data-dir DIR                 Data/memory/dataset dir (default ~/.local/share/isr)\n  \
-           --fast-backend MODE            openai-compat | mock (default openai-compat)\n  \
-           --fast-url URL                 Fast LLM OpenAI-compatible base URL (default http://127.0.0.1:8080/v1)\n  \
-           --fast-model MODEL             Model ID or preset: 4b | 2b | 1b (default 4b = Qwen3.5-4B-4bit)\n  \
+           --fast-backend MODE            openai-compat | ws | mock (default auto from --fast-url)\n  \
+           --fast-url URL                 Fast LLM URL: http://.../v1 or ws://.../v1/ws (default http://127.0.0.1:8080/v1)\n  \
+           --ws-bridge ADDR               Expose live bidirectional TUI WebSocket pipe (e.g. 127.0.0.1:8765)\n  \
+           --fast-model MODEL             Model ID or preset: 35b | 30b | 4b | 2b | 1b (default 4b = Qwen3.5-4B-4bit)\n  \
+           --abliterated-model MODEL      Explicit abliterated (unsafe) model ID (default <fast-model>:abliterated)\n  \
+           --abliterated                  Start in abliterated (safeties OFF) mode (live toggle: 'a')\n  \
            --enable-thinking              Turn thinking ON for fast path (default: false)\n  \
            --teacher-provider NAME        openai | anthropic | gemini | mock | disabled\n  \
            --teacher-model MODEL          Large reasoning model name for async QA\n  \
            --teacher-url URL              Optional custom base URL for teacher provider\n  \
-           --barge-in MODE                auto | headphones | strict | ptt (default auto)\n  \
+           --barge-in MODE                ptt|off | auto | headphones | strict (default ptt: Space/Esc interrupts)\n  \
+           --interrupt-log FILE           Append-only forensic interruption JSONL path\n  \
+           --no-interrupt-wav             Disable 2 s mic/far/clean WAV dumps on hard interrupts\n  \
            --hangover-ms N                Endpointing silence hangover ms (default 320)\n  \
            --no-sleep-gate                Disable low-power Sentinel-0 ASR sleep gate\n  \
            --sleep-after-ms N             Quiet ms before entering Dormant sleep (default 2000)\n  \
@@ -103,6 +121,12 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     if let Some(b) = get_opt("--barge-in") {
         cfg.barge_in_mode = BargeInMode::parse(&b)?;
     }
+    if let Some(il) = get_opt("--interrupt-log") {
+        cfg.interrupt_log_path = Some(PathBuf::from(il));
+    }
+    if has_flag("--no-interrupt-wav") {
+        cfg.dump_interrupt_wavs = false;
+    }
     if has_flag("--no-sleep-gate") {
         cfg.sleep_gate_enabled = false;
     }
@@ -146,14 +170,37 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     if has_flag("--no-trim-leading-silence") {
         cfg.trim_leading_silence = false;
     }
-    if let Some(fb) = get_opt("--fast-backend") {
-        cfg.fast_backend = FastBackend::parse(&fb)?;
-    }
+    let explicit_backend = get_opt("--fast-backend");
     if let Some(u) = get_opt("--fast-url") {
+        if explicit_backend.is_none() {
+            if u.starts_with("ws://") || u.starts_with("wss://") {
+                cfg.fast_backend = FastBackend::WebSocket;
+            } else if u.starts_with("http://") || u.starts_with("https://") {
+                cfg.fast_backend = FastBackend::OpenAiCompat;
+            }
+        }
         cfg.fast_url = u;
     }
+    if let Some(fb) = explicit_backend {
+        cfg.fast_backend = FastBackend::parse(&fb)?;
+    }
+    if let Some(wb) = get_opt("--ws-bridge") {
+        let clean = wb.trim().to_owned();
+        cfg.ws_bridge = if clean.is_empty() { None } else { Some(clean) };
+    }
     if let Some(m) = get_opt("--fast-model") {
-        cfg.fast_model = resolve_fast_model_preset(&m);
+        let resolved = resolve_fast_model_preset(&m);
+        let (base, wants_ablit) = strip_abliterated_suffix(&resolved);
+        cfg.fast_model = base.to_owned();
+        if wants_ablit {
+            cfg.abliterated = true;
+        }
+    }
+    if let Some(am) = get_opt("--abliterated-model") {
+        cfg.fast_model_abliterated = Some(resolve_fast_model_preset(&am));
+    }
+    if has_flag("--abliterated") {
+        cfg.abliterated = true;
     }
     if has_flag("--enable-thinking") {
         cfg.enable_thinking = true;
@@ -203,7 +250,10 @@ async fn run() -> Result<(), String> {
 
     match cmd {
         "tui" => {
-            let theme = ThemeKind::parse(&get_opt("--theme").unwrap_or_else(|| "obsidian".into()))?;
+            let theme = match get_opt("--theme") {
+                Some(name) => ThemeKind::parse(&name)?,
+                None => ThemeKind::Obsidian,
+            };
             let smoke_render = has_flag("--smoke-render");
             tui::run_tui(cfg, theme, smoke_render)
         }
@@ -212,6 +262,13 @@ async fn run() -> Result<(), String> {
             let pins_path = PathBuf::from(get_opt("--pins").unwrap_or_else(|| "pins.toml".into()));
             doctor::run_verify_pins(&pins_path, &cfg)
         }
+        "schema-export" => run_schema_export(has_flag("--check")),
+        "tape" => run_tape_cmd(rest, &cfg.data_dir),
+        "critic" => run_critic_cmd(rest, &cfg.data_dir),
+        "forge" => run_forge_cmd(rest, &cfg.data_dir),
+        "adapter" => run_adapter_cmd(rest, &cfg.data_dir),
+        "tool" => run_tool_cmd(rest, &cfg.data_dir),
+        "mcp" => run_mcp_cmd(rest, &cfg.data_dir).await,
         "export-dataset" => {
             let out_dir = PathBuf::from(get_opt("--out").unwrap_or_else(|| "exports".into()));
             let store = DatasetStore::open(&cfg.data_dir)?;
@@ -271,7 +328,306 @@ async fn run() -> Result<(), String> {
             );
             bench_interrupt::run_bench_interrupt(cfg, &wav)
         }
+        "inspect-interrupts" => {
+            let log_path = get_opt("--log")
+                .map(PathBuf::from)
+                .or(cfg.interrupt_log_path.clone())
+                .unwrap_or_else(|| cfg.data_dir.join("logs/interrupts.jsonl"));
+            let last_n = get_opt("--last")
+                .map(|s| s.parse::<usize>().map_err(|e| format!("--last: {e}")))
+                .transpose()?
+                .unwrap_or(20);
+            interrupt_log::run_inspect_interrupts(interrupt_log::InspectInterruptsOptions {
+                log_path,
+                session_id: get_opt("--session"),
+                last_n,
+                show_frames: has_flag("--frames"),
+                hard_only: has_flag("--hard-only"),
+                json_out: has_flag("--json"),
+            })
+        }
         other => Err(format!("unknown command '{other}' (run `isr --help`)")),
+    }
+}
+
+fn run_schema_export(check_only: bool) -> Result<(), String> {
+    let schemas_dir = PathBuf::from("contracts/schemas");
+    let ts_path = PathBuf::from("packages/isr-contracts/src/generated/index.ts");
+
+    if !check_only {
+        std::fs::create_dir_all(&schemas_dir).map_err(|e| format!("create schemas dir: {e}"))?;
+        if let Some(parent) = ts_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create ts generated dir: {e}"))?;
+        }
+    }
+
+    for (file_name, schema_val) in isr_core::canonical_json_schemas() {
+        let path = schemas_dir.join(file_name);
+        let expected = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&schema_val).map_err(|e| e.to_string())?
+        );
+        if check_only {
+            let actual = std::fs::read_to_string(&path)
+                .map_err(|e| format!("schema drift: missing {}: {e}", path.display()))?;
+            if actual != expected {
+                return Err(format!(
+                    "schema drift detected in {} (re-run `cargo run -p isr-cli -- schema-export`)",
+                    path.display()
+                ));
+            }
+        } else {
+            std::fs::write(&path, expected)
+                .map_err(|e| format!("write {}: {e}", path.display()))?;
+        }
+    }
+
+    let expected_ts = isr_core::canonical_typescript_contracts();
+    if check_only {
+        let actual_ts = std::fs::read_to_string(&ts_path)
+            .map_err(|e| format!("TS contract drift: missing {}: {e}", ts_path.display()))?;
+        if actual_ts != expected_ts {
+            return Err(format!(
+                "TypeScript contract drift detected in {} (re-run `cargo run -p isr-cli -- schema-export`)",
+                ts_path.display()
+            ));
+        }
+        println!("OK: JSON Schemas and TypeScript contracts match isr-core with zero drift");
+    } else {
+        std::fs::write(&ts_path, expected_ts)
+            .map_err(|e| format!("write {}: {e}", ts_path.display()))?;
+        println!(
+            "Exported JSON Schemas -> {} and TS contracts -> {}",
+            schemas_dir.display(),
+            ts_path.display()
+        );
+    }
+    Ok(())
+}
+
+fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("verify");
+    let store = isr_tape::TapeStore::open(data_dir)?;
+    match sub {
+        "verify" => {
+            let v = store.verify_chain()?;
+            println!(
+                "OK: Tape verified ({} events, head_seq={}, head_sha256={})",
+                v.total_events, v.head_seq, v.head_sha256
+            );
+            Ok(())
+        }
+        "rebuild-index" => {
+            let n = store.rebuild_index()?;
+            println!("OK: Rebuilt index.sqlite with {n} events");
+            Ok(())
+        }
+        "migrate-v1" => {
+            let legacy = data_dir.join("dataset/turns.jsonl");
+            let n = store.migrate_legacy_v1(&legacy)?;
+            println!("OK: Imported {n} legacy turns from {}", legacy.display());
+            Ok(())
+        }
+        "redact" => {
+            let turn_id = rest
+                .windows(2)
+                .find(|w| w[0] == "--turn")
+                .map(|w| w[1].as_str())
+                .ok_or("usage: isr tape redact --turn <TURN_ID>")?;
+            let deleted = store.redact_turn(turn_id, "cli_redact")?;
+            println!("OK: Tombstoned turn {turn_id} and deleted {deleted} payload blobs");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|redact)"
+        )),
+    }
+}
+
+fn run_forge_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("snapshot");
+    match sub {
+        "snapshot" => {
+            let id = rest
+                .windows(2)
+                .find(|w| w[0] == "--id")
+                .map(|w| w[1].clone())
+                .unwrap_or_else(|| format!("snap-{}", chrono::Utc::now().format("%Y%m%d-%H%M%S")));
+            let out = rest
+                .windows(2)
+                .find(|w| w[0] == "--out")
+                .map(|w| PathBuf::from(&w[1]))
+                .unwrap_or_else(|| data_dir.join("datasets").join(&id));
+            let store = isr_tape::TapeStore::open(data_dir)?;
+            let manifest = isr_forge::build_snapshot(&store, &id, &out)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr forge` subcommand '{other}' (expected snapshot)"
+        )),
+    }
+}
+
+async fn run_mcp_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let mut cfg = isr_config::LayeredConfig::default();
+    cfg.paths.data_dir = data_dir.display().to_string();
+    let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+    let hub = isr_mcp::McpClientHub::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        let attached = hub.attach_builtin_ts_servers(&cwd, &rt);
+        if !attached.is_empty() {
+            let _ = hub.refresh_world_state(&rt);
+        }
+    }
+    if rest.iter().any(|a| a == "--stdio") {
+        isr_mcp::serve_stdio(rt)
+    } else {
+        let addr = rest
+            .windows(2)
+            .find(|w| w[0] == "--http")
+            .map(|w| w[1].as_str())
+            .unwrap_or(isr_config::DEFAULT_HTTP_ADDR);
+        eprintln!("[isr mcp] listening on http://{addr}/mcp (SSE Tape at /events)");
+        isr_mcp::serve_http(rt, addr).await
+    }
+}
+
+fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("run");
+    if sub != "run" {
+        return Err(format!(
+            "unknown `isr critic` subcommand '{sub}' (expected run)"
+        ));
+    }
+    let limit = rest
+        .windows(2)
+        .find(|w| w[0] == "--limit")
+        .and_then(|w| w[1].parse::<usize>().ok())
+        .unwrap_or(100);
+    let store = isr_tape::TapeStore::open(data_dir)?;
+    let turns = store.recent_turns(limit)?;
+    let persona = isr_core::PersonaConfig::default();
+
+    let mut evaluated = 0usize;
+    let mut clean_count = 0usize;
+    let mut signal_counts: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut recent_openers: Vec<String> = Vec::new();
+
+    for (idx, tv) in turns.iter().enumerate() {
+        if tv.outcome == Some(isr_core::TurnOutcome::Private) || store.is_tombstoned(&tv.turn_id)? {
+            continue;
+        }
+        let next_user = idx.checked_sub(1).map(|i| turns[i].asr_live_raw.as_str());
+        let (signals, _metrics) =
+            isr_critic::detect_signals(tv, next_user, &persona, &recent_openers);
+        let opener = isr_critic::opening_trigram(&tv.spoken_text);
+        if !opener.is_empty() {
+            recent_openers.push(opener);
+        }
+        let has_defect = signals
+            .iter()
+            .any(|s| s != "positive_ack" && s != "asr_doubt");
+        if !has_defect {
+            clean_count += 1;
+        }
+        for s in &signals {
+            *signal_counts.entry(s.clone()).or_insert(0) += 1;
+        }
+        let dossier_sha =
+            isr_core::sha256_hex(serde_json::to_string(tv).unwrap_or_default().as_bytes());
+        let _ = store.append(
+            tv.session_id.clone(),
+            tv.conversation_id.clone(),
+            Some(tv.turn_id.clone()),
+            0,
+            "critic-run",
+            "isr-critic",
+            isr_core::TapePayload::CriticSignals {
+                turn_id: tv.turn_id.clone(),
+                signals,
+                dossier_sha256: dossier_sha,
+            },
+        )?;
+        evaluated += 1;
+    }
+
+    let ccr = if evaluated == 0 {
+        100.0
+    } else {
+        (clean_count as f64 * 100.0) / evaluated as f64
+    };
+    println!("Critic v2 Summary: evaluated={evaluated}, clean={clean_count}, CCR={ccr:.1}%");
+    for (sig, count) in signal_counts {
+        println!("  signal {sig}: {count}");
+    }
+    Ok(())
+}
+
+fn run_adapter_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("status");
+    let reg = isr_forge::AdapterRegistry::open(&data_dir.join("adapters"))?;
+    match sub {
+        "status" | "list" => {
+            let active = reg.active()?;
+            println!(
+                "Active adapter: {}",
+                active.as_deref().unwrap_or("<none (base model)>")
+            );
+            Ok(())
+        }
+        "rollback" => {
+            let prev = reg.rollback()?;
+            println!("OK: Rolled back active adapter -> {prev}");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr adapter` subcommand '{other}' (expected status|list|rollback)"
+        )),
+    }
+}
+
+fn run_tool_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            let reg = isr_tools::ToolRegistry::with_builtins();
+            println!(
+                "Built-in tools (catalog_sha256={}):",
+                &reg.catalog_sha256()[..12]
+            );
+            for spec in reg.list() {
+                println!(
+                    "  - {:24} [{:?} | {:?}] {}",
+                    spec.name, spec.card.side_effect, spec.card.confirm, spec.description
+                );
+            }
+            Ok(())
+        }
+        "probe" => {
+            let mut cfg = isr_config::LayeredConfig::default();
+            cfg.paths.data_dir = data_dir.display().to_string();
+            let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+            let hub = isr_mcp::McpClientHub::new();
+            let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+            let attached = hub.attach_builtin_ts_servers(&cwd, &rt);
+            let state_count = hub.refresh_world_state(&rt);
+            println!(
+                "Probed built-in TypeScript MCP servers: {:?} ({state_count} ambient state resources)",
+                attached
+            );
+            for spec in rt.list_tools()? {
+                println!("  - {:32} ({})", spec.name, spec.server);
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr tool` subcommand '{other}' (expected list|probe)"
+        )),
     }
 }
 

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "isr": {
+      "command": "isrd",
+      "args": ["--stdio"],
+      "env": {}
+    }
+  }
+}

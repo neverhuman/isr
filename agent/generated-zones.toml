@@ -1,0 +1,13 @@
+schema_version = 1
+
+[[zone]]
+path = "contracts/schemas"
+source = "crates/isr-core/src/contracts.rs"
+command = "cargo run -p isr-cli -- schema-export"
+verify = "bash ops/ci/schema-drift.sh"
+
+[[zone]]
+path = "packages/isr-contracts/src/generated"
+source = "crates/isr-core/src/contracts.rs"
+command = "cargo run -p isr-cli -- schema-export"
+verify = "bash ops/ci/schema-drift.sh"

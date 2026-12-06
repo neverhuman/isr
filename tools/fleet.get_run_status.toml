@@ -1,0 +1,14 @@
+schema = "isr.toolcard/v1"
+tool = "fleet.get_run_status"
+speakable = "check a fleet training run"
+latency_class = "quick"
+side_effect = "read"
+confirm = "none"
+interruptible = true
+filler = ["Checking the fleet.", "Pulling up the run."]
+state_writes = ["fleet/runs/active"]
+enabled_when = "awake"
+
+[[examples]]
+user = "how is the run on xbabe2"
+args = { node = "xbabe2" }

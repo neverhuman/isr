@@ -1,0 +1,15 @@
+schema = "isr.toolcard/v1"
+tool = "calendar.create_event"
+speakable = "add a calendar event"
+latency_class = "quick"
+side_effect = "write_reversible"
+confirm = "readback"
+interruptible = true
+filler = ["One moment.", "Adding that."]
+result_say = "Done. {{title}} is on your calendar for {{start}}."
+state_writes = ["calendar/next_event"]
+enabled_when = "awake"
+
+[[examples]]
+user = "put lunch with Sam on Friday at noon"
+args = { title = "Lunch with Sam", start = "Friday 12:00" }

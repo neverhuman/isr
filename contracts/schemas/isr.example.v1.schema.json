@@ -1,0 +1,30 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.example.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "conversation_id": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "prompt_format_id": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "isr.example/v1"
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "conversation_id",
+    "prompt_format_id",
+    "context_messages_blob",
+    "chosen",
+    "weight",
+    "turn_id"
+  ],
+  "title": "ForgeExample",
+  "type": "object"
+}

@@ -1,0 +1,13 @@
+schema_version = 1
+
+[purity]
+pure_crates = ["crates/isr-core"]
+forbidden_imports = ["std::fs", "std::env", "std::net", "std::process", "rusqlite", "reqwest"]
+
+[database]
+sole_sqlite_owner = "crates/isr-tape"
+
+[python_boundary]
+allowed_paths = ["python/isr_forge", "ops/abliterate_qwen_mlx.py", "ops/abliterate_qwen_torch.py", "ops/abliteration_common.py", "ops/mlx_toggle_server.py", "ops/torch_toggle_server.py", "ops/ws_server_common.py"]
+exception_doc = "python/isr_forge/EXCEPTION.md"
+live_runtime_python = false

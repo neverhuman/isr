@@ -6,6 +6,9 @@
 #
 # Usage:
 #   ./ops/launch-mac.sh                 # defaults to Qwen3.5-4B-4bit (preset 4b), 1.50x TTS speed
+#   ./ops/launch-mac.sh 35b             # Qwen3.5-35B-A3B-4bit (35B MoE, 3B active, ~19 GB)
+#   ./ops/launch-mac.sh 30b             # Qwen3-30B-A3B-Instruct-2507-4bit (30B MoE, 3B active, ~16 GB)
+#   ./ops/launch-mac.sh 35b --abliterated --speed 1.25  # 35B MoE starting in abliterated mode ('a' toggles live)
 #   ./ops/launch-mac.sh --speed 1.25    # pass TUI flags directly (defaults to preset 4b)
 #   ./ops/launch-mac.sh 2b              # Qwen3.5-2B-4bit
 #   ./ops/launch-mac.sh 1b              # LFM2.5-1.2B-Instruct-4bit
@@ -33,6 +36,43 @@ fi
 if [ "${1:-}" = "--" ]; then
   shift
 fi
+
+# Also support passing `--model <preset>`, `--fast-model <preset>`, `--rebuild`, or `--ws` as flags.
+USE_WS=0
+FORCE_REBUILD=0
+TUI_ARGS=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ws)
+      USE_WS=1
+      shift
+      ;;
+    --rebuild)
+      FORCE_REBUILD=1
+      shift
+      ;;
+    --model|--fast-model)
+      if [ $# -lt 2 ]; then
+        echo "[isr-mac] error: $1 requires a value" >&2
+        exit 2
+      fi
+      PRESET="$2"
+      shift 2
+      ;;
+    --model=*)
+      PRESET="${1#--model=}"
+      shift
+      ;;
+    --fast-model=*)
+      PRESET="${1#--fast-model=}"
+      shift
+      ;;
+    *)
+      TUI_ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
 
 PORT="${ISR_FAST_PORT:-8080}"
 HOST="${ISR_FAST_HOST:-127.0.0.1}"
@@ -88,8 +128,16 @@ else
   fi
 fi
 
-if [ ! -x "${ISR_BIN}" ]; then
-  echo "[isr-mac] Building release binary..."
+NEEDS_BUILD=0
+if [ "${FORCE_REBUILD}" -eq 1 ] || [ ! -x "${ISR_BIN}" ]; then
+  NEEDS_BUILD=1
+elif [ "${REPO_ROOT}/Cargo.lock" -nt "${ISR_BIN}" ] \
+  || [ -n "$(find "${REPO_ROOT}/crates" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "${ISR_BIN}" -print -quit 2>/dev/null)" ]; then
+  NEEDS_BUILD=1
+fi
+
+if [ "${NEEDS_BUILD}" -eq 1 ]; then
+  echo "[isr-mac] Building fresh release binary (${ISR_BIN})..."
   (cd "${REPO_ROOT}" && cargo build --release -p isr-cli)
 fi
 
@@ -99,5 +147,18 @@ elif [ -n "${XSR_SPEED:-}" ]; then
   echo "[isr-mac] TTS Speed  : ${XSR_SPEED}x (from \$XSR_SPEED)"
 fi
 
+WS_PORT="${ISR_FAST_WS_PORT:-$((PORT + 1))}"
+if [ "${USE_WS}" -eq 1 ]; then
+  FAST_URL="ws://${HOST}:${WS_PORT}/v1/ws"
+else
+  FAST_URL="http://${HOST}:${PORT}/v1"
+fi
+
 # Do not `exec` here so `trap cleanup EXIT` reliably stops our managed mlx_lm.server on TUI exit.
-"${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "http://${HOST}:${PORT}/v1" "$@"
+"${ISR_BIN}" tui --fast-model "${PRESET}" --fast-url "${FAST_URL}" ${TUI_ARGS[@]+"${TUI_ARGS[@]}"}
+
+INT_LOG="${ISR_INTERRUPT_LOG:-${ISR_DATA_DIR:-${HOME}/.local/share/isr}/logs/interrupts.jsonl}"
+if [ -f "${INT_LOG}" ]; then
+  echo "[isr-mac] Interrupt log: ${INT_LOG}"
+  echo "[isr-mac] Inspect with : ${ISR_BIN} inspect-interrupts --frames"
+fi

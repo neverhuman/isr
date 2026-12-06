@@ -14,7 +14,12 @@ pub enum ChimeKind {
 
 /// Synthesize a gentle, click-free Hann-windowed 16 kHz mono PCM16 chime (~ -26 dBFS).
 pub fn synthesize_chime(kind: ChimeKind) -> Vec<i16> {
-    let sr = SAMPLE_RATE as f32;
+    synthesize_chime_at_rate(kind, SAMPLE_RATE)
+}
+
+/// Synthesize a gentle, click-free Hann-windowed mono PCM16 chime (~ -26 dBFS) at `sample_rate` Hz.
+pub fn synthesize_chime_at_rate(kind: ChimeKind, sample_rate: u32) -> Vec<i16> {
+    let sr = sample_rate.max(8_000) as f32;
     let amp = 1650.0f32; // ~ -26 dBFS: subtle, pleasant, never startling
     match kind {
         ChimeKind::Wake => {
@@ -69,6 +74,17 @@ mod tests {
             assert!(pcm.len() >= 300);
             let peak = pcm.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
             assert!(peak > 100 && peak < 4000, "unexpected chime peak {peak}");
+
+            let pcm24 = synthesize_chime_at_rate(kind, 24_000);
+            assert!(
+                pcm24.len() > pcm.len(),
+                "24 kHz chime should have 1.5x samples"
+            );
+            let peak24 = pcm24.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+            assert!(
+                peak24 > 100 && peak24 < 4000,
+                "unexpected 24 kHz chime peak {peak24}"
+            );
         }
     }
 }

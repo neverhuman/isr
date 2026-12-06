@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Download & verify the pinned JSR/Isosyll (v4.2.0) and XSR (v1.0.0) INT8 model bundles.
+# Download & verify the pinned JSR/Isosyll (v5.2.0) and XSR (v1.1.0) INT8 model bundles.
 # Installs into:
 #   ~/.local/share/isosyll/model
 #   ~/.local/share/xsr/model
 set -euo pipefail
 
 JSR_REPO="${JSR_REPO:-neverhuman/jsr}"
-JSR_TAG="${JSR_TAG:-v4.2.0}"
+JSR_TAG="${JSR_TAG:-v5.2.0}"
 XSR_REPO="${XSR_REPO:-neverhuman/xsr}"
 XSR_TAG="${XSR_TAG:-v1.1.0}"
 

@@ -192,9 +192,17 @@ fn parse_route_payload(payload: &str) -> Option<RoutedTool> {
     if name.is_empty() {
         return None;
     }
+    let arguments = if arg.starts_with('{') && arg.ends_with('}') {
+        match serde_json::from_str::<serde_json::Value>(arg) {
+            Ok(v) if v.is_object() => v,
+            _ => serde_json::json!({ "query": arg }),
+        }
+    } else {
+        serde_json::json!({ "query": arg })
+    };
     Some(RoutedTool {
         name: name.to_owned(),
-        arguments: serde_json::json!({ "query": arg }),
+        arguments,
     })
 }
 
@@ -256,5 +264,19 @@ mod tests {
             routes[0].arguments["query"],
             "explain quantum error correction"
         );
+    }
+
+    #[test]
+    fn parses_json_object_route_arguments() {
+        let mut f = SpeechTextFilter::new();
+        let mut routes = Vec::new();
+        for act in f.push("Checking now. [[ROUTE:fleet.get_run_status|{\"node\":\"xbabe2\"}]]") {
+            if let FilterAction::Route(r) = act {
+                routes.push(r);
+            }
+        }
+        assert_eq!(routes.len(), 1);
+        assert_eq!(routes[0].name, "fleet.get_run_status");
+        assert_eq!(routes[0].arguments["node"], "xbabe2");
     }
 }

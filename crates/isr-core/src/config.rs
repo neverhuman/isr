@@ -7,9 +7,12 @@ use serde::{Deserialize, Serialize};
 pub const JSR_PIN_REV: &str = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e";
 pub const XSR_PIN_REV: &str = "491381dfeba207b4fc62cc86bb65d703758e08d4";
 
+pub const DEFAULT_FAST_MODEL_35B: &str = "mlx-community/Qwen3.5-35B-A3B-4bit";
+pub const DEFAULT_FAST_MODEL_30B: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
 pub const DEFAULT_FAST_MODEL_4B: &str = "mlx-community/Qwen3.5-4B-4bit";
 pub const DEFAULT_FAST_MODEL_2B: &str = "mlx-community/Qwen3.5-2B-4bit";
 pub const DEFAULT_FAST_MODEL_1B: &str = "mlx-community/LFM2.5-1.2B-Instruct-4bit";
+pub const ABLITERATED_MODEL_SUFFIX: &str = ":abliterated";
 
 /// Default intuitive XSR TTS speaking speed multiplier (`1.50` = 50% faster).
 pub const DEFAULT_TTS_SPEED: f32 = 1.50;
@@ -78,9 +81,11 @@ impl BargeInMode {
             "auto" => Ok(Self::Auto),
             "headphones" | "hp" => Ok(Self::Headphones),
             "strict" => Ok(Self::Strict),
-            "ptt" | "push-to-talk" | "push_to_talk" => Ok(Self::PushToTalk),
+            "ptt" | "push-to-talk" | "push_to_talk" | "off" | "disabled" | "manual" => {
+                Ok(Self::PushToTalk)
+            }
             other => Err(format!(
-                "unknown --barge-in '{other}' (expected auto|headphones|strict|ptt)"
+                "unknown --barge-in '{other}' (expected ptt|off|auto|headphones|strict)"
             )),
         }
     }
@@ -109,6 +114,8 @@ impl BargeInMode {
 pub enum FastBackend {
     /// OpenAI-compatible SSE server (`mlx_lm.server`, `llama-server`, `vllm`, `ollama`).
     OpenAiCompat,
+    /// Native low-latency WebSocket streaming server (`ws://.../v1/ws` on Mac MLX or xbabe0-xbabe4).
+    WebSocket,
     /// Deterministic streaming local mock for CI, benchmarks, and offline smoke tests.
     Mock,
 }
@@ -116,12 +123,13 @@ pub enum FastBackend {
 impl FastBackend {
     pub fn parse(s: &str) -> Result<Self, String> {
         match s.to_ascii_lowercase().as_str() {
-            "openai" | "openai-compat" | "mlx" | "llama" | "vllm" | "local" => {
+            "openai" | "openai-compat" | "mlx" | "llama" | "vllm" | "local" | "http" | "sse" => {
                 Ok(Self::OpenAiCompat)
             }
+            "ws" | "wss" | "websocket" | "ws-pipe" => Ok(Self::WebSocket),
             "mock" => Ok(Self::Mock),
             other => Err(format!(
-                "unknown --fast-backend '{other}' (expected openai-compat|mlx|llama|mock)"
+                "unknown --fast-backend '{other}' (expected openai-compat|ws|mlx|llama|mock)"
             )),
         }
     }
@@ -162,13 +170,44 @@ impl TeacherProvider {
     }
 }
 
-/// Resolve shorthand presets (`4b`, `2b`, `1b`) to full MLX model IDs.
+/// Strip any `:abliterated` suffix from a model ID, returning `(base, was_abliterated)`.
+pub fn strip_abliterated_suffix(model: &str) -> (&str, bool) {
+    if let Some(base) = model.strip_suffix(ABLITERATED_MODEL_SUFFIX) {
+        (base, true)
+    } else {
+        (model, false)
+    }
+}
+
+/// Derive the default abliterated virtual model ID for a base model (`<model>:abliterated`).
+pub fn default_abliterated_model_for(base: &str) -> String {
+    let (clean, _) = strip_abliterated_suffix(base);
+    format!("{clean}{ABLITERATED_MODEL_SUFFIX}")
+}
+
+/// Resolve shorthand presets (`4b`, `2b`, `1b`, and optional `:abliterated` / `-abliterated` suffix)
+/// to full MLX model IDs.
 pub fn resolve_fast_model_preset(spec: &str) -> String {
-    match spec.to_ascii_lowercase().as_str() {
+    let trimmed = spec.trim();
+    let (base, ablit) = if let Some(b) = trimmed.strip_suffix(ABLITERATED_MODEL_SUFFIX) {
+        (b, true)
+    } else if let Some(b) = trimmed.strip_suffix("-abliterated") {
+        (b, true)
+    } else {
+        (trimmed, false)
+    };
+    let resolved = match base.to_ascii_lowercase().as_str() {
+        "35b" | "35b-a3b" | "qwen3.5-35b" | "qwen35b" | "30b+" => DEFAULT_FAST_MODEL_35B.to_owned(),
+        "30b" | "30b-a3b" | "qwen3-30b" | "qwen30b" => DEFAULT_FAST_MODEL_30B.to_owned(),
         "4b" | "qwen3.5-4b" | "qwen4b" => DEFAULT_FAST_MODEL_4B.to_owned(),
         "2b" | "qwen3.5-2b" | "qwen2b" => DEFAULT_FAST_MODEL_2B.to_owned(),
         "1b" | "1.2b" | "lfm2.5" | "lfm" => DEFAULT_FAST_MODEL_1B.to_owned(),
-        _ => spec.to_owned(),
+        _ => base.to_owned(),
+    };
+    if ablit {
+        format!("{resolved}{ABLITERATED_MODEL_SUFFIX}")
+    } else {
+        resolved
     }
 }
 
@@ -193,6 +232,10 @@ pub struct IsrConfig {
     pub wake_window_s: u32,
     pub chimes_enabled: bool,
     pub zen_mode: bool,
+    /// Optional custom path for forensic interruption JSONL log (default: `<data_dir>/logs/interrupts.jsonl`).
+    pub interrupt_log_path: Option<PathBuf>,
+    /// Dump synchronized 2 s `mic`/`far`/`clean` WAV snapshots on hard interrupts (default: true).
+    pub dump_interrupt_wavs: bool,
 
     // XSR TTS
     pub speaker_id: usize,
@@ -205,7 +248,13 @@ pub struct IsrConfig {
     // Fast reasoning LLM
     pub fast_backend: FastBackend,
     pub fast_url: String,
+    /// Optional local bind address (e.g. `127.0.0.1:8765`) for the TUI WebSocket pipe server.
+    pub ws_bridge: Option<String>,
     pub fast_model: String,
+    /// Optional explicit abliterated model ID (defaults to `<fast_model>:abliterated` on toggle server).
+    pub fast_model_abliterated: Option<String>,
+    /// Whether the abliterated (safeties-off) variant is currently active.
+    pub abliterated: bool,
     pub fast_api_key: Option<String>,
     pub enable_thinking: bool,
     pub fast_max_tokens: u32,
@@ -216,13 +265,16 @@ pub struct IsrConfig {
     pub teacher_url: Option<String>,
     pub teacher_model: String,
     pub teacher_api_key: Option<String>,
+    /// Explicit opt-in required before any conversation text may leave the local machine (D7).
+    pub allow_cloud: bool,
     pub auto_memory_update: bool,
 }
 
 impl Default for IsrConfig {
     fn default() -> Self {
         let data_dir = default_data_dir();
-        let (teacher_provider, teacher_model, teacher_api_key) = auto_detect_teacher();
+        let allow_cloud = default_allow_cloud_from_env();
+        let (teacher_provider, teacher_model, teacher_api_key) = auto_detect_teacher(allow_cloud);
         Self {
             jsr_model_dir: discover_jsr_model_dir(None),
             xsr_model_dir: discover_xsr_model_dir(None),
@@ -232,7 +284,7 @@ impl Default for IsrConfig {
             no_audio: false,
             asr_threads: 1,
             hangover_ms: 320,
-            barge_in_mode: BargeInMode::Auto,
+            barge_in_mode: BargeInMode::PushToTalk,
             soft_duck_ms: 60,
             hard_interrupt_ms: 120,
             sleep_gate_enabled: true,
@@ -241,16 +293,39 @@ impl Default for IsrConfig {
             wake_window_s: 15,
             chimes_enabled: true,
             zen_mode: false,
+            interrupt_log_path: std::env::var("ISR_INTERRUPT_LOG").ok().map(PathBuf::from),
+            dump_interrupt_wavs: true,
             speaker_id: 0,
             tts_speed: default_tts_speed_from_env(),
             chunk_schedule: "4,8,16".to_owned(),
             trim_leading_silence: true,
-            fast_backend: FastBackend::OpenAiCompat,
+            fast_backend: {
+                let url = std::env::var("ISR_FAST_URL")
+                    .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_owned());
+                if url.starts_with("ws://") || url.starts_with("wss://") {
+                    FastBackend::WebSocket
+                } else {
+                    FastBackend::OpenAiCompat
+                }
+            },
             fast_url: std::env::var("ISR_FAST_URL")
                 .unwrap_or_else(|_| "http://127.0.0.1:8080/v1".to_owned()),
-            fast_model: std::env::var("ISR_FAST_MODEL")
-                .map(|s| resolve_fast_model_preset(&s))
-                .unwrap_or_else(|_| DEFAULT_FAST_MODEL_4B.to_owned()),
+            ws_bridge: std::env::var("ISR_WS_BRIDGE")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty()),
+            fast_model: {
+                let resolved = std::env::var("ISR_FAST_MODEL")
+                    .map(|s| resolve_fast_model_preset(&s))
+                    .unwrap_or_else(|_| DEFAULT_FAST_MODEL_4B.to_owned());
+                strip_abliterated_suffix(&resolved).0.to_owned()
+            },
+            fast_model_abliterated: std::env::var("ISR_ABLITERATED_MODEL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(|s| resolve_fast_model_preset(&s)),
+            abliterated: default_abliterated_from_env(),
             fast_api_key: std::env::var("ISR_FAST_API_KEY").ok(),
             enable_thinking: false,
             fast_max_tokens: 160,
@@ -259,7 +334,8 @@ impl Default for IsrConfig {
             teacher_url: std::env::var("ISR_TEACHER_URL").ok(),
             teacher_model,
             teacher_api_key,
-            auto_memory_update: true,
+            allow_cloud,
+            auto_memory_update: false,
         }
     }
 }
@@ -270,9 +346,68 @@ impl IsrConfig {
     pub fn dur_scale(&self) -> f32 {
         1.0 / self.tts_speed.clamp(MIN_TTS_SPEED, MAX_TTS_SPEED)
     }
+
+    /// Standard (safety-enabled) fast model identifier.
+    pub fn standard_fast_model(&self) -> String {
+        strip_abliterated_suffix(&self.fast_model).0.to_owned()
+    }
+
+    /// Abliterated (safety-removed) fast model identifier.
+    pub fn abliterated_fast_model(&self) -> String {
+        self.fast_model_abliterated
+            .clone()
+            .unwrap_or_else(|| default_abliterated_model_for(&self.fast_model))
+    }
+
+    /// Currently active fast model identifier based on `self.abliterated`.
+    pub fn active_fast_model(&self) -> String {
+        if self.abliterated {
+            self.abliterated_fast_model()
+        } else {
+            self.standard_fast_model()
+        }
+    }
 }
 
-fn auto_detect_teacher() -> (TeacherProvider, String, Option<String>) {
+fn default_abliterated_from_env() -> bool {
+    if let Ok(raw) = std::env::var("ISR_ABLITERATED") {
+        let low = raw.trim().to_ascii_lowercase();
+        if matches!(low.as_str(), "1" | "true" | "yes" | "on") {
+            return true;
+        }
+        if matches!(low.as_str(), "0" | "false" | "no" | "off") {
+            return false;
+        }
+    }
+    if let Ok(model_env) = std::env::var("ISR_FAST_MODEL") {
+        let resolved = resolve_fast_model_preset(&model_env);
+        return strip_abliterated_suffix(&resolved).1;
+    }
+    false
+}
+
+fn default_allow_cloud_from_env() -> bool {
+    std::env::var("ISR_ALLOW_CLOUD")
+        .ok()
+        .map(|raw| {
+            matches!(
+                raw.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
+
+/// Local-by-default teacher detection (D7): never auto-enables cloud egress merely because an
+/// API-key env var exists unless `allow_cloud` is explicitly opted in.
+fn auto_detect_teacher(allow_cloud: bool) -> (TeacherProvider, String, Option<String>) {
+    if !allow_cloud {
+        return (
+            TeacherProvider::Disabled,
+            std::env::var("ISR_TEACHER_MODEL").unwrap_or_else(|_| "none".to_owned()),
+            None,
+        );
+    }
     if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
         if !key.trim().is_empty() {
             return (
@@ -375,9 +510,6 @@ pub fn discover_xsr_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let home = home_dir();
     candidates.push(home.join(".local/share/xsr/model"));
-    candidates.push(PathBuf::from(
-        "/mnt/xbabe3-external/xsr/bundles/v1.0.0/int8",
-    ));
     candidates
         .into_iter()
         .find(|c| c.join("MANIFEST.json").is_file() || c.join("arch.json").is_file())
@@ -434,13 +566,51 @@ mod tests {
 
     #[test]
     fn preset_resolution_works() {
+        assert_eq!(resolve_fast_model_preset("35b"), DEFAULT_FAST_MODEL_35B);
+        assert_eq!(resolve_fast_model_preset("30b"), DEFAULT_FAST_MODEL_30B);
+        assert_eq!(
+            resolve_fast_model_preset("35b:abliterated"),
+            format!("{DEFAULT_FAST_MODEL_35B}{ABLITERATED_MODEL_SUFFIX}")
+        );
+        assert_eq!(
+            resolve_fast_model_preset("30b-abliterated"),
+            format!("{DEFAULT_FAST_MODEL_30B}{ABLITERATED_MODEL_SUFFIX}")
+        );
         assert_eq!(resolve_fast_model_preset("4b"), DEFAULT_FAST_MODEL_4B);
         assert_eq!(resolve_fast_model_preset("2b"), DEFAULT_FAST_MODEL_2B);
         assert_eq!(resolve_fast_model_preset("1.2b"), DEFAULT_FAST_MODEL_1B);
         assert_eq!(
+            resolve_fast_model_preset("4b:abliterated"),
+            format!("{DEFAULT_FAST_MODEL_4B}{ABLITERATED_MODEL_SUFFIX}")
+        );
+        assert_eq!(
+            resolve_fast_model_preset("4b-abliterated"),
+            format!("{DEFAULT_FAST_MODEL_4B}{ABLITERATED_MODEL_SUFFIX}")
+        );
+        assert_eq!(
             resolve_fast_model_preset("custom/my-lora"),
             "custom/my-lora"
         );
+    }
+
+    #[test]
+    fn abliterated_model_toggle_resolution() {
+        let mut cfg = IsrConfig {
+            fast_model: DEFAULT_FAST_MODEL_4B.to_owned(),
+            fast_model_abliterated: None,
+            abliterated: false,
+            ..Default::default()
+        };
+        assert_eq!(cfg.active_fast_model(), DEFAULT_FAST_MODEL_4B);
+        cfg.abliterated = true;
+        assert_eq!(
+            cfg.active_fast_model(),
+            format!("{DEFAULT_FAST_MODEL_4B}{ABLITERATED_MODEL_SUFFIX}")
+        );
+        cfg.fast_model_abliterated = Some("custom/qwen-ablit".to_owned());
+        assert_eq!(cfg.active_fast_model(), "custom/qwen-ablit");
+        cfg.abliterated = false;
+        assert_eq!(cfg.active_fast_model(), DEFAULT_FAST_MODEL_4B);
     }
 
     #[test]
@@ -475,5 +645,12 @@ mod tests {
         assert!(validate_tts_speed(0.49).is_err());
         assert!(validate_tts_speed(2.01).is_err());
         assert!(validate_tts_speed(f32::NAN).is_err());
+    }
+
+    #[test]
+    fn d7_local_by_default_never_enables_cloud_without_opt_in() {
+        let (provider, _, key) = auto_detect_teacher(false);
+        assert_eq!(provider, TeacherProvider::Disabled);
+        assert!(key.is_none());
     }
 }

@@ -53,18 +53,24 @@ fn run_loop(
     app: &mut AppState,
 ) -> Result<(), String> {
     let mut last_frame = Instant::now();
+    let mut last_draw = Instant::now() - std::time::Duration::from_secs(1);
     loop {
         orch.tick(app);
         let dt_s = last_frame.elapsed().as_secs_f32();
         last_frame = Instant::now();
         app.step_fx(dt_s);
 
-        terminal
-            .draw(|f| render::draw(f, app))
-            .map_err(|e| e.to_string())?;
+        // D2: Decouple adaptive draw cadence (4 Hz Dormant vs 35 Hz Active) from audio polling
+        // cadence (<= 20 ms) so dormant sleep never starves microphone capture.
+        let (draw_interval, _fps) = AdaptiveCadence::poll_interval(app.state, app.input_mode);
+        if last_draw.elapsed() >= draw_interval {
+            terminal
+                .draw(|f| render::draw(f, app))
+                .map_err(|e| e.to_string())?;
+            last_draw = Instant::now();
+        }
 
-        // Power-aware cadence: 4 Hz (250 ms) in Dormant sleep vs 35 Hz (28 ms) while active!
-        let (poll_dur, _fps) = AdaptiveCadence::poll_interval(app.state, app.input_mode);
+        let poll_dur = draw_interval.min(std::time::Duration::from_millis(20));
         if event::poll(poll_dur).map_err(|e| e.to_string())? {
             if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
                 let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -164,6 +170,9 @@ fn run_loop(
                     KeyCode::Char('c') => {
                         orch.toggle_chimes(app);
                     }
+                    KeyCode::Char('a') => {
+                        orch.toggle_abliterated(app);
+                    }
                     KeyCode::Char('[') => {
                         orch.adjust_speed(-TTS_SPEED_STEP, app);
                     }
@@ -179,16 +188,19 @@ fn run_loop(
                     KeyCode::Char('e') => {
                         orch.cycle_barge_in(app);
                     }
+                    KeyCode::Char('p') => {
+                        orch.toggle_private_mode(app);
+                    }
                     KeyCode::Char('t') => {
                         app.show_inspector = !app.show_inspector;
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        app.select_prev_turn();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
                         app.select_next_turn();
                     }
-                    KeyCode::End | KeyCode::Char('g') => {
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        app.select_prev_turn();
+                    }
+                    KeyCode::Home | KeyCode::End | KeyCode::Char('g') => {
                         app.selected_turn = None;
                     }
                     KeyCode::Char('y') => {
@@ -279,6 +291,7 @@ pub fn run_smoke_render() -> Result<(), String> {
             erle_db: 20.7,
             delay_ms: 30.5,
             double_talk: false,
+            ..Default::default()
         };
         app.turns.push(DisplayTurn {
             turn_id: "smoke-1".into(),
@@ -321,13 +334,14 @@ pub fn run_smoke_render() -> Result<(), String> {
 
         for zen in layouts {
             app.zen_mode = zen;
-            for st in states {
-                app.state = st;
-                let backend = TestBackend::new(132, 38);
-                let mut terminal = Terminal::new(backend).map_err(|e| e.to_string())?;
-                terminal
-                    .draw(|f| render::draw(f, &app))
-                    .map_err(|e| e.to_string())?;
+            for ablit in [false, true] {
+                app.abliterated = ablit;
+                for st in states {
+                    app.state = st;
+                    let backend = TestBackend::new(132, 38);
+                    let Ok(mut terminal) = Terminal::new(backend);
+                    let Ok(_) = terminal.draw(|f| render::draw(f, &app));
+                }
             }
         }
     }

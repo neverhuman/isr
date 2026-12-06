@@ -1,7 +1,7 @@
-//! Low-latency streaming 16 kHz PCM16 audio playback with:
+//! Low-latency streaming PCM16 audio playback (16 kHz v1 / 24 kHz v2) with:
 //! - Monotonic generation IDs (`gen_id`) eliminating stop/push races on interruption
 //! - Smooth click-free gain ramping for Stage-1 Soft Ducking (15% gain) and fade-out
-//! - Far-end reference RMS envelope (`RefEnergyRing`) for echo-aware barge-in
+//! - Far-end reference RMS envelope (`RefEnergyRing`) & 16 kHz DAC-clock AEC tap
 //! - Exact per-turn played sample counter (`turn_samples_played`) for `spoken_prefix` tracking.
 
 use std::collections::VecDeque;
@@ -9,12 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use xsr_audio::SAMPLE_RATE;
 #[cfg(target_os = "macos")]
 use xsr_audio::{OutputConditioner, PolyphaseSincResampler};
 
 use crate::aec::RefPcmRing;
 use crate::barge_in::RefEnergyRing;
+use crate::SAMPLE_RATE as AEC_SAMPLE_RATE;
 
 pub const WAVEFORM_BINS: usize = 64;
 
@@ -31,6 +31,7 @@ pub struct AudioTelemetry {
 }
 
 struct SharedAudioState {
+    in_rate: u32,
     rms_bits: AtomicU32,
     peak_bits: AtomicU32,
     playing: AtomicBool,
@@ -46,12 +47,13 @@ struct SharedAudioState {
 }
 
 impl SharedAudioState {
-    fn new(ref_ring: Arc<RefEnergyRing>, ref_pcm: Arc<RefPcmRing>) -> Self {
+    fn new(in_rate: u32, ref_ring: Arc<RefEnergyRing>, ref_pcm: Arc<RefPcmRing>) -> Self {
         let mut wf = VecDeque::with_capacity(WAVEFORM_BINS);
         for _ in 0..WAVEFORM_BINS {
             wf.push_back(0.0);
         }
         Self {
+            in_rate: in_rate.max(8_000),
             rms_bits: AtomicU32::new((-80.0f32).to_bits()),
             peak_bits: AtomicU32::new((-80.0f32).to_bits()),
             playing: AtomicBool::new(false),
@@ -64,6 +66,11 @@ impl SharedAudioState {
             ref_pcm,
             waveform: Mutex::new(wf),
         }
+    }
+
+    #[inline]
+    fn chunk_20ms(&self) -> usize {
+        (self.in_rate as usize / 50).max(1)
     }
 
     #[inline]
@@ -97,7 +104,21 @@ impl SharedAudioState {
         }
         let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
         self.ref_ring.push_rms(rms);
-        self.ref_pcm.push_scaled(pcm, gain_applied);
+        if self.in_rate == AEC_SAMPLE_RATE {
+            self.ref_pcm.push_scaled(pcm, gain_applied);
+        } else {
+            // Decimate/resample to 16 kHz for headless/Linux NLMS AEC reference clock.
+            let out_len = ((pcm.len() as u64 * u64::from(AEC_SAMPLE_RATE))
+                / u64::from(self.in_rate))
+            .max(1) as usize;
+            let mut decimated = Vec::with_capacity(out_len);
+            for i in 0..out_len {
+                let src_idx = ((i as u64 * u64::from(self.in_rate)) / u64::from(AEC_SAMPLE_RATE))
+                    .min((pcm.len() - 1) as u64) as usize;
+                decimated.push(pcm[src_idx]);
+            }
+            self.ref_pcm.push_scaled(&decimated, gain_applied);
+        }
 
         let rms_db = 20.0 * rms.max(1e-4).log10();
         let peak_db = 20.0 * peak.max(1e-4).log10();
@@ -111,7 +132,7 @@ impl SharedAudioState {
         self.turn_samples_played.fetch_add(n, Ordering::Relaxed);
 
         if let Ok(mut wf) = self.waveform.lock() {
-            for chunk in pcm.chunks(320) {
+            for chunk in pcm.chunks(self.chunk_20ms()) {
                 let mut mx = 0.0f32;
                 for &s in chunk {
                     mx = mx.max(((f32::from(s) / 32768.0) * gain_applied).abs());
@@ -230,7 +251,16 @@ pub struct AudioSink {
 
 impl AudioSink {
     pub fn open(no_audio: bool, ref_ring: Arc<RefEnergyRing>, ref_pcm: Arc<RefPcmRing>) -> Self {
-        let state = Arc::new(SharedAudioState::new(ref_ring, ref_pcm));
+        Self::open_with_rate(no_audio, AEC_SAMPLE_RATE, ref_ring, ref_pcm)
+    }
+
+    pub fn open_with_rate(
+        no_audio: bool,
+        in_rate: u32,
+        ref_ring: Arc<RefEnergyRing>,
+        ref_pcm: Arc<RefPcmRing>,
+    ) -> Self {
+        let state = Arc::new(SharedAudioState::new(in_rate, ref_ring, ref_pcm));
         let (tx, rx) = std::sync::mpsc::channel::<AudioCmd>();
 
         if no_audio {
@@ -264,7 +294,7 @@ impl AudioSink {
 
         #[cfg(not(target_os = "macos"))]
         {
-            let backend = detect_linux_player();
+            let backend = detect_linux_player(state.in_rate);
             let bname = backend
                 .as_ref()
                 .map(|(n, _)| format!("Linux ({n})"))
@@ -277,6 +307,10 @@ impl AudioSink {
                 tx,
             }
         }
+    }
+
+    pub fn input_sample_rate(&self) -> u32 {
+        self.state.in_rate
     }
 
     pub fn current_gen(&self) -> u64 {
@@ -322,6 +356,14 @@ impl AudioSink {
         self.state.turn_samples_played.load(Ordering::Acquire)
     }
 
+    pub fn turn_played_ms(&self) -> u64 {
+        (self.turn_samples_played() * 1000) / u64::from(self.state.in_rate)
+    }
+
+    pub fn current_gain(&self) -> f32 {
+        f32::from_bits(self.state.current_gain_bits.load(Ordering::Relaxed))
+    }
+
     pub fn telemetry(&self) -> AudioTelemetry {
         if !self.state.playing.load(Ordering::Relaxed) {
             self.state.decay_idle();
@@ -337,7 +379,7 @@ impl AudioSink {
             peak_dbfs: f32::from_bits(self.state.peak_bits.load(Ordering::Relaxed)),
             playing: self.state.playing.load(Ordering::Relaxed),
             played_s: self.state.samples_played.load(Ordering::Relaxed) as f64
-                / f64::from(SAMPLE_RATE),
+                / f64::from(self.state.in_rate),
             turn_played_samples: self.state.turn_samples_played.load(Ordering::Relaxed),
             gain: f32::from_bits(self.state.current_gain_bits.load(Ordering::Relaxed)),
             backend: self.backend_name.clone(),
@@ -365,11 +407,17 @@ fn step_gain(cur: &mut f32, target: f32, rate_hz: f32) -> f32 {
 }
 
 #[cfg(any(not(target_os = "macos"), test))]
-fn apply_gain_block(pcm: &[i16], cur_gain: &mut f32, target: f32, out_bytes: &mut Vec<u8>) {
+fn apply_gain_block(
+    pcm: &[i16],
+    cur_gain: &mut f32,
+    target: f32,
+    rate_hz: f32,
+    out_bytes: &mut Vec<u8>,
+) {
     out_bytes.clear();
     out_bytes.reserve(pcm.len() * 2);
     for &s in pcm {
-        let g = step_gain(cur_gain, target, SAMPLE_RATE as f32);
+        let g = step_gain(cur_gain, target, rate_hz);
         let scaled = (f32::from(s) * g).round().clamp(-32768.0, 32767.0) as i16;
         out_bytes.extend_from_slice(&scaled.to_le_bytes());
     }
@@ -377,6 +425,8 @@ fn apply_gain_block(pcm: &[i16], cur_gain: &mut f32, target: f32, out_bytes: &mu
 
 fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedAudioState>) {
     let mut cur_gain = 1.0f32;
+    let rate_hz = state.in_rate as f32;
+    let chunk_20ms = state.chunk_20ms();
     while let Ok(cmd) = rx.recv() {
         match cmd {
             AudioCmd::Shutdown => break,
@@ -390,13 +440,13 @@ fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedA
                     continue;
                 }
                 state.playing.store(true, Ordering::Relaxed);
-                for chunk in pcm.chunks(320) {
+                for chunk in pcm.chunks(chunk_20ms) {
                     if state.is_stale(gen) {
                         break;
                     }
                     let target = state.target_gain();
                     for _ in 0..chunk.len() {
-                        step_gain(&mut cur_gain, target, SAMPLE_RATE as f32);
+                        step_gain(&mut cur_gain, target, rate_hz);
                     }
                     state
                         .current_gain_bits
@@ -413,30 +463,47 @@ fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedA
 }
 
 #[cfg(not(target_os = "macos"))]
-fn detect_linux_player() -> Option<(&'static str, Vec<&'static str>)> {
+fn detect_linux_player(in_rate: u32) -> Option<(&'static str, Vec<String>)> {
     use std::process::{Command, Stdio};
-    let candidates: [(&str, &[&str]); 3] = [
+    let rate_s = in_rate.to_string();
+    let paplay_rate = format!("--rate={in_rate}");
+    let candidates: [(&str, Vec<String>); 3] = [
         (
             "pw-cat",
-            &[
-                "--playback",
-                "--raw",
-                "--rate",
-                "16000",
-                "--channels",
-                "1",
-                "--format",
-                "s16",
-                "-",
+            vec![
+                "--playback".into(),
+                "--raw".into(),
+                "--rate".into(),
+                rate_s.clone(),
+                "--channels".into(),
+                "1".into(),
+                "--format".into(),
+                "s16".into(),
+                "-".into(),
             ],
         ),
         (
             "paplay",
-            &["--raw", "--rate=16000", "--channels=1", "--format=s16le"],
+            vec![
+                "--raw".into(),
+                paplay_rate,
+                "--channels=1".into(),
+                "--format=s16le".into(),
+            ],
         ),
         (
             "aplay",
-            &["-q", "-t", "raw", "-f", "S16_LE", "-r", "16000", "-c", "1"],
+            vec![
+                "-q".into(),
+                "-t".into(),
+                "raw".into(),
+                "-f".into(),
+                "S16_LE".into(),
+                "-r".into(),
+                rate_s,
+                "-c".into(),
+                "1".into(),
+            ],
         ),
     ];
     for (bin, args) in candidates {
@@ -447,7 +514,7 @@ fn detect_linux_player() -> Option<(&'static str, Vec<&'static str>)> {
             .status()
             .is_ok_and(|s| s.success())
         {
-            return Some((bin, args.to_vec()));
+            return Some((bin, args));
         }
     }
     None
@@ -457,7 +524,7 @@ fn detect_linux_player() -> Option<(&'static str, Vec<&'static str>)> {
 fn linux_pipe_loop(
     rx: std::sync::mpsc::Receiver<AudioCmd>,
     state: Arc<SharedAudioState>,
-    backend: Option<(&'static str, Vec<&'static str>)>,
+    backend: Option<(&'static str, Vec<String>)>,
 ) {
     use std::io::Write;
     use std::process::{Child, Command, Stdio};
@@ -469,7 +536,9 @@ fn linux_pipe_loop(
 
     let mut child: Option<Child> = None;
     let mut cur_gain = 1.0f32;
-    let mut bytes = Vec::with_capacity(640);
+    let rate_hz = state.in_rate as f32;
+    let chunk_20ms = state.chunk_20ms();
+    let mut bytes = Vec::with_capacity(chunk_20ms * 2);
     let kill_child = |c: &mut Option<Child>| {
         if let Some(mut ch) = c.take() {
             let _ = ch.kill();
@@ -502,13 +571,13 @@ fn linux_pipe_loop(
                         .ok();
                 }
                 state.playing.store(true, Ordering::Relaxed);
-                for chunk in pcm.chunks(320) {
+                for chunk in pcm.chunks(chunk_20ms) {
                     if state.is_stale(gen) {
                         kill_child(&mut child);
                         break;
                     }
                     let target = state.target_gain();
-                    apply_gain_block(chunk, &mut cur_gain, target, &mut bytes);
+                    apply_gain_block(chunk, &mut cur_gain, target, rate_hz, &mut bytes);
                     state
                         .current_gain_bits
                         .store(cur_gain.to_bits(), Ordering::Relaxed);
@@ -545,12 +614,23 @@ fn spawn_macos_cpal(
     let channels = cfg.channels() as usize;
     let sample_fmt = cfg.sample_format();
 
+    let in_rate = state.in_rate;
     let ring_cap = (out_rate as usize).max(48_000) * 6;
     let (mut prod, mut cons) = rtrb::RingBuffer::<(u64, f32)>::new(ring_cap);
+    // Lock-free 16 kHz DAC-clock reference tap so NLMS AEC receives exact playback-timed far-end PCM.
+    let (mut ref_tap_prod, ref_tap_cons) =
+        rtrb::RingBuffer::<i16>::new((AEC_SAMPLE_RATE as usize) * 2);
+    state.ref_pcm.attach_realtime_tap(ref_tap_cons);
 
     let st_cb = Arc::clone(&state);
     let mut last_out_sample = 0.0f32;
     let mut cur_gain = 1.0f32;
+    let mut ref_phase_acc: u64 = 0;
+    let mut ref_decim_sum: f32 = 0.0;
+    let mut ref_decim_cnt: u32 = 0;
+    let mut ref_rms_sq: f64 = 0.0;
+    let mut ref_rms_cnt: usize = 0;
+    let out_rate_u64 = u64::from(out_rate.max(1));
     // Sample-rate-invariant 5 ms exponential decay on stop/underrun (no click, no rate bias).
     let decay_per_sample = (-4.6f32 / (0.005 * out_rate.max(8000) as f32)).exp();
     let write_samples = move |data: &mut [f32]| {
@@ -587,6 +667,29 @@ fn spawn_macos_cpal(
             for ch in 0..channels {
                 data[f * channels + ch] = s;
             }
+
+            // Boxcar-decimate exact DAC-written audio to 16 kHz for playback-clock AEC & RefEnergyRing.
+            ref_decim_sum += s;
+            ref_decim_cnt += 1;
+            ref_phase_acc += u64::from(AEC_SAMPLE_RATE);
+            if ref_phase_acc >= out_rate_u64 {
+                ref_phase_acc -= out_rate_u64;
+                let avg = ref_decim_sum / (ref_decim_cnt.max(1) as f32);
+                ref_decim_sum = 0.0;
+                ref_decim_cnt = 0;
+                if any || av > 0.0 {
+                    let s16 = (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                    let _ = ref_tap_prod.push(s16);
+                }
+                ref_rms_sq += f64::from(avg) * f64::from(avg);
+                ref_rms_cnt += 1;
+                if ref_rms_cnt >= 320 {
+                    let rms_20ms = (ref_rms_sq / ref_rms_cnt as f64).sqrt() as f32;
+                    st_cb.ref_ring.try_push_rms(rms_20ms);
+                    ref_rms_sq = 0.0;
+                    ref_rms_cnt = 0;
+                }
+            }
         }
         st_cb
             .current_gain_bits
@@ -594,7 +697,6 @@ fn spawn_macos_cpal(
         st_cb.playing.store(any, Ordering::Relaxed);
         if any && frames > 0 {
             let rms = (sum_sq / frames as f64).sqrt() as f32;
-            st_cb.ref_ring.push_rms(rms);
             let rms_db = 20.0 * rms.max(1e-4).log10();
             let peak_db = 20.0 * peak.max(1e-4).log10();
             st_cb.rms_bits.store(rms_db.to_bits(), Ordering::Relaxed);
@@ -602,13 +704,11 @@ fn spawn_macos_cpal(
             st_cb
                 .peak_bits
                 .store((prev - 0.5).max(peak_db).to_bits(), Ordering::Relaxed);
-            let approx_16k = (frames as u64 * u64::from(SAMPLE_RATE)) / u64::from(out_rate.max(1));
-            st_cb
-                .samples_played
-                .fetch_add(approx_16k, Ordering::Relaxed);
+            let approx_in = (frames as u64 * u64::from(in_rate)) / out_rate_u64;
+            st_cb.samples_played.fetch_add(approx_in, Ordering::Relaxed);
             st_cb
                 .turn_samples_played
-                .fetch_add(approx_16k, Ordering::Relaxed);
+                .fetch_add(approx_in, Ordering::Relaxed);
         }
     };
 
@@ -653,10 +753,11 @@ fn spawn_macos_cpal(
     let st_feed = Arc::clone(&state);
     std::thread::spawn(move || {
         let _keep_alive = stream;
-        let mut resampler = PolyphaseSincResampler::new(SAMPLE_RATE, out_rate);
+        let mut resampler = PolyphaseSincResampler::new(in_rate, out_rate);
         let mut conditioner = OutputConditioner::new(out_rate);
-        let mut scratch_f32 = Vec::with_capacity(16 * 4 * 160 + 256);
+        let mut scratch_f32 = Vec::with_capacity(16 * 4 * 256 + 256);
         let mut resampled = Vec::with_capacity(out_rate as usize / 2);
+        let chunk_20ms = st_feed.chunk_20ms();
         let mut active_gen = 0u64;
         while let Ok(cmd) = rx.recv() {
             match cmd {
@@ -674,11 +775,10 @@ fn spawn_macos_cpal(
                         conditioner.reset();
                         active_gen = gen;
                     }
-                    // Update waveform visualization ring & far-end PCM ring from 16 kHz PCM
-                    let cur_g = f32::from_bits(st_feed.current_gain_bits.load(Ordering::Relaxed));
-                    st_feed.ref_pcm.push_scaled(&pcm, cur_g);
+                    // Update waveform visualization ring from incoming TTS PCM
+                    // (far-end reference PCM is tapped lock-free at DAC playback clock in `write_samples`).
                     if let Ok(mut wf) = st_feed.waveform.lock() {
-                        for chunk in pcm.chunks(320) {
+                        for chunk in pcm.chunks(chunk_20ms) {
                             let mut mx = 0.0f32;
                             for &s in chunk {
                                 mx = mx.max((f32::from(s) / 32768.0).abs());
@@ -719,7 +819,7 @@ mod tests {
         let mut g = 1.0f32;
         let mut bytes = Vec::new();
         let pcm = vec![16_000i16; 320]; // 20 ms > 15 ms ramp
-        apply_gain_block(&pcm, &mut g, 0.15, &mut bytes);
+        apply_gain_block(&pcm, &mut g, 0.15, AEC_SAMPLE_RATE as f32, &mut bytes);
         assert!((g - 0.15).abs() < 1e-4, "expected ramp to 0.15, got {g}");
         assert_eq!(bytes.len(), 640);
     }
@@ -732,5 +832,21 @@ mod tests {
         let g1 = sink.begin_turn();
         let g2 = sink.stop();
         assert!(g2 > g1);
+    }
+
+    #[test]
+    fn audio_sink_24khz_tracks_played_ms_and_16k_aec_ref() {
+        let ring = Arc::new(RefEnergyRing::new());
+        let pcm_ring = Arc::new(RefPcmRing::new());
+        let sink = AudioSink::open_with_rate(true, 24_000, ring, pcm_ring);
+        assert_eq!(sink.input_sample_rate(), 24_000);
+        let gen = sink.begin_turn();
+        // 480 samples @ 24 kHz = 20 ms
+        sink.push_pcm(gen, vec![1000i16; 480]);
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(sink.turn_samples_played(), 480);
+        assert_eq!(sink.turn_played_ms(), 20);
+        let tel = sink.telemetry();
+        assert!((tel.played_s - 0.020).abs() < 1e-4);
     }
 }

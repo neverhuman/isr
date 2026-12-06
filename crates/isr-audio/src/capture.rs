@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -36,6 +36,8 @@ pub struct AudioPacket {
     pub pcm: Vec<i16>,
     pub rms: f32,
     pub peak: f32,
+    /// Monotonic 16 kHz capture sample offset of the first sample in `pcm`.
+    pub sample_offset: u64,
 }
 
 pub enum CapturePoll {
@@ -56,6 +58,7 @@ enum SourceBackend {
         rx: Receiver<Result<Vec<i16>, String>>,
         stop: Arc<AtomicBool>,
         paused: Arc<AtomicBool>,
+        dropped_chunks: Arc<AtomicU64>,
         reader: Option<JoinHandle<()>>,
         #[cfg(target_os = "macos")]
         _macos_stream: Option<cpal::Stream>,
@@ -67,6 +70,7 @@ pub struct AudioCapture {
     pub format: CaptureFormat,
     pending: VecDeque<i16>,
     muted: bool,
+    sample_cursor: u64,
 }
 
 impl AudioCapture {
@@ -101,6 +105,7 @@ impl AudioCapture {
                 },
                 pending: VecDeque::new(),
                 muted: false,
+                sample_cursor: 0,
             });
         }
 
@@ -115,6 +120,7 @@ impl AudioCapture {
                 },
                 pending: VecDeque::new(),
                 muted: false,
+                sample_cursor: 0,
             });
         }
 
@@ -138,6 +144,19 @@ impl AudioCapture {
 
     pub fn is_muted(&self) -> bool {
         self.muted
+    }
+
+    /// Number of raw capture chunks dropped due to downstream backpressure (D2 / `mic.gap`).
+    pub fn dropped_chunks(&self) -> u64 {
+        match &self.backend {
+            SourceBackend::Stream { dropped_chunks, .. } => dropped_chunks.load(Ordering::Relaxed),
+            _ => 0,
+        }
+    }
+
+    /// Current monotonic 16 kHz capture sample counter.
+    pub fn sample_cursor(&self) -> u64 {
+        self.sample_cursor
     }
 
     pub fn poll(&mut self) -> Result<CapturePoll, String> {
@@ -165,19 +184,25 @@ impl AudioCapture {
                 if self.muted {
                     pcm.fill(0);
                 }
+                let sample_offset = self.sample_cursor;
+                self.sample_cursor += pcm.len() as u64;
                 let (rms, peak) = measure_pcm_levels(&pcm);
-                Ok(CapturePoll::Packet(AudioPacket { pcm, rms, peak }))
+                Ok(CapturePoll::Packet(AudioPacket {
+                    pcm,
+                    rms,
+                    peak,
+                    sample_offset,
+                }))
             }
             SourceBackend::Stream { rx, .. } => {
+                let mut disconnected = false;
                 while self.pending.len() < PACKET_SAMPLES {
                     match rx.try_recv() {
                         Ok(Ok(chunk)) => self.pending.extend(chunk),
                         Ok(Err(e)) => return Err(e),
                         Err(TryRecvError::Empty) => break,
                         Err(TryRecvError::Disconnected) => {
-                            if self.pending.is_empty() {
-                                return Ok(CapturePoll::Eof);
-                            }
+                            disconnected = true;
                             break;
                         }
                     }
@@ -187,8 +212,34 @@ impl AudioCapture {
                     if self.muted {
                         pcm.fill(0);
                     }
+                    let sample_offset = self.sample_cursor;
+                    self.sample_cursor += pcm.len() as u64;
                     let (rms, peak) = measure_pcm_levels(&pcm);
-                    Ok(CapturePoll::Packet(AudioPacket { pcm, rms, peak }))
+                    Ok(CapturePoll::Packet(AudioPacket {
+                        pcm,
+                        rms,
+                        peak,
+                        sample_offset,
+                    }))
+                } else if disconnected {
+                    if self.pending.is_empty() {
+                        Ok(CapturePoll::Eof)
+                    } else {
+                        // Flush final 1..319 sample tail cleanly on EOF (F22 / A04).
+                        let mut pcm: Vec<i16> = self.pending.drain(..).collect();
+                        if self.muted {
+                            pcm.fill(0);
+                        }
+                        let sample_offset = self.sample_cursor;
+                        self.sample_cursor += pcm.len() as u64;
+                        let (rms, peak) = measure_pcm_levels(&pcm);
+                        Ok(CapturePoll::Packet(AudioPacket {
+                            pcm,
+                            rms,
+                            peak,
+                            sample_offset,
+                        }))
+                    }
                 } else {
                     Ok(CapturePoll::Wait(Duration::from_millis(10)))
                 }
@@ -318,6 +369,7 @@ fn open_linux_mic(device: Option<&str>) -> Result<AudioCapture, String> {
             },
             pending: VecDeque::new(),
             muted: false,
+            sample_cursor: 0,
         });
     };
 
@@ -349,11 +401,13 @@ fn open_linux_mic(device: Option<&str>) -> Result<AudioCapture, String> {
         .take()
         .ok_or_else(|| format!("'{bin}' stdout unavailable"))?;
 
-    let (tx, rx) = bounded::<Result<Vec<i16>, String>>(64);
+    let (tx, rx) = bounded::<Result<Vec<i16>, String>>(256);
     let stop = Arc::new(AtomicBool::new(false));
     let paused = Arc::new(AtomicBool::new(false));
+    let dropped_chunks = Arc::new(AtomicU64::new(0));
     let stop_r = Arc::clone(&stop);
     let paused_r = Arc::clone(&paused);
+    let dropped_r = Arc::clone(&dropped_chunks);
 
     let reader = thread::spawn(move || {
         let mut raw = [0u8; PACKET_SAMPLES * 2];
@@ -380,11 +434,11 @@ fn open_linux_mic(device: Option<&str>) -> Result<AudioCapture, String> {
                 continue;
             }
             let mut pcm = Vec::with_capacity(PACKET_SAMPLES);
-            for pair in raw.chunks_exact(2) {
-                pcm.push(i16::from_le_bytes([pair[0], pair[1]]));
+            for i in 0..(raw.len() / 2) {
+                pcm.push(i16::from_le_bytes([raw[2 * i], raw[2 * i + 1]]));
             }
             if tx.try_send(Ok(pcm)).is_err() {
-                // Drop oldest/overflow gracefully rather than stalling capture.
+                dropped_r.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
         }
@@ -397,6 +451,7 @@ fn open_linux_mic(device: Option<&str>) -> Result<AudioCapture, String> {
             rx,
             stop,
             paused,
+            dropped_chunks,
             reader: Some(reader),
         },
         format: CaptureFormat {
@@ -407,6 +462,7 @@ fn open_linux_mic(device: Option<&str>) -> Result<AudioCapture, String> {
         },
         pending: VecDeque::new(),
         muted: false,
+        sample_cursor: 0,
     })
 }
 
@@ -493,8 +549,10 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
         .play()
         .map_err(|e| format!("CoreAudio mic start failed: {e}"))?;
 
-    let (tx, rx) = bounded::<Result<Vec<i16>, String>>(64);
+    let (tx, rx) = bounded::<Result<Vec<i16>, String>>(256);
+    let dropped_chunks = Arc::new(AtomicU64::new(0));
     let stop_r = Arc::clone(&stop);
+    let dropped_r = Arc::clone(&dropped_chunks);
     let reader = thread::spawn(move || {
         let mut resampler = Resampler16k::new(in_rate).ok();
         let mut native_buf = Vec::with_capacity(1024);
@@ -517,8 +575,8 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
             } else {
                 Vec::new()
             };
-            if !out_16k.is_empty() {
-                let _ = tx.try_send(Ok(out_16k));
+            if !out_16k.is_empty() && tx.try_send(Ok(out_16k)).is_err() {
+                dropped_r.fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -528,6 +586,7 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
             rx,
             stop,
             paused,
+            dropped_chunks,
             reader: Some(reader),
             _macos_stream: Some(stream),
         },
@@ -539,5 +598,6 @@ fn open_macos_mic(device_id: Option<&str>) -> Result<AudioCapture, String> {
         },
         pending: VecDeque::new(),
         muted: false,
+        sample_cursor: 0,
     })
 }

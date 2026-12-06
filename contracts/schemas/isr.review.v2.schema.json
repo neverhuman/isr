@@ -1,0 +1,31 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.review.v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "dossier_sha256": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "isr.review/v2"
+    },
+    "turn_id": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "turn_id",
+    "dossier_sha256",
+    "rubric_id",
+    "persona_id",
+    "signals",
+    "auto_metrics",
+    "candidates",
+    "judgments",
+    "aggregate",
+    "speakability",
+    "decision"
+  ],
+  "title": "CriticReviewV2",
+  "type": "object"
+}

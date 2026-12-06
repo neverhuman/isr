@@ -1,0 +1,98 @@
+# ISR v2.0 Configuration Reference (`isr.toml`)
+
+[paths]
+data_dir = "~/.local/share/isr"
+personas_dir = "personas"
+tools_dir = "tools"
+
+[audio]
+barge_in = "auto"                 # auto | headphones | strict | ptt
+retain_audio = "rolling:7d"       # off | rolling:<days> | keep
+
+[floor]
+hangover_min_ms = 160
+hangover_max_ms = 900
+eot_scorer = "rules"              # rules | linear@<gen>
+speculative = true
+merge_window_ms = 300
+backchannel_tolerance = true
+filler_after_ms = 350
+
+[persona]
+active = "jarvis"
+
+[providers.reflex_mlx]
+kind = "openai_compat"
+url = "http://127.0.0.1:8080/v1"
+model = "mlx-community/Qwen3.5-4B-4bit"
+locality = "loopback"
+thinking = false
+
+[providers.local_30b]
+kind = "openai_compat"
+url = "http://127.0.0.1:18902/v1"
+model = "local/qwen3-30b-a3b"
+locality = "loopback"
+thinking = true
+
+[providers.frontier]
+kind = "anthropic"
+model = "claude-sonnet-4-5"
+key = "@keychain:anthropic"
+locality = "cloud"
+allow_cloud = false
+redaction = "strict"
+
+[roles]
+reflex = "reflex_mlx"
+deliberate = "local_30b"
+critics = ["local_30b"]
+judges = ["local_30b"]
+
+[tools]
+codec = "route_json"
+always_on = [
+  "voice.set_speed",
+  "voice.set_voice",
+  "time.now",
+  "memory.save",
+  "think",
+  "tools.search",
+  "state.query",
+  "runtime.diagnostics"
+]
+retrieved_slots = 8
+max_hops = 3
+
+[[mcp.server]]
+name = "fleet"
+command = ["node", "packages/mcp-fleet-monitor/dist/index.js"]
+state = ["fleet://xbabe/health", "fleet://runs/active", "admiralty://inbox"]
+allow = ["get_run_status", "get_mlx_health", "admiralty_task_context", "jeryu_workflow_status"]
+
+[mcp.serve]
+unix = true
+http = "127.0.0.1:18910"
+
+[state]
+digest_tokens = 200
+pins = ["jmcp/approvals/*", "forge/train/*"]
+
+[initiative]
+enabled = true
+dnd = false
+budget_per_hour = 6
+
+[critic]
+sample_uniform_per_day = 30
+review_flagged = true
+k_candidates = 4
+tau_margin = 0.6
+tau_agreement = 0.8
+kappa_min = 0.6
+daily_budget_usd = 5.0
+run_when_idle_s = 120
+
+[forge]
+base = "mlx-community/Qwen3.5-4B-4bit"
+synthetic_max_share = 0.3
