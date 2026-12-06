@@ -1,0 +1,8 @@
+{
+  "name": "@isr/mcp-calendar-reminders",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "main": "./dist/index.js",
+  "dependencies": { "@isr/ts-sdk": "0.2.0" }
+}

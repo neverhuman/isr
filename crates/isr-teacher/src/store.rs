@@ -36,7 +36,8 @@ impl DatasetStore {
             .open(&self.turns_path)
             .map_err(|e| format!("failed to open {}: {e}", self.turns_path.display()))?;
         let line = serde_json::to_string(entry).map_err(|e| e.to_string())?;
-        writeln!(f, "{line}").map_err(|e| e.to_string())
+        writeln!(f, "{line}").map_err(|e| e.to_string())?;
+        f.sync_data().map_err(|e| e.to_string())
     }
 
     pub fn read_all(&self) -> Result<Vec<DatasetEntry>, String> {
@@ -45,15 +46,27 @@ impl DatasetStore {
         }
         let file = File::open(&self.turns_path)
             .map_err(|e| format!("failed to read {}: {e}", self.turns_path.display()))?;
+        let raw_lines: Vec<String> = BufReader::new(file)
+            .lines()
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let last_non_empty = raw_lines.iter().rposition(|l| !l.trim().is_empty());
         let mut entries = Vec::new();
-        for (line_no, line) in BufReader::new(file).lines().enumerate() {
-            let line = line.map_err(|e| e.to_string())?;
+        for (line_no, line) in raw_lines.iter().enumerate() {
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
             match serde_json::from_str::<DatasetEntry>(trimmed) {
                 Ok(e) => entries.push(e),
+                Err(e) if Some(line_no) == last_non_empty => {
+                    // F2 / D5: Tolerate a single truncated trailing line from a crash mid-write.
+                    eprintln!(
+                        "[isr-store] warning: ignoring truncated trailing line {} in {}: {e}",
+                        line_no + 1,
+                        self.turns_path.display()
+                    );
+                }
                 Err(e) => {
                     return Err(format!(
                         "corrupt dataset line {} in {}: {e}",
@@ -81,22 +94,19 @@ enum WorkerJob {
         asr_words: Vec<AsrWordInfo>,
         commit_ms: f64,
     },
-    HumanOverride {
-        turn_id: String,
-        train_worthy: bool,
-        edited_ideal_response: Option<String>,
-    },
 }
 
 pub struct TeacherWorker {
+    store: DatasetStore,
     tx: mpsc::Sender<WorkerJob>,
     rx: mpsc::Receiver<TeacherWorkerEvent>,
 }
 
 impl TeacherWorker {
     pub fn spawn(store: DatasetStore, client: TeacherClient) -> Self {
-        let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(64);
-        let (ev_tx, ev_rx) = mpsc::channel::<TeacherWorkerEvent>(64);
+        let (job_tx, mut job_rx) = mpsc::channel::<WorkerJob>(256);
+        let (ev_tx, ev_rx) = mpsc::channel::<TeacherWorkerEvent>(256);
+        let store_bg = store.clone();
 
         tokio::spawn(async move {
             let mut commit_cache: std::collections::HashMap<
@@ -112,24 +122,7 @@ impl TeacherWorker {
                         asr_words,
                         commit_ms,
                     } => {
-                        let _ = store.append(&DatasetEntry::AsrCommitUpdate {
-                            turn_id: turn_id.clone(),
-                            asr_commit: asr_commit.clone(),
-                            asr_words: asr_words.clone(),
-                            commit_ms,
-                        });
                         commit_cache.insert(turn_id, (asr_commit, asr_words, commit_ms));
-                    }
-                    WorkerJob::HumanOverride {
-                        turn_id,
-                        train_worthy,
-                        edited_ideal_response,
-                    } => {
-                        let _ = store.append(&DatasetEntry::HumanOverride {
-                            turn_id,
-                            train_worthy,
-                            edited_ideal_response,
-                        });
                     }
                     WorkerJob::Turn(mut turn) => {
                         if let Some((commit_text, words, ms)) = commit_cache.remove(&turn.turn_id) {
@@ -137,22 +130,22 @@ impl TeacherWorker {
                             turn.asr_words = words;
                             turn.latencies.asr_commit_ms = Some(ms);
                         }
-                        if let Err(e) = store.append(&DatasetEntry::Turn(turn.clone())) {
-                            let _ = ev_tx
-                                .send(TeacherWorkerEvent::Error {
-                                    turn_id: turn.turn_id.clone(),
-                                    message: format!("dataset write error: {e}"),
-                                })
-                                .await;
-                            continue;
-                        }
                         if !client.is_enabled() {
                             continue;
                         }
                         match client.review_turn(&turn).await {
                             Ok(Some(review)) => {
-                                let _ = store
-                                    .append(&DatasetEntry::TeacherReview(Box::new(review.clone())));
+                                if let Err(e) = store_bg
+                                    .append(&DatasetEntry::TeacherReview(Box::new(review.clone())))
+                                {
+                                    let _ = ev_tx
+                                        .send(TeacherWorkerEvent::Error {
+                                            turn_id: turn.turn_id.clone(),
+                                            message: format!("review persist error: {e}"),
+                                        })
+                                        .await;
+                                    continue;
+                                }
                                 let _ = ev_tx
                                     .send(TeacherWorkerEvent::Reviewed(Box::new(review)))
                                     .await;
@@ -173,13 +166,20 @@ impl TeacherWorker {
         });
 
         Self {
+            store,
             tx: job_tx,
             rx: ev_rx,
         }
     }
 
-    /// Submit a completed turn without ever blocking the voice loop.
+    /// Persist the completed turn durably BEFORE enqueueing async Teacher review (D5 / F2).
     pub fn submit_turn(&self, turn: TurnRecord) {
+        if let Err(e) = self
+            .store
+            .append(&DatasetEntry::Turn(Box::new(turn.clone())))
+        {
+            eprintln!("[isr-store] failed to persist turn {}: {e}", turn.turn_id);
+        }
         let _ = self.tx.try_send(WorkerJob::Turn(Box::new(turn)));
     }
 
@@ -190,6 +190,14 @@ impl TeacherWorker {
         asr_words: Vec<AsrWordInfo>,
         commit_ms: f64,
     ) {
+        if let Err(e) = self.store.append(&DatasetEntry::AsrCommitUpdate {
+            turn_id: turn_id.clone(),
+            asr_commit: asr_commit.clone(),
+            asr_words: asr_words.clone(),
+            commit_ms,
+        }) {
+            eprintln!("[isr-store] failed to persist commit update {turn_id}: {e}");
+        }
         let _ = self.tx.try_send(WorkerJob::CommitUpdate {
             turn_id,
             asr_commit,
@@ -204,14 +212,55 @@ impl TeacherWorker {
         train_worthy: bool,
         edited_ideal_response: Option<String>,
     ) {
-        let _ = self.tx.try_send(WorkerJob::HumanOverride {
-            turn_id,
+        if let Err(e) = self.store.append(&DatasetEntry::HumanOverride {
+            turn_id: turn_id.clone(),
             train_worthy,
             edited_ideal_response,
-        });
+        }) {
+            eprintln!("[isr-store] failed to persist human override {turn_id}: {e}");
+        }
     }
 
     pub fn poll_event(&mut self) -> Option<TeacherWorkerEvent> {
         self.rx.try_recv().ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isr_core::{ChatMessage, ChatRole, LatencyStats};
+
+    #[test]
+    fn d5_tolerates_truncated_trailing_jsonl_line() {
+        let base = std::env::temp_dir().join(format!("isr-d5-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = DatasetStore::open(&base).expect("open store");
+        let turn = TurnRecord::new(
+            "t1".into(),
+            "s1".into(),
+            "hello".into(),
+            vec![ChatMessage::new(ChatRole::User, "hello")],
+            vec![],
+            "mock".into(),
+            "hi there".into(),
+            "hi there".into(),
+            false,
+            None,
+            None,
+            LatencyStats::default(),
+        );
+        store
+            .append(&DatasetEntry::Turn(Box::new(turn)))
+            .expect("append valid turn");
+        let mut f = OpenOptions::new()
+            .append(true)
+            .open(store.turns_path())
+            .expect("open raw");
+        writeln!(f, "{{\"kind\":\"turn\",\"truncated\":").expect("write torn tail");
+
+        let entries = store.read_all().expect("read_all tolerates torn tail");
+        assert_eq!(entries.len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

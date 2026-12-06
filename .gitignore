@@ -25,3 +25,6 @@ __pycache__/
 /models/
 /exports/
 /dataset/
+node_modules/
+packages/*/dist/
+packages/*/*.tsbuildinfo

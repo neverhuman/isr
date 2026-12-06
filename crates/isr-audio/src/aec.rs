@@ -9,18 +9,25 @@ use std::sync::Mutex;
 
 use crate::SAMPLE_RATE;
 
-const TAPS: usize = 256; // 16 ms FIR impulse-response span @ 16 kHz
-const MAX_DELAY_SAMPLES: usize = 1_920; // 120 ms max acoustic path delay
+const TAPS: usize = 512; // 32 ms FIR room impulse-response span @ 16 kHz
+const MAX_DELAY_SAMPLES: usize = 3_840; // 240 ms max CoreAudio + acoustic round-trip delay
 const HIST_CAP: usize = MAX_DELAY_SAMPLES + TAPS + 640;
-const NLMS_MU: f32 = 0.45;
-const NLMS_EPS: f32 = 1e-3;
-const REF_PCM_RING_CAP: usize = 4_800; // 300 ms far-end PCM buffer
+const NLMS_MU: f32 = 0.30;
+const NLMS_EPS: f32 = 1e-2;
+const REF_PCM_RING_CAP: usize = 6_400; // 400 ms far-end PCM buffer
 
 /// Shared 16 kHz mono far-end playback PCM ring updated by [`crate::AudioSink`] and consumed
 /// by [`NlmsAec`] on the capture tick.
-#[derive(Debug)]
 pub struct RefPcmRing {
     buf: Mutex<VecDeque<i16>>,
+    /// Optional lock-free playback-clock tap populated by the CoreAudio output callback.
+    tap: Mutex<Option<rtrb::Consumer<i16>>>,
+}
+
+impl std::fmt::Debug for RefPcmRing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RefPcmRing").finish_non_exhaustive()
+    }
 }
 
 impl Default for RefPcmRing {
@@ -29,10 +36,26 @@ impl Default for RefPcmRing {
     }
 }
 
+/// Diagnostics from popping a far-end reference PCM block for AEC alignment.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RefPopStats {
+    pub queued_before_pop: usize,
+    pub dropped_overflow: usize,
+    pub zero_padded: usize,
+}
+
 impl RefPcmRing {
     pub fn new() -> Self {
         Self {
             buf: Mutex::new(VecDeque::with_capacity(REF_PCM_RING_CAP)),
+            tap: Mutex::new(None),
+        }
+    }
+
+    /// Attach a lock-free real-time consumer fed directly by the hardware playback callback.
+    pub fn attach_realtime_tap(&self, cons: rtrb::Consumer<i16>) {
+        if let Ok(mut slot) = self.tap.lock() {
+            *slot = Some(cons);
         }
     }
 
@@ -50,24 +73,59 @@ impl RefPcmRing {
         }
     }
 
-    /// Pop up to `n` far-end samples, zero-padding the tail if playback is idle/underrun.
-    pub fn pop_aligned(&self, n: usize, out: &mut Vec<i16>) {
-        out.clear();
-        out.reserve(n);
-        if let Ok(mut q) = self.buf.lock() {
-            // Keep latency tight: if far-end queue grew far ahead, drop stale oldest excess.
-            while q.len() > n * 8 {
-                q.pop_front();
+    fn drain_tap_into(&self, q: &mut VecDeque<i16>) {
+        if let Ok(mut slot) = self.tap.lock() {
+            if let Some(cons) = slot.as_mut() {
+                while let Ok(s) = cons.pop() {
+                    if q.len() >= REF_PCM_RING_CAP {
+                        q.pop_front();
+                    }
+                    q.push_back(s);
+                }
             }
-            for _ in 0..n {
-                out.push(q.pop_front().unwrap_or(0));
-            }
-        } else {
-            out.resize(n, 0);
         }
     }
 
+    /// Pop up to `n` far-end samples, zero-padding the tail if playback is idle/underrun,
+    /// and return queue-depth / overflow / underrun diagnostics for AEC telemetry.
+    pub fn pop_aligned_with_stats(&self, n: usize, out: &mut Vec<i16>) -> RefPopStats {
+        out.clear();
+        out.reserve(n);
+        let mut stats = RefPopStats::default();
+        if let Ok(mut q) = self.buf.lock() {
+            self.drain_tap_into(&mut q);
+            stats.queued_before_pop = q.len();
+            // Keep latency tight: if far-end queue grew far ahead, drop stale oldest excess.
+            while q.len() > n * 8 {
+                q.pop_front();
+                stats.dropped_overflow += 1;
+            }
+            for _ in 0..n {
+                if let Some(s) = q.pop_front() {
+                    out.push(s);
+                } else {
+                    out.push(0);
+                    stats.zero_padded += 1;
+                }
+            }
+        } else {
+            out.resize(n, 0);
+            stats.zero_padded = n;
+        }
+        stats
+    }
+
+    /// Pop up to `n` far-end samples, zero-padding the tail if playback is idle/underrun.
+    pub fn pop_aligned(&self, n: usize, out: &mut Vec<i16>) {
+        let _ = self.pop_aligned_with_stats(n, out);
+    }
+
     pub fn clear(&self) {
+        if let Ok(mut slot) = self.tap.lock() {
+            if let Some(cons) = slot.as_mut() {
+                while cons.pop().is_ok() {}
+            }
+        }
         if let Ok(mut q) = self.buf.lock() {
             q.clear();
         }
@@ -78,8 +136,19 @@ impl RefPcmRing {
 pub struct AecStats {
     pub active: bool,
     pub erle_db: f32,
+    pub inst_erle_db: f32,
     pub delay_ms: f32,
+    pub delay_locked: bool,
+    pub best_ncc: f32,
+    pub adapted_frames: u32,
     pub double_talk: bool,
+    pub dtd_trigger: bool,
+    pub mic_rms: f32,
+    pub far_rms: f32,
+    pub pred_echo_rms: f32,
+    pub clean_rms: f32,
+    /// Online estimated acoustic speaker->mic coupling ratio (`mic_rms / far_rms`).
+    pub echo_gain_est: f32,
 }
 
 pub struct NlmsAec {
@@ -88,10 +157,12 @@ pub struct NlmsAec {
     far_hist: Vec<f32>,
     delay_samples: usize,
     delay_locked: bool,
+    last_best_ncc: f32,
     frames_since_delay_check: u32,
     adapted_frames: u32,
     dtd_hangover: u32,
     erle_ema_db: f32,
+    echo_gain_ema: f32,
 }
 
 impl Default for NlmsAec {
@@ -107,10 +178,12 @@ impl NlmsAec {
             far_hist: vec![0.0; HIST_CAP],
             delay_samples: 0,
             delay_locked: false,
+            last_best_ncc: 0.0,
             frames_since_delay_check: 0,
             adapted_frames: 0,
             dtd_hangover: 0,
             erle_ema_db: 0.0,
+            echo_gain_ema: 0.0,
         }
     }
 
@@ -119,10 +192,12 @@ impl NlmsAec {
         self.far_hist.fill(0.0);
         self.delay_samples = 0;
         self.delay_locked = false;
+        self.last_best_ncc = 0.0;
         self.frames_since_delay_check = 0;
         self.adapted_frames = 0;
         self.dtd_hangover = 0;
         self.erle_ema_db = 0.0;
+        self.echo_gain_ema = 0.0;
     }
 
     /// Process one mic PCM16 packet alongside the corresponding far-end reference PCM16 packet.
@@ -164,19 +239,6 @@ impl NlmsAec {
             .sum();
         let ref_active = far_rms > 0.002 || win_energy > 1e-3;
 
-        if !enabled || !ref_active {
-            self.dtd_hangover = 0;
-            return (
-                mic.to_vec(),
-                AecStats {
-                    active: false,
-                    erle_db: 0.0,
-                    delay_ms: self.delay_samples as f32 * 1000.0 / SAMPLE_RATE as f32,
-                    double_talk: false,
-                },
-            );
-        }
-
         let mut d_f32 = Vec::with_capacity(n);
         let mut d_sq = 0.0f64;
         for &s in mic {
@@ -186,6 +248,29 @@ impl NlmsAec {
         }
         let d_rms = (d_sq / n as f64).sqrt() as f32;
 
+        if !enabled || !ref_active {
+            self.dtd_hangover = 0;
+            return (
+                mic.to_vec(),
+                AecStats {
+                    active: false,
+                    erle_db: 0.0,
+                    inst_erle_db: 0.0,
+                    delay_ms: self.delay_samples as f32 * 1000.0 / SAMPLE_RATE as f32,
+                    delay_locked: self.delay_locked,
+                    best_ncc: self.last_best_ncc,
+                    adapted_frames: self.adapted_frames,
+                    double_talk: false,
+                    dtd_trigger: false,
+                    mic_rms: d_rms,
+                    far_rms,
+                    pred_echo_rms: 0.0,
+                    clean_rms: d_rms,
+                    echo_gain_est: self.echo_gain_ema,
+                },
+            );
+        }
+
         // Coarse bulk-delay estimation via normalized cross-correlation (runs until locked
         // or re-checked every 25 frames when not in double-talk).
         self.frames_since_delay_check += 1;
@@ -193,7 +278,9 @@ impl NlmsAec {
             && self.dtd_hangover == 0
             && d_rms > 0.004
         {
-            if let Some(best_lag) = self.estimate_bulk_delay(&d_f32) {
+            let (maybe_lag, best_ncc) = self.estimate_bulk_delay(&d_f32);
+            self.last_best_ncc = best_ncc;
+            if let Some(best_lag) = maybe_lag {
                 let target_delay = best_lag.saturating_sub(24);
                 if !self.delay_locked || target_delay.abs_diff(self.delay_samples) > 48 {
                     self.delay_samples = target_delay.min(MAX_DELAY_SAMPLES);
@@ -234,9 +321,27 @@ impl NlmsAec {
         let y_rms = (y_sq / n as f64).sqrt() as f32;
         let e_rms = (e_sq / n as f64).sqrt() as f32;
 
-        // Double-Talk Detector: once converged (>= 4 frames), if residual suddenly exceeds
-        // both predicted echo and 75% of mic energy, user is speaking -> freeze weights!
-        let dtd_trigger = self.adapted_frames >= 4
+        // Divergence / overshoot detection: if predicted echo vastly exceeds the mic signal or
+        // subtraction severely amplified energy (`e_rms > 1.55 * d_rms`, e.g. clock jitter or
+        // abrupt speaker gain drop), weights are genuinely misaligned — decay & re-lock instead
+        // of freezing as double-talk. Keep margin above ~1.3x so legitimate double-talk (where
+        // echo + user can briefly interfere destructively in `d`) still triggers DTD cleanly.
+        let aec_overshoot = d_rms > 0.005 && (e_rms > d_rms * 1.55 || y_rms > d_rms * 1.80);
+        if aec_overshoot {
+            self.dtd_hangover = 0;
+            for w in &mut self.weights {
+                *w *= 0.5;
+            }
+            self.erle_ema_db *= 0.5;
+            self.frames_since_delay_check = 25;
+        }
+
+        // Double-Talk Detector: ONLY activate once delay is locked, NLMS has genuinely converged
+        // (erle >= 4 dB), and filter is NOT overshooting.
+        let dtd_trigger = !aec_overshoot
+            && self.delay_locked
+            && self.adapted_frames >= 8
+            && self.erle_ema_db >= 4.0
             && d_rms > 0.020
             && e_rms > 0.72 * d_rms
             && d_rms > 1.30 * y_rms.max(0.012);
@@ -247,6 +352,31 @@ impl NlmsAec {
         }
         let double_talk = self.dtd_hangover > 0;
 
+        // Track online acoustic coupling ratio (mic / aligned far-end) during single-talk
+        // so barge-in adapts automatically to whatever Mac speaker volume the user sets.
+        if !double_talk && d_rms > 0.005 {
+            let aligned_end = (HIST_CAP - n).saturating_sub(self.delay_samples) + n;
+            let aligned_start = aligned_end.saturating_sub(n);
+            let aligned_slice = &self.far_hist[aligned_start..aligned_end.min(HIST_CAP)];
+            if !aligned_slice.is_empty() {
+                let a_sq: f64 = aligned_slice
+                    .iter()
+                    .map(|&x| f64::from(x) * f64::from(x))
+                    .sum();
+                let aligned_far_rms = (a_sq / aligned_slice.len() as f64).sqrt() as f32;
+                if aligned_far_rms > 0.015 {
+                    let inst_gain = (d_rms / aligned_far_rms).clamp(0.10, 3.0);
+                    self.echo_gain_ema = if self.echo_gain_ema <= 0.0 {
+                        inst_gain
+                    } else {
+                        self.echo_gain_ema * 0.90 + inst_gain * 0.10
+                    };
+                }
+            }
+        }
+
+        let mut inst_erle =
+            (10.0 * ((d_sq + 1e-9) / (e_sq + 1e-9)).log10() as f32).clamp(-6.0, 40.0);
         // Pass 2: If single-talk (pure echo), run per-sample NLMS adaptation & compute updated residual.
         if !double_talk {
             e_sq = 0.0;
@@ -276,8 +406,7 @@ impl NlmsAec {
                 }
             }
             self.adapted_frames = self.adapted_frames.saturating_add(1);
-            let inst_erle =
-                (10.0 * ((d_sq + 1e-9) / (e_sq + 1e-9)).log10() as f32).clamp(-6.0, 40.0);
+            inst_erle = (10.0 * ((d_sq + 1e-9) / (e_sq + 1e-9)).log10() as f32).clamp(-6.0, 40.0);
             self.erle_ema_db = if self.adapted_frames <= 1 {
                 inst_erle
             } else {
@@ -285,34 +414,65 @@ impl NlmsAec {
             };
         }
 
-        let mut out_pcm = Vec::with_capacity(n);
-        for &e in &e_buf {
-            let s = (e.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            out_pcm.push(s);
-        }
+        let mut final_e_rms = (e_sq / n as f64).sqrt() as f32;
+        // Hard Non-Amplification Invariant: AEC must NEVER output a wildly louder phantom signal
+        // than the raw mic (prevents 3x-40x echo blow-ups on phase jumps / gain steps).
+        let max_allowed_rms = if double_talk {
+            d_rms * 1.35
+        } else {
+            d_rms * 1.05
+        };
+        let out_pcm = if final_e_rms > max_allowed_rms {
+            final_e_rms = d_rms;
+            inst_erle = 0.0;
+            self.erle_ema_db *= 0.6;
+            mic.to_vec()
+        } else {
+            let mut out = Vec::with_capacity(n);
+            for &e in &e_buf {
+                let s = (e.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                out.push(s);
+            }
+            out
+        };
 
         (
             out_pcm,
             AecStats {
                 active: true,
                 erle_db: self.erle_ema_db.max(0.0),
+                inst_erle_db: inst_erle,
                 delay_ms: self.delay_samples as f32 * 1000.0 / SAMPLE_RATE as f32,
+                delay_locked: self.delay_locked,
+                best_ncc: self.last_best_ncc,
+                adapted_frames: self.adapted_frames,
                 double_talk,
+                dtd_trigger,
+                mic_rms: d_rms,
+                far_rms,
+                pred_echo_rms: y_rms,
+                clean_rms: final_e_rms,
+                echo_gain_est: self.echo_gain_ema,
             },
         )
     }
 
-    fn estimate_bulk_delay(&self, mic: &[f32]) -> Option<usize> {
+    fn estimate_bulk_delay(&self, mic: &[f32]) -> (Option<usize>, f32) {
         let n = mic.len();
-        let mic_energy: f32 = mic.iter().map(|&v| v * v).sum();
-        if mic_energy < 1e-5 {
-            return None;
+        let mut mic_e_sub = 0.0f32;
+        let mut idx = 0;
+        while idx < n {
+            mic_e_sub += mic[idx] * mic[idx];
+            idx += 2;
+        }
+        if mic_e_sub < 5e-6 {
+            return (None, 0.0);
         }
         let base_start = HIST_CAP - n;
         let mut best_lag = 0usize;
         let mut best_ncc = 0.0f32;
 
-        // Coarse search in 16-sample (1 ms) hops up to MAX_DELAY_SAMPLES.
+        // Coarse search in 16-sample (1 ms) hops up to MAX_DELAY_SAMPLES (240 ms).
         let mut lag = 0usize;
         while lag <= MAX_DELAY_SAMPLES {
             if base_start < lag {
@@ -322,15 +482,15 @@ impl NlmsAec {
             let ref_slice = &self.far_hist[start..start + n];
             let mut dot = 0.0f32;
             let mut ref_e = 0.0f32;
-            // Subsample by 2 for ultra-fast correlation (< 0.08 ms per frame).
+            // Subsample by 2 for exact Cauchy-Schwarz NCC in [0, 1] (< 0.12 ms per frame).
             let mut i = 0;
             while i < n {
                 dot += mic[i] * ref_slice[i];
                 ref_e += ref_slice[i] * ref_slice[i];
                 i += 2;
             }
-            if ref_e > 1e-5 {
-                let ncc = dot.abs() / (mic_energy * 0.5 * ref_e).sqrt().max(1e-6);
+            if ref_e > 5e-6 {
+                let ncc = (dot.abs() / (mic_e_sub * ref_e).sqrt().max(1e-6)).clamp(0.0, 1.0);
                 if ncc > best_ncc {
                     best_ncc = ncc;
                     best_lag = lag;
@@ -339,10 +499,10 @@ impl NlmsAec {
             lag += 16;
         }
 
-        if best_ncc >= 0.35 {
-            Some(best_lag)
+        if best_ncc >= 0.30 {
+            (Some(best_lag), best_ncc)
         } else {
-            None
+            (None, best_ncc)
         }
     }
 }
@@ -473,5 +633,79 @@ mod tests {
         let (out_silent, st2) = aec2.process_block(&mic, &silent, true);
         assert_eq!(out_silent, mic);
         assert!(!st2.active);
+    }
+
+    #[test]
+    fn locks_long_macos_coreaudio_delay_without_dtd_deadlock() {
+        // 160 ms round-trip delay (2560 samples @ 16 kHz) with loud 0.85x speaker coupling.
+        let far = pseudo_speech_signal(24_000, 777); // 1.5 s
+        let mut echo = vec![0i16; far.len()];
+        let delay = 2_560usize;
+        for i in delay..far.len() {
+            echo[i] = (0.85 * f32::from(far[i - delay]))
+                .round()
+                .clamp(-32768.0, 32767.0) as i16;
+        }
+        let mut aec = NlmsAec::new();
+        let mut last = AecStats::default();
+        for (m, f) in echo.chunks(320).zip(far.chunks(320)) {
+            let (_, st) = aec.process_block(m, f, true);
+            last = st;
+        }
+        assert!(
+            last.delay_locked,
+            "expected AEC to lock 160 ms CoreAudio delay"
+        );
+        assert!(
+            last.erle_db >= 12.0,
+            "expected converged ERLE >= 12 dB at 160 ms delay, got {:.2} dB",
+            last.erle_db
+        );
+        assert!(
+            last.echo_gain_est > 0.5 && last.echo_gain_est < 1.2,
+            "expected echo_gain_est near 0.85, got {:.2}",
+            last.echo_gain_est
+        );
+    }
+
+    #[test]
+    fn realtime_tap_drains_synchronously_without_overflow() {
+        let ring = RefPcmRing::new();
+        let (mut prod, cons) = rtrb::RingBuffer::<i16>::new(4096);
+        ring.attach_realtime_tap(cons);
+
+        let mut out = Vec::new();
+        for step in 0..10 {
+            for i in 0..320 {
+                prod.push(((step * 320 + i) % 1000) as i16).expect("push");
+            }
+            let stats = ring.pop_aligned_with_stats(320, &mut out);
+            assert_eq!(out.len(), 320);
+            assert_eq!(stats.dropped_overflow, 0);
+            assert_eq!(stats.zero_padded, 0);
+        }
+    }
+
+    #[test]
+    fn never_amplifies_output_above_raw_mic_on_sudden_phase_jump() {
+        let far = pseudo_speech_signal(16_000, 1234);
+        let echo = simulate_room_echo(&far, 512);
+        let mut aec = NlmsAec::new();
+        // Converge for 500 ms
+        for (m, f) in echo[..8000].chunks(320).zip(far[..8000].chunks(320)) {
+            let _ = aec.process_block(m, f, true);
+        }
+        // Now suddenly invert phase & drop mic to quiet room noise while far-end is still loud!
+        let quiet_mic = vec![300i16; 320]; // ~0.009 RMS
+        for f in far[8000..11200].chunks(320) {
+            let (clean, st) = aec.process_block(&quiet_mic, f, true);
+            let clean_rms = crate::measure_pcm_levels(&clean).0;
+            let raw_rms = crate::measure_pcm_levels(&quiet_mic).0;
+            assert!(
+                clean_rms <= raw_rms * 1.05 + 1e-4,
+                "AEC amplified quiet mic {raw_rms:.4} -> {clean_rms:.4} (pred={:.4})",
+                st.pred_echo_rms
+            );
+        }
     }
 }

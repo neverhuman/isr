@@ -1,0 +1,10 @@
+schema_version = "2"
+provider = "jeryu"
+
+[[lane]]
+name = "required"
+command = "bash scripts/ci-local.sh required"
+
+[[lane]]
+name = "gates"
+command = "bash scripts/ci-local.sh gates"

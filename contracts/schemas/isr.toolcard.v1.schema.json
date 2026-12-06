@@ -1,0 +1,50 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.toolcard.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "confirm": {
+      "enum": [
+        "none",
+        "announce",
+        "readback",
+        "second_channel"
+      ]
+    },
+    "latency_class": {
+      "enum": [
+        "instant",
+        "quick",
+        "slow",
+        "task"
+      ]
+    },
+    "schema": {
+      "const": "isr.toolcard/v1"
+    },
+    "side_effect": {
+      "enum": [
+        "read",
+        "write_reversible",
+        "write_irreversible",
+        "external_comms",
+        "spend"
+      ]
+    },
+    "speakable": {
+      "type": "string"
+    },
+    "tool": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "tool",
+    "speakable",
+    "latency_class",
+    "side_effect",
+    "confirm"
+  ],
+  "title": "VoiceCard",
+  "type": "object"
+}

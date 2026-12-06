@@ -1,0 +1,25 @@
+# Registered Forge Promotion Gates G1-G7 (committed before training candidates)
+schema = "isr.forge-gates/v1"
+
+[G1_quality]
+dev_win_rate_min = 0.55
+dev_bootstrap_95_lb_min = 0.50
+
+[G2_tools]
+max_regression_pp = 0.5
+
+[G3_golden]
+max_regressions = 0
+
+[G4_speed]
+max_ttft_regression_pct = 5.0
+max_speech_seconds_delta = 0.3
+
+[G5_hygiene]
+max_leaks_per_1000 = 0
+
+[G6_persona]
+max_avoid_hit_regression = 0.0
+
+[G7_confirm]
+confirm_95_lb_min = 0.50

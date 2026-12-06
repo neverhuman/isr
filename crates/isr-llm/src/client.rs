@@ -4,11 +4,13 @@
 
 use std::time::{Duration, Instant};
 
-use futures_util::StreamExt;
+use futures_util::{SinkExt, StreamExt};
 use isr_core::{ChatMessage, FastBackend, IsrConfig, RoutedTool};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
+use tokio_tungstenite::tungstenite::Message as WsMessage;
 use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
 
 use crate::speech_filter::{FilterAction, SpeechTextFilter};
 
@@ -64,7 +66,7 @@ impl FastLlmClient {
         Self {
             backend: cfg.fast_backend,
             base_url: cfg.fast_url.trim_end_matches('/').to_owned(),
-            model: cfg.fast_model.clone(),
+            model: cfg.active_fast_model(),
             api_key: cfg.fast_api_key.clone(),
             enable_thinking: cfg.enable_thinking,
             max_tokens: cfg.fast_max_tokens,
@@ -75,6 +77,11 @@ impl FastLlmClient {
 
     pub fn model_name(&self) -> &str {
         &self.model
+    }
+
+    /// Switch the active model ID live (e.g. toggling Standard <-> `:abliterated`).
+    pub fn set_model(&mut self, model: String) {
+        self.model = model;
     }
 
     pub fn backend(&self) -> FastBackend {
@@ -115,6 +122,10 @@ impl FastLlmClient {
             }
             FastBackend::OpenAiCompat => {
                 self.stream_openai_compat(messages, override_thinking, cancel, out_tx)
+                    .await;
+            }
+            FastBackend::WebSocket => {
+                self.stream_websocket(messages, override_thinking, cancel, out_tx)
                     .await;
             }
         }
@@ -437,6 +448,267 @@ impl FastLlmClient {
                 },
             })
             .await;
+    }
+
+    async fn stream_websocket(
+        &self,
+        messages: &[ChatMessage],
+        override_thinking: bool,
+        cancel: CancellationToken,
+        out_tx: mpsc::Sender<StreamDelta>,
+    ) {
+        let t0 = Instant::now();
+        let ws_url = normalize_ws_url(&self.base_url);
+        let enable_thinking = self.enable_thinking || override_thinking;
+        let req_id = Uuid::new_v4().to_string();
+
+        let connect_res = tokio::select! {
+            _ = cancel.cancelled() => {
+                let _ = out_tx.send(StreamDelta::Done {
+                    full_text: String::new(),
+                    metrics: FastLlmMetrics {
+                        total_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        cancelled: true,
+                        ..Default::default()
+                    },
+                }).await;
+                return;
+            }
+            res = tokio_tungstenite::connect_async(&ws_url) => res,
+        };
+
+        let (mut ws, _) = match connect_res {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = out_tx
+                    .send(StreamDelta::Error(format!(
+                        "fast LLM WebSocket connect to {ws_url} failed: {e}"
+                    )))
+                    .await;
+                return;
+            }
+        };
+
+        let payload = json!({
+            "type": "chat",
+            "id": req_id,
+            "model": self.model,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "chat_template_kwargs": { "enable_thinking": enable_thinking },
+            "messages": messages,
+        });
+
+        if let Err(e) = ws.send(WsMessage::Text(payload.to_string().into())).await {
+            let _ = out_tx
+                .send(StreamDelta::Error(format!(
+                    "fast LLM WebSocket send failed: {e}"
+                )))
+                .await;
+            return;
+        }
+
+        let mut filter = SpeechTextFilter::new();
+        let mut full_text = String::new();
+        let mut ttft_any_ms = 0.0f64;
+        let mut ttft_ms = 0.0f64;
+        let mut tokens = 0usize;
+        let mut reasoning_tokens = 0usize;
+        let mut prompt_tokens: Option<usize> = None;
+        let mut completion_tokens: Option<usize> = None;
+
+        loop {
+            let next_msg = tokio::select! {
+                _ = cancel.cancelled() => {
+                    let cancel_msg = json!({ "type": "cancel", "id": req_id }).to_string();
+                    let _ = ws.send(WsMessage::Text(cancel_msg.into())).await;
+                    let _ = ws.close(None).await;
+                    let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let _ = out_tx.send(StreamDelta::Done {
+                        full_text,
+                        metrics: FastLlmMetrics {
+                            ttft_any_ms,
+                            ttft_ms,
+                            total_ms,
+                            tokens,
+                            reasoning_tokens,
+                            prompt_tokens,
+                            completion_tokens,
+                            decode_tok_s: compute_decode_tok_s(tokens + reasoning_tokens, ttft_any_ms, total_ms),
+                            cancelled: true,
+                        },
+                    }).await;
+                    return;
+                }
+                item = ws.next() => item,
+            };
+
+            let Some(msg_res) = next_msg else {
+                break;
+            };
+            let msg = match msg_res {
+                Ok(m) => m,
+                Err(e) => {
+                    let _ = out_tx
+                        .send(StreamDelta::Error(format!("WebSocket read error: {e}")))
+                        .await;
+                    return;
+                }
+            };
+
+            match msg {
+                WsMessage::Text(txt) => {
+                    let Ok(val) = serde_json::from_str::<Value>(txt.as_str()) else {
+                        continue;
+                    };
+                    let kind = val.get("type").and_then(Value::as_str).unwrap_or("");
+                    if let Some(usage) = val.get("usage") {
+                        if let Some(pt) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                            prompt_tokens = Some(pt as usize);
+                        }
+                        if let Some(ct) = usage.get("completion_tokens").and_then(Value::as_u64) {
+                            completion_tokens = Some(ct as usize);
+                        }
+                    }
+                    match kind {
+                        "delta" => {
+                            if let Some(delta_text) = val
+                                .get("content")
+                                .or_else(|| val.get("delta"))
+                                .and_then(Value::as_str)
+                            {
+                                if !delta_text.is_empty() {
+                                    tokens += 1;
+                                    if ttft_any_ms == 0.0 {
+                                        ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    }
+                                    for act in filter.push(delta_text) {
+                                        match act {
+                                            FilterAction::Speak(s) => {
+                                                if ttft_ms == 0.0 && !s.trim().is_empty() {
+                                                    ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                                }
+                                                full_text.push_str(&s);
+                                                let _ = out_tx.send(StreamDelta::Text(s)).await;
+                                            }
+                                            FilterAction::Route(r) => {
+                                                let _ = out_tx.send(StreamDelta::Route(r)).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        "reasoning" => {
+                            if let Some(r_text) = val.get("content").and_then(Value::as_str) {
+                                if !r_text.is_empty() {
+                                    reasoning_tokens += 1;
+                                    if ttft_any_ms == 0.0 {
+                                        ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    }
+                                }
+                            }
+                        }
+                        "done" => break,
+                        "error" => {
+                            let err_msg = val
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .unwrap_or("unknown WebSocket LLM error")
+                                .to_owned();
+                            let _ = out_tx.send(StreamDelta::Error(err_msg)).await;
+                            return;
+                        }
+                        _ => {
+                            // Also accept OpenAI-style chunk objects piped over WS.
+                            if let Some(delta_text) = extract_delta_content(&val) {
+                                if !delta_text.is_empty() {
+                                    tokens += 1;
+                                    if ttft_any_ms == 0.0 {
+                                        ttft_any_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                    }
+                                    for act in filter.push(delta_text) {
+                                        match act {
+                                            FilterAction::Speak(s) => {
+                                                if ttft_ms == 0.0 && !s.trim().is_empty() {
+                                                    ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                                }
+                                                full_text.push_str(&s);
+                                                let _ = out_tx.send(StreamDelta::Text(s)).await;
+                                            }
+                                            FilterAction::Route(r) => {
+                                                let _ = out_tx.send(StreamDelta::Route(r)).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                WsMessage::Ping(p) => {
+                    let _ = ws.send(WsMessage::Pong(p)).await;
+                }
+                WsMessage::Close(_) => break,
+                _ => {}
+            }
+        }
+
+        let _ = ws.close(None).await;
+
+        for act in filter.finish() {
+            match act {
+                FilterAction::Speak(s) => {
+                    if ttft_ms == 0.0 && !s.trim().is_empty() {
+                        ttft_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    }
+                    full_text.push_str(&s);
+                    let _ = out_tx.send(StreamDelta::Text(s)).await;
+                }
+                FilterAction::Route(r) => {
+                    let _ = out_tx.send(StreamDelta::Route(r)).await;
+                }
+            }
+        }
+
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let total_gen = completion_tokens.unwrap_or(tokens + reasoning_tokens);
+        let _ = out_tx
+            .send(StreamDelta::Done {
+                full_text,
+                metrics: FastLlmMetrics {
+                    ttft_any_ms,
+                    ttft_ms,
+                    total_ms,
+                    tokens,
+                    reasoning_tokens,
+                    prompt_tokens,
+                    completion_tokens,
+                    decode_tok_s: compute_decode_tok_s(total_gen, ttft_any_ms, total_ms),
+                    cancelled: false,
+                },
+            })
+            .await;
+    }
+}
+
+fn normalize_ws_url(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let ws = if let Some(rest) = trimmed.strip_prefix("http://") {
+        format!("ws://{rest}")
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        format!("wss://{rest}")
+    } else if trimmed.starts_with("ws://") || trimmed.starts_with("wss://") {
+        trimmed.to_owned()
+    } else {
+        format!("ws://{trimmed}")
+    };
+    if ws.ends_with("/v1/ws") || ws.ends_with("/ws") {
+        ws
+    } else if ws.ends_with("/v1") {
+        format!("{ws}/ws")
+    } else {
+        format!("{ws}/v1/ws")
     }
 }
 

@@ -1,0 +1,9 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "rootDir": "src", "outDir": "dist" },
+  "references": [
+    { "path": "../isr-contracts" },
+    { "path": "../isr-ts-sdk" }
+  ],
+  "include": ["src/**/*.ts"]
+}

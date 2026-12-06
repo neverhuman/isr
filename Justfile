@@ -7,14 +7,35 @@ fmt:
     cargo fmt --all
 
 check:
-    cargo fmt --all --check
-    cargo clippy --workspace --all-targets -- -D warnings
+    bash scripts/ci-local.sh required
+
+gates:
+    bash scripts/ci-local.sh gates
+
+schema-export:
+    cargo run -p isr-cli -- schema-export
 
 test:
     cargo test --workspace
 
 build:
-    cargo build --release -p isr-cli
+    cargo build --release -p isr-cli -p isr-daemon
+    npm run build
+
+demo-build:
+    ./ops/demo/build-local.sh
+
+demo-speech preset="4b":
+    ./ops/demo/speech-showcase.sh --preset "{{preset}}"
+
+demo-inject:
+    ./ops/demo/live-mcp-inject.sh
+
+demo-audit:
+    ./ops/demo/post-session-audit.sh
+
+demo-wav:
+    ./ops/demo/replay-wav-showcase.sh
 
 install-models:
     ./ops/install-models.sh

@@ -58,6 +58,8 @@ pub fn build_teacher_user_prompt(turn: &TurnRecord) -> String {
     )
 }
 
+/// Strict review schema (D6): missing `scores` fields or `train_worthy` fail validation rather
+/// than silently defaulting to `train_worthy = true` or synthetic scores.
 #[derive(Debug, Deserialize)]
 struct RawTeacherJson {
     ideal_response: String,
@@ -68,30 +70,15 @@ struct RawTeacherJson {
     critique: String,
     #[serde(default)]
     memory_updates: Vec<String>,
-    #[serde(default = "default_true")]
     train_worthy: bool,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawScores {
-    #[serde(default = "default_three")]
     helpfulness: u8,
-    #[serde(default = "default_three")]
     naturalness: u8,
-    #[serde(default = "default_three")]
     conciseness: u8,
-    #[serde(default = "default_five")]
     interruption_recovery: u8,
-}
-
-fn default_true() -> bool {
-    true
-}
-fn default_three() -> u8 {
-    3
-}
-fn default_five() -> u8 {
-    5
 }
 
 /// Extract and parse the JSON object from raw LLM output (tolerates markdown code fences).
@@ -149,5 +136,13 @@ mod tests {
         assert_eq!(rev.scores.conciseness, 5);
         assert!(rev.train_worthy);
         assert_eq!(rev.memory_updates.len(), 1);
+    }
+
+    #[test]
+    fn d6_rejects_partial_teacher_json_without_silent_defaults() {
+        let partial = r#"{"ideal_response":"x","scores":{}}"#;
+        assert!(parse_teacher_review("t2", "test", partial).is_err());
+        let missing_train_worthy = r#"{"ideal_response":"x","scores":{"helpfulness":4,"naturalness":4,"conciseness":4,"interruption_recovery":4}}"#;
+        assert!(parse_teacher_review("t3", "test", missing_train_worthy).is_err());
     }
 }

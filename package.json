@@ -1,0 +1,19 @@
+{
+  "name": "isr-workspace",
+  "private": true,
+  "version": "0.2.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "build": "tsc -b packages/isr-contracts packages/isr-ts-sdk packages/mcp-macos-context packages/mcp-dev-workspace packages/mcp-fleet-monitor packages/mcp-calendar-reminders packages/mcp-web-research packages/isr-studio",
+    "typecheck": "npm run build",
+    "lint": "node scripts/ts-lint.mjs",
+    "test": "npm run build && node --test packages/*/dist/**/*.test.js"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}

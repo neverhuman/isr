@@ -1,0 +1,121 @@
+{
+  "workspace": "isr",
+  "tests": {
+    ".": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "required local proof lane matching CI"
+    },
+    "Cargo.toml": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify Rust workspace build, lints, pins, and tests"
+    },
+    "Cargo.lock": {
+      "command": "bash scripts/ci-local.sh security",
+      "purpose": "verify Rust dependency lockfile trust"
+    },
+    "Justfile": {
+      "command": "bash ops/ci/quality-gates.sh",
+      "purpose": "verify canonical developer and CI recipes"
+    },
+    "rust-toolchain.toml": {
+      "command": "bash scripts/ci-doctor.sh",
+      "purpose": "verify pinned Rust toolchain parity with CI"
+    },
+    "CHANGELOG.md": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify release changelog integrity"
+    },
+    "package.json": {
+      "command": "bash ops/ci/ts-check.sh",
+      "purpose": "verify TypeScript workspace scripts and strict typecheck"
+    },
+    "package-lock.json": {
+      "command": "bash scripts/ci-local.sh security",
+      "purpose": "verify HTTPS-only npm lockfile trust"
+    },
+    "tsconfig.base.json": {
+      "command": "bash ops/ci/ts-check.sh",
+      "purpose": "verify strict TypeScript compiler settings"
+    },
+    "clippy.toml": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify Clippy configuration"
+    },
+    "LICENSE": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify license integrity"
+    },
+    "pins.toml": {
+      "command": "cargo run -p isr-cli -- verify-pins",
+      "purpose": "verify compiled JSR and XSR git pins and model bundles"
+    },
+    "isr.example.toml": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify example config aligns with LayeredConfig"
+    },
+    "crates/": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify Rust formatting, clippy (-D warnings), unit tests, and pin checks"
+    },
+    "packages/": {
+      "command": "bash ops/ci/ts-check.sh",
+      "purpose": "verify TypeScript strict typecheck, lint, contract drift, and unit tests"
+    },
+    "contracts/": {
+      "command": "bash ops/ci/schema-drift.sh",
+      "purpose": "verify generated JSON Schemas and TypeScript bindings match Rust contracts"
+    },
+    "docs/": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify registered Forge promotion gates stay aligned with isr-forge"
+    },
+    "personas/": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify persona manifests validate against isr.persona/v1 schema"
+    },
+    "tools/": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify voice cards validate against isr.toolcard/v1 schema"
+    },
+    "rubrics/": {
+      "command": "bash ops/ci/rust-check.sh",
+      "purpose": "verify critic rubrics validate cleanly"
+    },
+    "plugin/": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify Claude Code MCP plugin manifest and skill files"
+    },
+    "python/isr_forge/": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify quarantined offline trainer boundary and EXCEPTION.md"
+    },
+    "scripts/": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify local CI scripts stay valid and runnable"
+    },
+    "ops/": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify ops and CI scripts pass shell syntax and hygiene checks"
+    },
+    "agent/": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify ownership, test-map, generated-zones, and boundary policies"
+    },
+    ".github/": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "verify SHA-pinned CI workflow configuration"
+    },
+    ".jeryu/": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify forge CI lane declarations"
+    },
+    "AGENTS.md": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify agent instructions match required proof lanes"
+    },
+    "README.md": {
+      "command": "bash scripts/ci-local.sh required",
+      "purpose": "verify documented commands and pins stay runnable"
+    }
+  }
+}

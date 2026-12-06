@@ -62,6 +62,8 @@ pub async fn run_bench(
     let fast_client = FastLlmClient::from_config(&cfg);
     let xsr = XsrEngine::load(xsr_dir, Isa::detect(), Precision::Int8, true)
         .map_err(|e| format!("failed to load XSR: {e}"))?;
+    let tts_sr = xsr.sample_rate();
+    let tts_hop = xsr.model.arch.vocos.effective_hop_samples();
     let schedule = ChunkSchedule::parse(&cfg.chunk_schedule)
         .unwrap_or_else(|_| ChunkSchedule::adaptive_default());
     let mut xsr_stream = xsr
@@ -86,10 +88,10 @@ pub async fn run_bench(
     });
 
     let mut out_pcm = Vec::new();
-    let mut pcm_tmp = Vec::with_capacity(16 * 4 * 160 + 256);
-    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * 160 + 512);
+    let mut pcm_tmp = Vec::with_capacity(16 * 4 * tts_hop + 256);
+    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * tts_hop + 512);
     let mut mel_tmp = Vec::with_capacity(16 * 4 * xsr.model.arch.acoustic.n_mels);
-    let mut trimmer = LeadingSilenceTrimmer::new(cfg.trim_leading_silence);
+    let mut trimmer = LeadingSilenceTrimmer::new_with_rate(cfg.trim_leading_silence, tts_sr);
     let mut full_reply = String::new();
     let mut ttfa_ms = 0.0f64;
     let mut e2e_ms = 0.0f64;
@@ -150,7 +152,7 @@ pub async fn run_bench(
     }
 
     if let Some(wav_path) = out_wav {
-        write_wav_pcm16(wav_path, SAMPLE_RATE, &out_pcm).map_err(|e| e.to_string())?;
+        write_wav_pcm16(wav_path, tts_sr, &out_pcm).map_err(|e| e.to_string())?;
     }
 
     // 3. Teacher Review + Dataset Persistence
@@ -196,7 +198,7 @@ pub async fn run_bench(
         );
     }
 
-    let out_audio_s = out_pcm.len() as f64 / f64::from(SAMPLE_RATE);
+    let out_audio_s = out_pcm.len() as f64 / f64::from(tts_sr);
     let report = serde_json::json!({
         "input_wav": wav_in.display().to_string(),
         "input_audio_s": audio_s,
@@ -207,6 +209,7 @@ pub async fn run_bench(
         "llm_ttft_ms": llm_metrics.ttft_ms,
         "llm_total_ms": llm_metrics.total_ms,
         "tts_speed": cfg.tts_speed,
+        "tts_sample_rate_hz": tts_sr,
         "tts_ttfa_ms": ttfa_ms,
         "e2e_turn_to_first_audio_ms": e2e_ms,
         "output_audio_s": out_audio_s,

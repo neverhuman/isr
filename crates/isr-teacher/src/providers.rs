@@ -136,7 +136,7 @@ impl TeacherClient {
         let resp = req
             .send()
             .await
-            .map_err(|e| format!("OpenAI-compat teacher request failed: {e}"))?;
+            .map_err(|e| format!("OpenAI-compat teacher request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -178,7 +178,7 @@ impl TeacherClient {
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Anthropic teacher request failed: {e}"))?;
+            .map_err(|e| format!("Anthropic teacher request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -206,12 +206,8 @@ impl TeacherClient {
             .base_url
             .clone()
             .unwrap_or_else(|| "https://generativelanguage.googleapis.com/v1beta".to_owned());
-        let url = format!(
-            "{}/models/{}:generateContent?key={}",
-            base.trim_end_matches('/'),
-            self.model,
-            key
-        );
+        // D8: Pass Gemini API key strictly in the `x-goog-api-key` header (never in URL query).
+        let url = gemini_endpoint_url(&base, &self.model);
 
         let body = json!({
             "system_instruction": { "parts": [{ "text": system }] },
@@ -222,10 +218,11 @@ impl TeacherClient {
         let resp = self
             .http
             .post(&url)
+            .header("x-goog-api-key", key)
             .json(&body)
             .send()
             .await
-            .map_err(|e| format!("Gemini teacher request failed: {e}"))?;
+            .map_err(|e| format!("Gemini teacher request failed: {}", e.without_url()))?;
         if !resp.status().is_success() {
             let st = resp.status();
             let txt = resp.text().await.unwrap_or_default();
@@ -291,5 +288,28 @@ fn mock_review(turn: &TurnRecord) -> TeacherReview {
         critique,
         memory_updates: Vec::new(),
         train_worthy: true,
+    }
+}
+
+fn gemini_endpoint_url(base: &str, model: &str) -> String {
+    format!(
+        "{}/models/{}:generateContent",
+        base.trim_end_matches('/'),
+        model
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn d8_gemini_url_never_contains_secret_query_param() {
+        let url = gemini_endpoint_url(
+            "https://generativelanguage.googleapis.com/v1beta",
+            "gemini-2.5-pro",
+        );
+        assert!(!url.contains("?key="));
+        assert!(url.ends_with("/models/gemini-2.5-pro:generateContent"));
     }
 }

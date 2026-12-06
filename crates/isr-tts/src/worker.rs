@@ -1,5 +1,5 @@
 //! Dedicated XSR dual-streaming synthesis worker consuming LLM token deltas and pushing
-//! 16 kHz PCM16 chunks into [`isr_audio::AudioSink`] with atomic cancellation checks.
+//! mono PCM16 chunks (16 kHz v1 / 24 kHz v2) into [`isr_audio::AudioSink`] with atomic cancellation checks.
 
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use crossbeam_channel::{bounded, Receiver, Sender};
 use isr_audio::AudioSink;
-use xsr_audio::HOP_SAMPLES;
 use xsr_engine::{ChunkSchedule, Isa, Precision, XsrEngine, XsrStream};
 
 use crate::alignment::AlignmentTracker;
@@ -27,6 +26,9 @@ enum TtsCmd {
     PushText {
         gen: u64,
         delta: String,
+    },
+    FinishSegment {
+        gen: u64,
     },
     FinishText {
         gen: u64,
@@ -67,15 +69,19 @@ pub struct TtsWorker {
 }
 
 impl TtsWorker {
-    pub fn load_and_spawn(model_dir: &Path, sink: Arc<AudioSink>) -> Result<Self, String> {
-        let engine = Arc::new(
-            XsrEngine::load(model_dir, Isa::detect(), Precision::Int8, true).map_err(|e| {
+    pub fn load_engine(model_dir: &Path) -> Result<Arc<XsrEngine>, String> {
+        XsrEngine::load(model_dir, Isa::detect(), Precision::Int8, true)
+            .map(Arc::new)
+            .map_err(|e| {
                 format!(
                     "failed to load XSR INT8 bundle at {}: {e} (run `./ops/install-models.sh`)",
                     model_dir.display()
                 )
-            })?,
-        );
+            })
+    }
+
+    pub fn load_and_spawn(model_dir: &Path, sink: Arc<AudioSink>) -> Result<Self, String> {
+        let engine = Self::load_engine(model_dir)?;
         Ok(Self::spawn_with_engine(engine, sink))
     }
 
@@ -109,6 +115,10 @@ impl TtsWorker {
         self.engine.model.arch.acoustic.num_speakers
     }
 
+    pub fn sample_rate(&self) -> u32 {
+        self.engine.sample_rate()
+    }
+
     pub fn start_turn(
         &self,
         turn_id: String,
@@ -134,6 +144,15 @@ impl TtsWorker {
             return;
         }
         let _ = self.cmd_tx.send(TtsCmd::PushText { gen, delta });
+    }
+
+    /// Flush the current spoken segment (e.g. tool preamble) while keeping the turn generation
+    /// open for subsequent Hop-2 or `think` segments (fixes D1 structurally).
+    pub fn finish_segment(&self, gen: u64) {
+        if self.active_gen.load(Ordering::Acquire) != gen {
+            return;
+        }
+        let _ = self.cmd_tx.send(TtsCmd::FinishSegment { gen });
     }
 
     pub fn finish_text(&self, gen: u64) {
@@ -179,12 +198,34 @@ impl Drop for TtsWorker {
 struct ActiveSynth {
     turn_id: String,
     gen: u64,
-    stream: XsrStream,
+    speaker: usize,
+    speed: f32,
+    schedule: ChunkSchedule,
+    trim_leading_silence: bool,
+    stream: Option<XsrStream>,
     trimmer: LeadingSilenceTrimmer,
     started_at: Instant,
     text_received: bool,
     emitted_first: bool,
     alignment: AlignmentTracker,
+}
+
+impl ActiveSynth {
+    fn ensure_stream(&mut self, engine: &XsrEngine) -> Result<&mut XsrStream, String> {
+        if self.stream.is_none() {
+            let spk = self.speaker % engine.model.arch.acoustic.num_speakers.max(1);
+            let mut stream = engine
+                .create_stream_with_speed(spk, self.schedule.clone(), self.speed)
+                .map_err(|e| format!("XSR stream error: {e}"))?;
+            if self.trim_leading_silence {
+                stream.set_max_lead_sil_ms(30);
+            }
+            self.stream = Some(stream);
+        }
+        self.stream
+            .as_mut()
+            .ok_or_else(|| "XSR stream unavailable".to_owned())
+    }
 }
 
 fn worker_loop(
@@ -195,8 +236,10 @@ fn worker_loop(
     ev_tx: Sender<TtsEvent>,
 ) {
     let mut active: Option<ActiveSynth> = None;
-    let mut pcm_tmp = Vec::with_capacity(16 * 4 * HOP_SAMPLES + 256);
-    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * HOP_SAMPLES + 512);
+    let sr = engine.sample_rate();
+    let hop = engine.model.arch.vocos.effective_hop_samples();
+    let mut pcm_tmp = Vec::with_capacity(16 * 4 * hop + 256);
+    let mut trimmed_tmp = Vec::with_capacity(16 * 4 * hop + 512);
     let mut mel_tmp = Vec::with_capacity(16 * 4 * engine.model.arch.acoustic.n_mels);
 
     let emit_pcm =
@@ -230,7 +273,15 @@ fn worker_loop(
                        trimmed_tmp: &mut Vec<i16>,
                        mel_tmp: &mut Vec<f32>|
      -> bool {
-        while let Some((_ci, _n25, _ac, _voc, _is)) = st.stream.poll_chunk_into(pcm_tmp, mel_tmp) {
+        loop {
+            let has_chunk = st
+                .stream
+                .as_mut()
+                .and_then(|s| s.poll_chunk_into(pcm_tmp, mel_tmp))
+                .is_some();
+            if !has_chunk {
+                break;
+            }
             if active_gen.load(Ordering::Acquire) != st.gen {
                 return false; // Cancelled mid-synthesis!
             }
@@ -261,26 +312,24 @@ fn worker_loop(
                 if active_gen.load(Ordering::Acquire) != gen {
                     continue;
                 }
-                let spk = speaker % engine.model.arch.acoustic.num_speakers.max(1);
-                match engine.create_stream_with_speed(spk, schedule, speed) {
-                    Ok(mut stream) => {
-                        if trim_leading_silence {
-                            // XSR v1.1.0 native 30 ms lead-silence clamp before Vocos synthesis.
-                            stream.set_max_lead_sil_ms(30);
-                        }
-                        active = Some(ActiveSynth {
-                            turn_id,
-                            gen,
-                            stream,
-                            trimmer: LeadingSilenceTrimmer::new(trim_leading_silence),
-                            started_at: Instant::now(),
-                            text_received: false,
-                            emitted_first: false,
-                            alignment: AlignmentTracker::new(),
-                        });
-                    }
+                let mut synth = ActiveSynth {
+                    turn_id,
+                    gen,
+                    speaker,
+                    speed,
+                    schedule,
+                    trim_leading_silence,
+                    stream: None,
+                    trimmer: LeadingSilenceTrimmer::new_with_rate(trim_leading_silence, sr),
+                    started_at: Instant::now(),
+                    text_received: false,
+                    emitted_first: false,
+                    alignment: AlignmentTracker::new(),
+                };
+                match synth.ensure_stream(&engine) {
+                    Ok(_) => active = Some(synth),
                     Err(e) => {
-                        let _ = ev_tx.try_send(TtsEvent::Error(format!("XSR stream error: {e}")));
+                        let _ = ev_tx.try_send(TtsEvent::Error(e));
                     }
                 }
             }
@@ -298,8 +347,14 @@ fn worker_loop(
                     st.started_at = Instant::now();
                 }
                 st.alignment.record_text_push(delta.len());
-                if let Err(e) = st.stream.push_text(&delta) {
-                    let _ = ev_tx.try_send(TtsEvent::Error(format!("XSR push_text: {e}")));
+                let push_res = match st.ensure_stream(&engine) {
+                    Ok(s) => s
+                        .push_text(&delta)
+                        .map_err(|e| format!("XSR push_text: {e}")),
+                    Err(e) => Err(e),
+                };
+                if let Err(e) = push_res {
+                    let _ = ev_tx.try_send(TtsEvent::Error(e));
                     active = None;
                     continue;
                 }
@@ -315,6 +370,38 @@ fn worker_loop(
                     active = None;
                 }
             }
+            TtsCmd::FinishSegment { gen } => {
+                let Some(st) = active.as_mut() else {
+                    continue;
+                };
+                if st.gen != gen || active_gen.load(Ordering::Acquire) != gen {
+                    active = None;
+                    continue;
+                }
+                if let Some(s) = st.stream.as_mut() {
+                    if let Err(e) = s.finish_text() {
+                        let _ = ev_tx.try_send(TtsEvent::Error(format!("XSR finish_segment: {e}")));
+                        active = None;
+                        continue;
+                    }
+                    if !drain_ready(
+                        st,
+                        &active_gen,
+                        &sink,
+                        &ev_tx,
+                        &mut pcm_tmp,
+                        &mut trimmed_tmp,
+                        &mut mel_tmp,
+                    ) {
+                        active = None;
+                        continue;
+                    }
+                    st.trimmer.flush(&mut trimmed_tmp);
+                    emit_pcm(st, &sink, &ev_tx, &trimmed_tmp);
+                    st.stream = None;
+                    st.trimmer = LeadingSilenceTrimmer::new_with_rate(st.trim_leading_silence, sr);
+                }
+            }
             TtsCmd::FinishText { gen } => {
                 let Some(mut st) = active.take() else {
                     continue;
@@ -322,9 +409,11 @@ fn worker_loop(
                 if st.gen != gen || active_gen.load(Ordering::Acquire) != gen {
                     continue;
                 }
-                if let Err(e) = st.stream.finish_text() {
-                    let _ = ev_tx.try_send(TtsEvent::Error(format!("XSR finish_text: {e}")));
-                    continue;
+                if let Some(s) = st.stream.as_mut() {
+                    if let Err(e) = s.finish_text() {
+                        let _ = ev_tx.try_send(TtsEvent::Error(format!("XSR finish_text: {e}")));
+                        continue;
+                    }
                 }
                 if drain_ready(
                     &mut st,
@@ -337,7 +426,8 @@ fn worker_loop(
                 ) {
                     st.trimmer.flush(&mut trimmed_tmp);
                     emit_pcm(&mut st, &sink, &ev_tx, &trimmed_tmp);
-                    let _ = ev_tx.try_send(TtsEvent::SynthesisFinished {
+                    // F11: Reliable blocking send for terminal SynthesisFinished event.
+                    let _ = ev_tx.send(TtsEvent::SynthesisFinished {
                         turn_id: st.turn_id,
                         gen: st.gen,
                         total_samples: st.alignment.total_samples(),

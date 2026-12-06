@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Pre-push hook enforcing local-parity CI gates before code leaves the workstation.
+# Enable locally via: git config core.hooksPath ops/git-hooks
+set -euo pipefail
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "${REPO_ROOT}"
+
+exec bash ops/ci/quality-gates.sh

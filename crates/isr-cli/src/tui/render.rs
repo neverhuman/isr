@@ -93,12 +93,32 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         ),
         Span::styled(
             format!(
-                "  JSR:{} │ {} │ ",
+                "  JSR:{} │ {} ",
                 if app.asr_ready { "INT8" } else { "OFF" },
                 short_model(&app.fast_model_label),
             ),
             Style::default().fg(p.fg),
         ),
+        if app.abliterated {
+            Span::styled(
+                " ABLIT ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.danger)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::styled("SAFE", Style::default().fg(p.user))
+        },
+        if app.ws_transport || app.ws_bridge_addr.is_some() {
+            Span::styled(
+                " WS",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
+        Span::styled(" │ ", Style::default().fg(p.fg)),
         if app.tts_ready {
             Span::styled(
                 format!("XSR#{} {:.2}×", app.speaker_id, app.tts_speed),
@@ -276,6 +296,31 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
 
 fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let mut lines: Vec<Line<'_>> = Vec::new();
+    let inner_width = area.width.saturating_sub(2).max(1) as usize;
+    let inner_height = area.height.saturating_sub(2) as usize;
+
+    // Newest-first feed: errors & live ASR partial appear right at the top.
+    if let Some(err) = &app.last_error {
+        lines.push(Line::from(Span::styled(
+            format!("ERR  {err}"),
+            Style::default().fg(p.danger),
+        )));
+    }
+
+    if !app.live_partial.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled(
+                "LIVE ",
+                Style::default().fg(p.user).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                &app.live_partial,
+                Style::default().fg(p.accent).add_modifier(Modifier::ITALIC),
+            ),
+            Span::styled(" ▍", Style::default().fg(p.accent)),
+        ]));
+        lines.push(Line::from(""));
+    }
 
     if app.turns.is_empty() && app.live_partial.is_empty() {
         lines.push(Line::from(""));
@@ -300,8 +345,18 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     }
 
     let inspected_idx = app.inspected_index();
-    for (idx, turn) in app.turns.iter().enumerate() {
+    let mut selected_visual_top: Option<usize> = None;
+    let mut visual_rows: usize = lines
+        .iter()
+        .map(|l| wrapped_line_rows(l, inner_width))
+        .sum();
+
+    // Render newest turns at the top, scrolling downward into older history.
+    for (idx, turn) in app.turns.iter().enumerate().rev() {
         let is_selected = app.selected_turn.is_some() && inspected_idx == Some(idx);
+        if is_selected {
+            selected_visual_top = Some(visual_rows);
+        }
         let marker = if is_selected { "▸" } else { " " };
 
         let mut user_spans = vec![
@@ -314,7 +369,9 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         if turn.user_refined {
             user_spans.push(Span::styled("  [refined]", Style::default().fg(p.dim)));
         }
-        lines.push(Line::from(user_spans));
+        let user_line = Line::from(user_spans);
+        visual_rows += wrapped_line_rows(&user_line, inner_width);
+        lines.push(user_line);
 
         let mut asst_spans = vec![
             Span::styled(
@@ -346,7 +403,9 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
                 Style::default().fg(p.danger).add_modifier(Modifier::BOLD),
             ));
         }
-        lines.push(Line::from(asst_spans));
+        let asst_line = Line::from(asst_spans);
+        visual_rows += wrapped_line_rows(&asst_line, inner_width);
+        lines.push(asst_line);
 
         let mut meta_spans = vec![Span::styled(
             format!(
@@ -375,33 +434,21 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
                     .add_modifier(Modifier::BOLD),
             ));
         }
-        lines.push(Line::from(meta_spans));
+        let meta_line = Line::from(meta_spans);
+        visual_rows += wrapped_line_rows(&meta_line, inner_width);
+        lines.push(meta_line);
+
+        visual_rows += 1;
         lines.push(Line::from(""));
     }
 
-    if !app.live_partial.is_empty() {
-        lines.push(Line::from(vec![
-            Span::styled(
-                "LIVE ",
-                Style::default().fg(p.user).add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
-                &app.live_partial,
-                Style::default().fg(p.accent).add_modifier(Modifier::ITALIC),
-            ),
-            Span::styled(" ▍", Style::default().fg(p.accent)),
-        ]));
-    }
-
-    if let Some(err) = &app.last_error {
-        lines.push(Line::from(Span::styled(
-            format!("ERR  {err}"),
-            Style::default().fg(p.danger),
-        )));
-    }
-
-    let inner_height = area.height.saturating_sub(2) as usize;
-    let scroll_y = lines.len().saturating_sub(inner_height) as u16;
+    // Stay pinned to the top (0) in Live mode; scroll down smoothly when inspecting older turns.
+    let scroll_y = match selected_visual_top {
+        Some(top) if top + 4 > inner_height => {
+            top.saturating_sub(inner_height / 3).min(u16::MAX as usize) as u16
+        }
+        _ => 0,
+    };
 
     let title = format!(
         " Conversation │ {} │ {} │ {} ",
@@ -736,6 +783,13 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             ),
             Span::styled(" chime ", Style::default().fg(p.dim)),
             Span::styled(
+                "a",
+                Style::default()
+                    .fg(if app.abliterated { p.danger } else { p.user })
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" ablit ", Style::default().fg(p.dim)),
+            Span::styled(
                 "i",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
@@ -790,7 +844,17 @@ fn state_caption(state: TurnState) -> &'static str {
 }
 
 fn short_model(m: &str) -> &str {
-    m.rsplit('/').next().unwrap_or(m)
+    let base = m.strip_suffix(":abliterated").unwrap_or(m);
+    base.rsplit('/').next().unwrap_or(base)
+}
+
+fn wrapped_line_rows(line: &Line<'_>, width: usize) -> usize {
+    let w = line.width();
+    if w == 0 || width == 0 {
+        1
+    } else {
+        w.div_ceil(width)
+    }
 }
 
 fn format_speed_track(speed: f32, slots: usize) -> String {
@@ -810,4 +874,86 @@ fn format_speed_track(speed: f32, slots: usize) -> String {
     }
     bar.push_str("] 2.0×");
     bar
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tui::app::DisplayTurn;
+    use crate::tui::theme::ThemeKind;
+    use isr_core::{BargeInMode, LatencyStats};
+    use ratatui::backend::TestBackend;
+    use ratatui::Terminal;
+
+    #[test]
+    fn newest_turns_render_at_top_and_scroll_down_into_history() {
+        let mut app = AppState::new(
+            ThemeKind::Obsidian,
+            BargeInMode::PushToTalk,
+            0,
+            10,
+            "mlx-community/Qwen3.5-4B-4bit".into(),
+            "Disabled:none".into(),
+            "Mic".into(),
+            "Sink".into(),
+            true,
+            true,
+        );
+        app.live_partial = "LIVE_PARTIAL_TOP".into();
+        app.turns.push(DisplayTurn {
+            turn_id: "t1".into(),
+            user_live: "FIRST_OLDER_TURN".into(),
+            user_text: "FIRST_OLDER_TURN".into(),
+            user_refined: false,
+            assistant_spoken: "OLD_REPLY".into(),
+            assistant_unspoken: String::new(),
+            was_interrupted: false,
+            interrupted_at_ms: None,
+            latencies: LatencyStats::default(),
+            teacher_review: None,
+            human_override: None,
+            tool_badge: None,
+        });
+        app.turns.push(DisplayTurn {
+            turn_id: "t2".into(),
+            user_live: "SECOND_NEWEST_TURN".into(),
+            user_text: "SECOND_NEWEST_TURN".into(),
+            user_refined: false,
+            assistant_spoken: "NEW_REPLY".into(),
+            assistant_unspoken: String::new(),
+            was_interrupted: false,
+            interrupted_at_ms: None,
+            latencies: LatencyStats::default(),
+            teacher_review: None,
+            human_override: None,
+            tool_badge: None,
+        });
+
+        let backend = TestBackend::new(120, 32);
+        let mut terminal = Terminal::new(backend).expect("test terminal");
+        terminal.draw(|f| draw(f, &app)).expect("draw");
+        let buf = terminal.backend().buffer();
+
+        let find_row = |needle: &str| -> Option<u16> {
+            for y in 0..buf.area.height {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                if row.contains(needle) {
+                    return Some(y);
+                }
+            }
+            None
+        };
+
+        let y_live = find_row("LIVE_PARTIAL_TOP").expect("live partial visible");
+        let y_new = find_row("SECOND_NEWEST_TURN").expect("newest turn visible");
+        let y_old = find_row("FIRST_OLDER_TURN").expect("older turn visible");
+        assert!(
+            y_live < y_new,
+            "live partial ({y_live}) should be above newest turn ({y_new})"
+        );
+        assert!(
+            y_new < y_old,
+            "newest turn ({y_new}) should be above older turn ({y_old})"
+        );
+    }
 }

@@ -2,8 +2,20 @@
 resolver = "2"
 members = [
   "crates/isr-core",
+  "crates/isr-config",
+  "crates/isr-tape",
   "crates/isr-audio",
   "crates/isr-asr",
+  "crates/isr-floor",
+  "crates/isr-state",
+  "crates/isr-memory",
+  "crates/isr-tools",
+  "crates/isr-mind",
+  "crates/isr-runtime",
+  "crates/isr-mcp",
+  "crates/isr-daemon",
+  "crates/isr-critic",
+  "crates/isr-forge",
   "crates/isr-llm",
   "crates/isr-tts",
   "crates/isr-teacher",
@@ -29,8 +41,19 @@ xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba20
 
 # Internal workspace crates
 isr-core = { path = "crates/isr-core" }
+isr-config = { path = "crates/isr-config" }
+isr-tape = { path = "crates/isr-tape" }
 isr-audio = { path = "crates/isr-audio" }
 isr-asr = { path = "crates/isr-asr" }
+isr-floor = { path = "crates/isr-floor" }
+isr-state = { path = "crates/isr-state" }
+isr-memory = { path = "crates/isr-memory" }
+isr-tools = { path = "crates/isr-tools" }
+isr-mind = { path = "crates/isr-mind" }
+isr-runtime = { path = "crates/isr-runtime" }
+isr-mcp = { path = "crates/isr-mcp" }
+isr-critic = { path = "crates/isr-critic" }
+isr-forge = { path = "crates/isr-forge" }
 isr-llm = { path = "crates/isr-llm" }
 isr-tts = { path = "crates/isr-tts" }
 isr-teacher = { path = "crates/isr-teacher" }
@@ -45,11 +68,13 @@ libc = "0.2"
 ratatui = { version = "=0.30.2", default-features = false, features = ["crossterm", "layout-cache"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rtrb = "=0.3.5"
+rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 sha2 = "0.10"
 thiserror = "2"
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 tokio-util = "0.7"
 toml = "0.8"
 uuid = { version = "1", features = ["v4"] }

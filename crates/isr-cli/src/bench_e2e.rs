@@ -262,6 +262,8 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         };
 
         // 2. Fast LLM -> XSR Dual-Streaming TTS on the same monotonic clock
+        let tts_sr = xsr.sample_rate();
+        let tts_hop = xsr.model.arch.vocos.effective_hop_samples();
         let mut xsr_stream = xsr
             .create_stream_with_speed(speaker, schedule.clone(), cfg.tts_speed)
             .map_err(|e| e.to_string())?;
@@ -279,11 +281,14 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             fast_bg.stream_chat(&msgs_bg, false, cancel, tx).await;
         });
 
-        let mut pcm_tmp = Vec::with_capacity(16 * 4 * 160 + 256);
-        let mut trimmed_tmp = Vec::with_capacity(16 * 4 * 160 + 512);
+        let mut pcm_tmp = Vec::with_capacity(16 * 4 * tts_hop + 256);
+        let mut trimmed_tmp = Vec::with_capacity(16 * 4 * tts_hop + 512);
         let mut mel_tmp = Vec::with_capacity(16 * 4 * xsr.model.arch.acoustic.n_mels);
-        let mut trimmer =
-            LeadingSilenceTrimmer::with_threshold(cfg.trim_leading_silence, opts.audible_dbfs);
+        let mut trimmer = LeadingSilenceTrimmer::with_threshold_and_rate(
+            cfg.trim_leading_silence,
+            opts.audible_dbfs,
+            tts_sr,
+        );
         let mut out_pcm: Vec<i16> = Vec::new();
         let mut llm_reply = String::new();
         let mut llm_metrics = FastLlmMetrics::default();
@@ -320,12 +325,14 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             let base_sample = out_pcm.len();
             out_pcm.extend_from_slice(chunk);
             if audible_sample_idx.is_none() {
-                if let Some(rel) = find_first_audible_sample(chunk, opts.audible_dbfs) {
+                if let Some(rel) =
+                    find_first_audible_sample_at_rate(chunk, opts.audible_dbfs, tts_sr)
+                {
                     audible_sample_idx = Some(base_sample + rel);
                     t_audible_chunk_ready = Some(now_c);
                 }
             }
-            emitted_audio_ms += chunk.len() as f64 / (f64::from(SAMPLE_RATE) / 1000.0);
+            emitted_audio_ms += chunk.len() as f64 / (f64::from(tts_sr) / 1000.0);
             tts_chunks += 1;
         };
 
@@ -431,7 +438,7 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         };
 
         let leading_silence_ms = audible_sample_idx
-            .map(|idx| idx as f64 / (f64::from(SAMPLE_RATE) / 1000.0))
+            .map(|idx| idx as f64 / (f64::from(tts_sr) / 1000.0))
             .unwrap_or(0.0);
         let m2_to_m7_first_pcm_ms = t_m7
             .map(|m7| signed_ms(m7, t_m2_ref))
@@ -456,7 +463,7 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         let m7_to_m8_leading_silence_ms =
             (m2_to_m8_voice_to_voice_ms - m2_to_m7_first_pcm_ms).max(0.0);
 
-        let output_audio_s = out_pcm.len() as f64 / f64::from(SAMPLE_RATE);
+        let output_audio_s = out_pcm.len() as f64 / f64::from(tts_sr);
         let asr_compute_rtf = if input_audio_s > 0.0 {
             (asr_compute_ms / 1000.0) / input_audio_s
         } else {
@@ -607,11 +614,22 @@ pub fn detect_speech_bounds(pcm: &[i16], threshold_dbfs: f32) -> (usize, usize) 
     }
 }
 
-/// Find the sample index of the first 10 ms frame whose RMS exceeds `threshold_dbfs`.
+/// Find the sample index of the first 10 ms frame whose RMS exceeds `threshold_dbfs` at 16 kHz.
+#[allow(dead_code)]
 pub fn find_first_audible_sample(pcm: &[i16], threshold_dbfs: f32) -> Option<usize> {
-    for (fi, frame) in pcm.chunks(FRAME_10MS_SAMPLES).enumerate() {
+    find_first_audible_sample_at_rate(pcm, threshold_dbfs, SAMPLE_RATE)
+}
+
+/// Find the sample index of the first 10 ms frame whose RMS exceeds `threshold_dbfs` at `sample_rate` Hz.
+pub fn find_first_audible_sample_at_rate(
+    pcm: &[i16],
+    threshold_dbfs: f32,
+    sample_rate: u32,
+) -> Option<usize> {
+    let frame_len = ((sample_rate as usize) / 100).max(1);
+    for (fi, frame) in pcm.chunks(frame_len).enumerate() {
         if frame_rms_dbfs(frame) > threshold_dbfs {
-            return Some(fi * FRAME_10MS_SAMPLES);
+            return Some(fi * frame_len);
         }
     }
     None
@@ -680,14 +698,13 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
 }
 
 fn read_peak_rss_mb() -> f64 {
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `libc::rusage` is a plain C POD struct where all-zero bits are a valid value.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage(RUSAGE_SELF, ...)` writes into a valid aligned `rusage` struct.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     if rc != 0 {
         return 0.0;
     }
-    // SAFETY: `rc == 0` guarantees initialization of `ru`.
-    let ru = unsafe { ru.assume_init() };
     let maxrss = ru.ru_maxrss.max(0) as f64;
     #[cfg(target_os = "macos")]
     {

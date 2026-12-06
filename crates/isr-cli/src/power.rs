@@ -71,14 +71,13 @@ impl PowerMonitor {
 }
 
 fn read_process_cpu_us() -> u64 {
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `libc::rusage` is a plain C POD struct where all-zero bits are a valid value.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage(RUSAGE_SELF, ...)` writes into a valid, aligned `rusage` struct.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     if rc != 0 {
         return 0;
     }
-    // SAFETY: `rc == 0` guarantees initialization of `ru`.
-    let ru = unsafe { ru.assume_init() };
     let user_us = (ru.ru_utime.tv_sec.max(0) as u64)
         .saturating_mul(1_000_000)
         .saturating_add(ru.ru_utime.tv_usec.max(0) as u64);
@@ -104,14 +103,13 @@ fn read_process_rss_mb() -> f32 {
         }
     }
 
-    let mut ru = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `libc::rusage` is a plain C POD struct where all-zero bits are a valid value.
+    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
     // SAFETY: `getrusage(RUSAGE_SELF, ...)` writes into a valid `rusage` struct.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, ru.as_mut_ptr()) };
+    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
     if rc != 0 {
         return 0.0;
     }
-    // SAFETY: `rc == 0` guarantees initialization.
-    let ru = unsafe { ru.assume_init() };
     let maxrss = ru.ru_maxrss.max(0) as f64;
     #[cfg(target_os = "macos")]
     {

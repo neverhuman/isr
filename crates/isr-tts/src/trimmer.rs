@@ -1,6 +1,5 @@
-//! Click-free streaming leading-silence trimmer for XSR 16 kHz mono PCM16 output.
+//! Click-free streaming leading-silence trimmer for XSR mono PCM16 output (16 kHz v1 / 24 kHz v2).
 //!
-//! XSR v1.0.0 synthesizes ~220–340 ms of leading silence before the first audible phoneme.
 //! `LeadingSilenceTrimmer` drops excess leading silence while retaining a 20 ms pre-pad
 //! (preserving unvoiced onset consonants like `/f/`, `/s/`, `/t/`) with a smooth 5 ms
 //! raised-cosine fade-in, then switches permanently to zero-overhead pass-through for the
@@ -10,21 +9,18 @@ use std::collections::VecDeque;
 
 use xsr_audio::SAMPLE_RATE;
 
-/// 10 ms analysis window at 16 kHz.
-const FRAME_SAMPLES: usize = 160;
-/// 20 ms pre-pad retained before first audible frame (protects unvoiced onset consonants).
-const PREPAD_SAMPLES: usize = 320;
-/// 5 ms raised-cosine fade-in at the trimmed onset to prevent boundary clicks.
-const FADE_IN_SAMPLES: usize = 80;
 /// Default audible threshold (-40 dBFS RMS over a 10 ms frame).
 pub const DEFAULT_TRIM_THRESHOLD_DBFS: f32 = -40.0;
-/// Safety cap: never trim more than 450 ms of leading audio (protects ultra-quiet utterances).
-const MAX_TRIM_SAMPLES: usize = 7_200;
 
 #[derive(Debug, Clone)]
 pub struct LeadingSilenceTrimmer {
     enabled: bool,
     triggered: bool,
+    sample_rate: u32,
+    frame_samples: usize,
+    prepad_samples: usize,
+    fade_in_samples: usize,
+    max_trim_samples: usize,
     threshold_dbfs: f32,
     prepad: VecDeque<i16>,
     pending: Vec<i16>,
@@ -33,16 +29,34 @@ pub struct LeadingSilenceTrimmer {
 
 impl LeadingSilenceTrimmer {
     pub fn new(enabled: bool) -> Self {
-        Self::with_threshold(enabled, DEFAULT_TRIM_THRESHOLD_DBFS)
+        Self::with_threshold_and_rate(enabled, DEFAULT_TRIM_THRESHOLD_DBFS, SAMPLE_RATE)
+    }
+
+    pub fn new_with_rate(enabled: bool, sample_rate: u32) -> Self {
+        Self::with_threshold_and_rate(enabled, DEFAULT_TRIM_THRESHOLD_DBFS, sample_rate)
     }
 
     pub fn with_threshold(enabled: bool, threshold_dbfs: f32) -> Self {
+        Self::with_threshold_and_rate(enabled, threshold_dbfs, SAMPLE_RATE)
+    }
+
+    pub fn with_threshold_and_rate(enabled: bool, threshold_dbfs: f32, sample_rate: u32) -> Self {
+        let sr = sample_rate.max(8_000);
+        let frame_samples = ((sr as usize) / 100).max(1); // 10 ms
+        let prepad_samples = ((sr as usize) * 20 / 1000).max(1); // 20 ms
+        let fade_in_samples = ((sr as usize) * 5 / 1000).max(1); // 5 ms
+        let max_trim_samples = ((sr as usize) * 450 / 1000).max(1); // 450 ms safety cap
         Self {
             enabled,
             triggered: !enabled,
+            sample_rate: sr,
+            frame_samples,
+            prepad_samples,
+            fade_in_samples,
+            max_trim_samples,
             threshold_dbfs,
-            prepad: VecDeque::with_capacity(PREPAD_SAMPLES + FRAME_SAMPLES),
-            pending: Vec::with_capacity(FRAME_SAMPLES),
+            prepad: VecDeque::with_capacity(prepad_samples + frame_samples),
+            pending: Vec::with_capacity(frame_samples),
             trimmed_samples: 0,
         }
     }
@@ -59,10 +73,10 @@ impl LeadingSilenceTrimmer {
 
     #[inline]
     pub fn trimmed_ms(&self) -> f64 {
-        self.trimmed_samples as f64 / (f64::from(SAMPLE_RATE) / 1000.0)
+        self.trimmed_samples as f64 / (f64::from(self.sample_rate) / 1000.0)
     }
 
-    /// Process a 16 kHz PCM16 chunk into `out`.
+    /// Process a mono PCM16 chunk into `out`.
     ///
     /// While leading silence is being trimmed, `out` may remain empty until the first audible
     /// frame (or 450 ms safety cap) is reached. Once triggered, all subsequent chunks pass
@@ -80,10 +94,10 @@ impl LeadingSilenceTrimmer {
         // Append into pending buffer so frame analysis works cleanly across arbitrary chunk sizes.
         self.pending.extend_from_slice(pcm);
         let mut offset = 0usize;
-        while offset + FRAME_SAMPLES <= self.pending.len() {
-            let frame = &self.pending[offset..offset + FRAME_SAMPLES];
+        while offset + self.frame_samples <= self.pending.len() {
+            let frame = &self.pending[offset..offset + self.frame_samples];
             let audible = frame_rms_dbfs(frame) > self.threshold_dbfs;
-            let hit_cap = self.trimmed_samples + offset >= MAX_TRIM_SAMPLES;
+            let hit_cap = self.trimmed_samples + offset >= self.max_trim_samples;
 
             if audible || hit_cap {
                 self.triggered = true;
@@ -92,20 +106,20 @@ impl LeadingSilenceTrimmer {
                 out.reserve(self.prepad.len() + rest.len());
                 out.extend(self.prepad.drain(..));
                 out.extend_from_slice(rest);
-                apply_cosine_fade_in(out, FADE_IN_SAMPLES);
+                apply_cosine_fade_in(out, self.fade_in_samples);
                 self.pending.clear();
                 return;
             }
 
             // Still leading silence: push frame into rolling pre-pad and count evicted samples.
             for &s in frame {
-                if self.prepad.len() >= PREPAD_SAMPLES {
+                if self.prepad.len() >= self.prepad_samples {
                     self.prepad.pop_front();
                     self.trimmed_samples += 1;
                 }
                 self.prepad.push_back(s);
             }
-            offset += FRAME_SAMPLES;
+            offset += self.frame_samples;
         }
 
         if offset > 0 {
@@ -127,7 +141,7 @@ impl LeadingSilenceTrimmer {
         out.reserve(self.prepad.len() + self.pending.len());
         out.extend(self.prepad.drain(..));
         out.append(&mut self.pending);
-        apply_cosine_fade_in(out, FADE_IN_SAMPLES);
+        apply_cosine_fade_in(out, self.fade_in_samples);
     }
 }
 
@@ -210,5 +224,26 @@ mod tests {
         assert!(trimmer.is_triggered());
         assert!(!out.is_empty());
         assert!(trimmer.trimmed_ms() <= 455.0);
+    }
+
+    #[test]
+    fn trims_24khz_leading_silence_preserving_20ms_prepad() {
+        let mut trimmer = LeadingSilenceTrimmer::new_with_rate(true, 24_000);
+        let mut out = Vec::new();
+        // 250 ms silence (6000 samples @ 24 kHz) + 200 ms tone (4800 samples)
+        let mut pcm = vec![0i16; 6000];
+        for i in 0..4800 {
+            pcm.push(((i as f32 * 0.15).sin() * 14_000.0) as i16);
+        }
+        let mut collected = Vec::new();
+        for chunk in pcm.chunks(4096) {
+            trimmer.process(chunk, &mut out);
+            collected.extend_from_slice(&out);
+        }
+        assert!(trimmer.is_triggered());
+        // 250 ms - 20 ms pre-pad = 230 ms trimmed (5520 samples @ 24 kHz)
+        assert_eq!(trimmer.trimmed_samples(), 5520);
+        assert!((trimmer.trimmed_ms() - 230.0).abs() < 1e-3);
+        assert_eq!(collected.len(), 480 + 4800);
     }
 }

@@ -1,0 +1,728 @@
+//! Bidirectional MCP `2026-07-28` (+ `2025-11-25` handshake compat) Server & Client Hub (`isr-mcp`).
+//!
+//! - Outward Server: stdio (`isr mcp --stdio`) and Streamable HTTP (`127.0.0.1:18910` + SSE Tape
+//!   stream on `GET /events` for ISR Studio & TUI clients).
+//! - Inward Client Hub: spawns stdio MCP servers with a scrubbed environment (`env_clear()` +
+//!   explicit `@env:`/`@file:`/`@keychain:` allowlist), probes `tools/list`, and registers tools
+//!   with catalog SHA-256 pinning.
+
+pub mod client;
+
+pub use client::{McpClientConnection, McpClientHub};
+
+use std::collections::BTreeMap;
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Command, Stdio};
+
+use isr_config::{resolve_secret_ref, McpServerEntry};
+use isr_core::{
+    AttentionLevel, ConfirmTier, LatencyClass, SideEffectClass, TapeLane, VoiceCard,
+    TOOLCARD_SCHEMA_VERSION,
+};
+use isr_runtime::RuntimeHandle;
+use isr_tape::TapeQuery;
+use isr_tools::ToolSpec;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::{TcpListener, TcpStream};
+
+pub const MCP_PROTOCOL_LATEST: &str = "2026-07-28";
+pub const MCP_PROTOCOL_COMPAT: &str = "2025-11-25";
+
+/// Stateless MCP `2026-07-28` (+ `2025-11-25`) JSON-RPC dispatcher backed by `RuntimeHandle`.
+#[derive(Clone)]
+pub struct McpServer {
+    rt: RuntimeHandle,
+    caller_id: String,
+}
+
+impl McpServer {
+    pub fn new(rt: RuntimeHandle, caller_id: impl Into<String>) -> Self {
+        Self {
+            rt,
+            caller_id: caller_id.into(),
+        }
+    }
+
+    pub fn handle_jsonrpc(&self, req: &Value) -> Value {
+        let id = req.get("id").cloned().unwrap_or(Value::Null);
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+
+        let result = match method {
+            // 2025-11-25 compatibility handshake
+            "initialize" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_COMPAT,
+                "capabilities": {
+                    "tools": { "listChanged": true },
+                    "resources": { "subscribe": true, "listChanged": true },
+                    "prompts": {}
+                },
+                "serverInfo": { "name": "isr-mcp", "version": env!("CARGO_PKG_VERSION") }
+            })),
+            "notifications/initialized" => return Value::Null,
+            // 2026-07-28 stateless discovery & Server Card
+            "server/discover" => Ok(json!({
+                "protocolVersion": MCP_PROTOCOL_LATEST,
+                "supportedVersions": [MCP_PROTOCOL_LATEST, MCP_PROTOCOL_COMPAT],
+                "serverCard": {
+                    "name": "neverhuman-isr",
+                    "title": "ISR Voice Conversation Runtime",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "capabilities": {
+                        "tools": { "deterministicOrder": true },
+                        "resources": { "subscriptions": true },
+                        "prompts": {},
+                        "skills": true
+                    }
+                }
+            })),
+            "tools/list" => Ok(json!({
+                "tools": outward_tool_definitions(),
+                "ttlMs": 60000,
+                "cacheScope": "private"
+            })),
+            "tools/call" => self.dispatch_tool(&params),
+            "resources/list" => Ok(json!({
+                "resources": outward_resource_definitions()
+            })),
+            "resources/read" => self.read_resource(&params),
+            "prompts/list" => Ok(json!({
+                "prompts": [
+                    { "name": "isr/voice-brain", "description": "Speak concisely through ISR (no markdown, front-loaded)." },
+                    { "name": "isr/critic", "description": "Evaluate a Tape dossier on Useful / Human-like / Safe axes." },
+                    { "name": "isr/user-sim", "description": "Simulate realistic full-duplex user interruptions and backchannels." }
+                ]
+            })),
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+
+        match result {
+            Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+            Err((code, msg)) => json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": { "code": code, "message": msg }
+            }),
+        }
+    }
+
+    fn dispatch_tool(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((-32602, "missing tool name".to_owned()))?;
+        let args = params
+            .get("arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+
+        let payload: Result<Value, String> = match name {
+            "isr_say" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let prio = parse_level(args.get("priority").and_then(Value::as_str));
+                self.rt
+                    .say_external(&self.caller_id, text, prio)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_ask" => {
+                let question = args.get("question").and_then(Value::as_str).unwrap_or("");
+                self.rt
+                    .say_external(&self.caller_id, question, AttentionLevel::Info)
+                    .map(|r| {
+                        json!({
+                            "utterance_id": r.utterance_id,
+                            "question_spoken": r.spoken_text,
+                            "answered": false,
+                            "status": "awaiting_user_turn"
+                        })
+                    })
+            }
+            "isr_notify" => {
+                let title = args
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Notice");
+                let level = parse_level(args.get("level").and_then(Value::as_str));
+                let allow_page = args
+                    .get("allow_page")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.rt
+                    .notify(&self.caller_id, title, level, allow_page)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_interrupt" => {
+                let reason = args
+                    .get("reason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("external_mcp");
+                self.rt
+                    .interrupt(&self.caller_id, reason)
+                    .map(|g| json!({ "generation_id": g }))
+            }
+            "isr_state_get" => self.rt.get_state_map(),
+            "isr_state_put" => {
+                let path = args
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .unwrap_or("external/value")
+                    .to_owned();
+                let value = args.get("value").cloned().unwrap_or(Value::Null);
+                let prio = parse_level(args.get("priority").and_then(Value::as_str));
+                let ttl_ms = args.get("ttl_ms").and_then(Value::as_u64);
+                self.rt
+                    .put_state(path, value, self.caller_id.clone(), prio, ttl_ms)
+                    .map(|ev| json!({ "seq": ev.seq, "entry_sha256": ev.entry_sha256 }))
+            }
+            "isr_conversation_recent" => {
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(20) as usize;
+                self.rt
+                    .recent_turns(limit)
+                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            }
+            "isr_turn_get" => {
+                let tid = args.get("turn_id").and_then(Value::as_str).unwrap_or("");
+                self.rt
+                    .tape()
+                    .project_turn(tid)
+                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            }
+            "isr_tape_query" => {
+                let after_seq = args.get("after_seq").and_then(Value::as_u64);
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+                let lane = args
+                    .get("lane")
+                    .and_then(Value::as_str)
+                    .and_then(parse_lane);
+                let turn_id = args
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                self.rt
+                    .query_tape(&TapeQuery {
+                        after_seq,
+                        lane,
+                        conversation_id: None,
+                        turn_id,
+                        limit,
+                    })
+                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            }
+            "isr_memory_search" => {
+                let q = args.get("query").and_then(Value::as_str).unwrap_or("");
+                let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(6) as usize;
+                self.rt
+                    .search_memory(q, limit)
+                    .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+            }
+            "isr_memory_propose" => {
+                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let turn_id = args
+                    .get("turn_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("external");
+                self.rt
+                    .propose_memory(text, &self.caller_id, turn_id, false)
+                    .map(|id| json!({ "id": id, "state": "shadow" }))
+            }
+            "isr_private_mode" => {
+                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
+                self.rt
+                    .set_private_mode(enabled, &self.caller_id)
+                    .map(|ev| json!({ "seq": ev.seq, "private_mode": enabled }))
+            }
+            "isr_decision_acquire" => {
+                let holder = args
+                    .get("holder")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.caller_id);
+                self.rt
+                    .acquire_decision_lease(holder)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_decision_submit" => {
+                let holder = args
+                    .get("holder")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.caller_id);
+                let epoch = args
+                    .get("expected_epoch")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let user_text = args.get("user_text").and_then(Value::as_str).unwrap_or("");
+                let reply = args.get("reply").and_then(Value::as_str).unwrap_or("");
+                self.rt
+                    .validate_decision_lease(holder, epoch)
+                    .and_then(|()| self.rt.process_text_turn(user_text, reply, holder, holder))
+                    .and_then(|tv| serde_json::to_value(tv).map_err(|e| e.to_string()))
+            }
+            "isr_feedback_record" => {
+                let turn_id = args.get("turn_id").and_then(Value::as_str).unwrap_or("");
+                let decision = args
+                    .get("decision")
+                    .and_then(Value::as_str)
+                    .unwrap_or("accepted");
+                let edited = args
+                    .get("edited_text")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                let choice = args
+                    .get("blind_pair_choice")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                self.rt
+                    .record_human_label(turn_id, decision, edited, choice, &self.caller_id)
+                    .map(|ev| json!({ "seq": ev.seq }))
+            }
+            "isr_health_get" => self
+                .rt
+                .health()
+                .and_then(|h| serde_json::to_value(h).map_err(|e| e.to_string())),
+            "isr_tools_list" => self
+                .rt
+                .list_tools()
+                .and_then(|t| serde_json::to_value(t).map_err(|e| e.to_string())),
+            other => Err(format!("unknown ISR MCP tool: {other}")),
+        };
+
+        match payload {
+            Ok(structured) => Ok(json!({
+                "content": [{ "type": "text", "text": structured.to_string() }],
+                "structuredContent": structured,
+                "isError": false
+            })),
+            Err(msg) => Ok(json!({
+                "content": [{ "type": "text", "text": msg }],
+                "isError": true
+            })),
+        }
+    }
+
+    fn read_resource(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let uri = params
+            .get("uri")
+            .and_then(Value::as_str)
+            .ok_or((-32602, "missing resource uri".to_owned()))?;
+
+        let data: Result<Value, String> = if uri == "isr://state" {
+            self.rt.get_state_map()
+        } else if uri == "isr://conversation/current" {
+            self.rt
+                .recent_turns(25)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        } else if let Some(tid) = uri.strip_prefix("isr://turn/") {
+            self.rt
+                .tape()
+                .project_turn(tid)
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        } else if uri == "isr://tape/tail" {
+            self.rt
+                .query_tape(&TapeQuery {
+                    limit: 100,
+                    ..Default::default()
+                })
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
+        } else if uri == "isr://persona" {
+            self.rt
+                .persona()
+                .and_then(|p| serde_json::to_value(p).map_err(|e| e.to_string()))
+        } else if uri == "isr://health" {
+            self.rt
+                .health()
+                .and_then(|h| serde_json::to_value(h).map_err(|e| e.to_string()))
+        } else {
+            Err(format!("unknown resource URI: {uri}"))
+        };
+
+        match data {
+            Ok(val) => Ok(json!({
+                "contents": [{
+                    "uri": uri,
+                    "mimeType": "application/json",
+                    "text": val.to_string()
+                }]
+            })),
+            Err(e) => Err((-32002, e)),
+        }
+    }
+}
+
+/// Serve MCP JSON-RPC 2.0 over stdin/stdout (protocol on stdout, diagnostics strictly on stderr).
+pub fn serve_stdio(rt: RuntimeHandle) -> Result<(), String> {
+    let server = McpServer::new(rt, "mcp:stdio");
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in BufReader::new(stdin.lock()).lines() {
+        let line = line.map_err(|e| format!("stdio read: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
+            let err =
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}});
+            writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+            continue;
+        };
+        let resp = server.handle_jsonrpc(&req);
+        if !resp.is_null() {
+            writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
+            stdout.flush().map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
+}
+
+/// Serve MCP Streamable HTTP (`POST /mcp`), health (`GET /health`), and live SSE Tape events
+/// (`GET /events`) on loopback (default `127.0.0.1:18910`).
+pub async fn serve_http(rt: RuntimeHandle, bind_addr: &str) -> Result<(), String> {
+    let listener = TcpListener::bind(bind_addr)
+        .await
+        .map_err(|e| format!("bind MCP HTTP {bind_addr}: {e}"))?;
+    let server = McpServer::new(rt.clone(), "mcp:http");
+    loop {
+        let (stream, _) = listener
+            .accept()
+            .await
+            .map_err(|e| format!("accept MCP HTTP: {e}"))?;
+        let srv = server.clone();
+        let rt_clone = rt.clone();
+        tokio::spawn(async move {
+            let _ = handle_http_conn(stream, srv, rt_clone).await;
+        });
+    }
+}
+
+async fn handle_http_conn(
+    stream: TcpStream,
+    server: McpServer,
+    rt: RuntimeHandle,
+) -> Result<(), String> {
+    let mut reader = AsyncBufReader::new(stream);
+    let mut request_line = String::new();
+    if reader
+        .read_line(&mut request_line)
+        .await
+        .map_err(|e| e.to_string())?
+        == 0
+    {
+        return Ok(());
+    }
+    let parts: Vec<&str> = request_line.split_whitespace().collect();
+    let method = parts.first().copied().unwrap_or("");
+    let path = parts.get(1).copied().unwrap_or("/");
+
+    let mut content_length = 0usize;
+    loop {
+        let mut hdr = String::new();
+        reader
+            .read_line(&mut hdr)
+            .await
+            .map_err(|e| e.to_string())?;
+        if hdr == "\r\n" || hdr == "\n" || hdr.is_empty() {
+            break;
+        }
+        if let Some((k, v)) = hdr.split_once(':') {
+            if k.eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
+    if !body.is_empty() {
+        reader
+            .read_exact(&mut body)
+            .await
+            .map_err(|e| e.to_string())?;
+    }
+    let mut stream = reader.into_inner();
+
+    if method == "OPTIONS" {
+        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\n\r\n";
+        stream
+            .write_all(resp.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/health" {
+        let h = rt.health()?;
+        let payload = serde_json::to_string(&h).map_err(|e| e.to_string())?;
+        write_json_response(&mut stream, 200, &payload).await?;
+        return Ok(());
+    }
+
+    if method == "GET" && path == "/events" {
+        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        stream
+            .write_all(hdr.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        let mut rx = rt.subscribe_tape();
+        while let Ok(ev) = rx.recv().await {
+            if let Ok(line) = serde_json::to_string(&ev) {
+                let frame = format!("data: {line}\n\n");
+                if stream.write_all(frame.as_bytes()).await.is_err() {
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    if method == "POST" && (path == "/mcp" || path == "/") {
+        let req_val: Value = serde_json::from_slice(&body)
+            .unwrap_or_else(|_| json!({"jsonrpc":"2.0","id":null,"method":""}));
+        let resp_val = server.handle_jsonrpc(&req_val);
+        let payload = resp_val.to_string();
+        write_json_response(&mut stream, 200, &payload).await?;
+        return Ok(());
+    }
+
+    write_json_response(&mut stream, 404, r#"{"error":"not_found"}"#).await
+}
+
+async fn write_json_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &str,
+) -> Result<(), String> {
+    let reason = match status {
+        200 => "OK",
+        404 => "Not Found",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(resp.as_bytes())
+        .await
+        .map_err(|e| e.to_string())
+}
+
+/// Probe a downstream stdio MCP server with a scrubbed environment (`env_clear()` + allowlisted
+/// `secret_refs`) and convert its discovered tools into pinned `ToolSpec`s (§9.1 / HLT-024).
+pub fn discover_stdio_server_tools(entry: &McpServerEntry) -> Result<Vec<ToolSpec>, String> {
+    let (bin, args) = entry
+        .command
+        .split_first()
+        .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
+
+    let mut env_map = BTreeMap::new();
+    // Preserve minimal PATH so `node`/`npx` resolve while scrubbing all secrets from parent env.
+    if let Ok(path_val) = std::env::var("PATH") {
+        env_map.insert("PATH".to_owned(), path_val);
+    }
+    for (k, v) in &entry.env {
+        let resolved = if v.starts_with('@') {
+            resolve_secret_ref(v)?
+        } else {
+            v.clone()
+        };
+        env_map.insert(k.clone(), resolved);
+    }
+
+    let mut child = Command::new(bin)
+        .args(args)
+        .env_clear()
+        .envs(&env_map)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("spawn MCP server '{}': {e}", entry.name))?;
+
+    let mut stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| format!("MCP server '{}' stdin unavailable", entry.name))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| format!("MCP server '{}' stdout unavailable", entry.name))?;
+
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_COMPAT,"capabilities":{},"clientInfo":{"name":"isr-mcp","version":"0.1.0"}}})
+    )
+    .map_err(|e| e.to_string())?;
+    writeln!(
+        stdin,
+        "{}",
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
+    )
+    .map_err(|e| e.to_string())?;
+    stdin.flush().map_err(|e| e.to_string())?;
+    drop(stdin);
+
+    let mut specs = Vec::new();
+    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        if val.get("id").and_then(Value::as_i64) == Some(2) {
+            if let Some(arr) = val
+                .get("result")
+                .and_then(|r| r.get("tools"))
+                .and_then(Value::as_array)
+            {
+                for t in arr {
+                    let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
+                    if raw_name.is_empty() {
+                        continue;
+                    }
+                    let namespaced = format!("{}.{}", entry.name, raw_name);
+                    let desc = t
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_owned();
+                    let schema = t
+                        .get("inputSchema")
+                        .cloned()
+                        .unwrap_or_else(|| json!({"type":"object"}));
+                    specs.push(ToolSpec {
+                        name: namespaced.clone(),
+                        server: format!("mcp:{}", entry.name),
+                        description: desc,
+                        input_schema: schema,
+                        card: VoiceCard {
+                            schema: TOOLCARD_SCHEMA_VERSION.into(),
+                            tool: namespaced,
+                            speakable: raw_name.replace('_', " "),
+                            latency_class: LatencyClass::Slow,
+                            side_effect: SideEffectClass::WriteIrreversible,
+                            confirm: ConfirmTier::Readback,
+                            interruptible: true,
+                            filler: vec![],
+                            result_say: None,
+                            state_writes: vec![],
+                            examples: vec![],
+                            enabled_when: "awake".into(),
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(specs)
+}
+
+fn parse_level(s: Option<&str>) -> AttentionLevel {
+    match s.unwrap_or("info").to_ascii_lowercase().as_str() {
+        "warn" | "warning" => AttentionLevel::Warn,
+        "page" | "urgent" => AttentionLevel::Page,
+        _ => AttentionLevel::Info,
+    }
+}
+
+fn parse_lane(s: &str) -> Option<TapeLane> {
+    match s.to_ascii_lowercase().as_str() {
+        "heard" => Some(TapeLane::Heard),
+        "known" => Some(TapeLane::Known),
+        "thought" => Some(TapeLane::Thought),
+        "did" => Some(TapeLane::Did),
+        "said" => Some(TapeLane::Said),
+        "meta" => Some(TapeLane::Meta),
+        _ => None,
+    }
+}
+
+fn outward_tool_definitions() -> Value {
+    json!([
+        { "name": "isr_ask", "description": "Speak a question and await one user turn.", "inputSchema": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] } },
+        { "name": "isr_conversation_recent", "description": "Read recent TurnViews (heard, known, did, said).", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" } } } },
+        { "name": "isr_decision_acquire", "description": "Acquire exclusive decision epoch lease for host-directed mode.", "inputSchema": { "type": "object", "properties": { "holder": { "type": "string" } }, "required": ["holder"] } },
+        { "name": "isr_decision_submit", "description": "Submit a host-directed turn under an active decision lease.", "inputSchema": { "type": "object", "properties": { "holder": { "type": "string" }, "expected_epoch": { "type": "integer" }, "user_text": { "type": "string" }, "reply": { "type": "string" } }, "required": ["holder", "expected_epoch", "user_text", "reply"] } },
+        { "name": "isr_feedback_record", "description": "Record human label, edit, or blind A/B vote onto the Tape.", "inputSchema": { "type": "object", "properties": { "turn_id": { "type": "string" }, "decision": { "type": "string" }, "edited_text": { "type": "string" }, "blind_pair_choice": { "type": "string" } }, "required": ["turn_id", "decision"] } },
+        { "name": "isr_health_get", "description": "Inspect ISR runtime health, Tape head seq, and floor state.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_interrupt", "description": "Yield/cancel active speech generation immediately.", "inputSchema": { "type": "object", "properties": { "reason": { "type": "string" } } } },
+        { "name": "isr_memory_propose", "description": "Propose a memory fact (enters as shadow state).", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "turn_id": { "type": "string" } }, "required": ["text"] } },
+        { "name": "isr_memory_search", "description": "Search promoted user facts.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "isr_notify", "description": "Offer proactive notification through the Initiative Gate.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "level": { "type": "string" }, "allow_page": { "type": "boolean" } }, "required": ["title"] } },
+        { "name": "isr_private_mode", "description": "Toggle private consent scope on the Tape.", "inputSchema": { "type": "object", "properties": { "enabled": { "type": "boolean" } }, "required": ["enabled"] } },
+        { "name": "isr_say", "description": "Speak concise text through XSR and record on the Tape.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "priority": { "type": "string" } }, "required": ["text"] } },
+        { "name": "isr_state_get", "description": "Read the live World State tree.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_state_put", "description": "Push a typed value into World State and Tape known lane.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "value": {}, "priority": { "type": "string" }, "ttl_ms": { "type": "integer" } }, "required": ["path", "value"] } },
+        { "name": "isr_tape_query", "description": "Query raw 6-lane Tape events by seq, lane, or turn_id.", "inputSchema": { "type": "object", "properties": { "after_seq": { "type": "integer" }, "lane": { "type": "string" }, "turn_id": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "isr_tools_list", "description": "List all registered built-in and MCP tools with Voice Cards.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_turn_get", "description": "Project a single TurnView by turn_id.", "inputSchema": { "type": "object", "properties": { "turn_id": { "type": "string" } }, "required": ["turn_id"] } }
+    ])
+}
+
+fn outward_resource_definitions() -> Value {
+    json!([
+        { "uri": "isr://conversation/current", "name": "Current Conversation Turns", "mimeType": "application/json" },
+        { "uri": "isr://health", "name": "ISR Runtime Health", "mimeType": "application/json" },
+        { "uri": "isr://persona", "name": "Active Persona", "mimeType": "application/json" },
+        { "uri": "isr://state", "name": "Live World State Tree", "mimeType": "application/json" },
+        { "uri": "isr://tape/tail", "name": "Recent 6-Lane Tape Events", "mimeType": "application/json" }
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use isr_config::LayeredConfig;
+    use isr_core::PersonaConfig;
+
+    #[test]
+    fn mcp_server_supports_2026_discover_tools_state_and_tape_queries() {
+        let dir = std::env::temp_dir().join(format!("isr-mcp-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).expect("start rt");
+        let srv = McpServer::new(rt.clone(), "claude-code");
+
+        let disc = srv.handle_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}));
+        assert_eq!(disc["result"]["protocolVersion"], MCP_PROTOCOL_LATEST);
+
+        let put = srv.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "isr_state_put",
+                "arguments": { "path": "fleet/xbabe2/progress", "value": "417/600" }
+            }
+        }));
+        assert_eq!(put["result"]["isError"], false);
+
+        let say = srv.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": { "name": "isr_say", "arguments": { "text": "417 of 600 done." } }
+        }));
+        assert_eq!(
+            say["result"]["structuredContent"]["spoken_text"],
+            "417 of 600 done."
+        );
+
+        let res = srv.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "resources/read",
+            "params": { "uri": "isr://state" }
+        }));
+        assert!(res["result"]["contents"][0]["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("417/600"));
+
+        drop(srv);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
