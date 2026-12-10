@@ -1,11 +1,11 @@
 {
   "name": "@isr/studio",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "type": "module",
   "main": "./dist/server.js",
   "dependencies": {
-    "@isr/contracts": "1.0.0",
-    "@isr/ts-sdk": "1.0.0"
+    "@isr/contracts": "1.0.1",
+    "@isr/ts-sdk": "1.0.1"
   }
 }

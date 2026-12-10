@@ -151,6 +151,8 @@ impl VoiceOrchestrator {
             .as_ref()
             .map(|e| e.sample_rate())
             .unwrap_or(SAMPLE_RATE);
+        let xsr_schema = xsr_engine.as_ref().map(|e| e.model.arch.schema.clone());
+        let xsr_loaded_sr = xsr_engine.as_ref().map(|e| e.sample_rate());
         let sink = Arc::new(AudioSink::open_with_rate(
             cfg.no_audio,
             tts_sr,
@@ -204,6 +206,8 @@ impl VoiceOrchestrator {
         app.wake_word = cfg.wake_word.clone();
         app.chimes_enabled = cfg.chimes_enabled;
         app.tts_speed = cfg.tts_speed;
+        app.xsr_schema = xsr_schema;
+        app.xsr_sample_rate_hz = xsr_loaded_sr;
         if sleep_gate.state() == SleepState::Dormant {
             app.state = TurnState::Dormant;
         }

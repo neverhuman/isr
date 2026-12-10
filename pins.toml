@@ -11,10 +11,12 @@ model_release_tag = "v5.2.0"
 default_model_dir = "~/.local/share/isosyll/model"
 
 [xsr]
+# Engine rev pins neverhuman/xsr main@ddc56b92 (supports both xsr.bundle/v5 and xsr.bundle/v6);
+# bump model_release_tag + bundle_asset once v6.0.0 is published on neverhuman/xsr.
 repo = "https://github.com/neverhuman/xsr"
-git_rev = "491381dfeba207b4fc62cc86bb65d703758e08d4"
-model_release_tag = "v1.1.0"
-bundle_asset = "xsr-s-mr-v1.1.0-int8-bundle.tar.gz"
+git_rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+model_release_tag = "v5.0.0"
+bundle_asset = "xsr-v5.0.0-jenny-48k.tar.gz"
 default_model_dir = "~/.local/share/xsr/model"
 
 [fast_llm]

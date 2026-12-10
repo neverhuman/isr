@@ -1,4 +1,4 @@
-# ISR Architecture (v1.0.0 — J.A.R.V.I.S. Main Hub)
+# ISR Architecture (v1.0.1 — J.A.R.V.I.S. Main Hub)
 
 ISR is a local-first, full-duplex Rust + TypeScript voice conversation runtime, bidirectional MCP `2026-07-28` hub, 6-lane causal Tape ledger, live OKLCH constraint-solved product UI engine, Critic v2 evaluator, and Forge fine-tuning pipeline.
 
@@ -8,7 +8,7 @@ ISR is a local-first, full-duplex Rust + TypeScript voice conversation runtime, 
 |---|---|---|
 | Pure Contracts & Theme | `crates/isr-core/`, `crates/isr-theme/` | Zero-I/O schemas (`isr.tape/v1`, `isr.turn/v2`, `isr.toolcard/v1`, `isr.review/v2`, `isr.example/v1`), deterministic schema codegen, perceptual OKLCH Light/Dark WCAG 2.2 AA/AAA contrast solver & CVD safety |
 | Layered Config | `crates/isr-config/` | `isr.toml` resolution, locality egress guard (`allow_cloud`), `@env:` / `@file:` / `@keychain:` secret refs |
-| Speech Spine | `crates/isr-audio/`, `crates/isr-asr/`, `crates/isr-tts/` | CoreAudio/Linux capture, 256-tap NLMS AEC, 2-stage barge-in, JSR `v5.2.0` ASR, XSR `v1.1.0` multi-segment TTS |
+| Speech Spine | `crates/isr-audio/`, `crates/isr-asr/`, `crates/isr-tts/` | CoreAudio/Linux capture, 256-tap NLMS AEC, 2-stage barge-in, JSR `v5.2.0` ASR, XSR `main@ddc56b92` (`v5.0.0` 48 kHz / v6-ready) dual-streaming TTS |
 | Floor, State & Mind | `crates/isr-floor/`, `crates/isr-state/`, `crates/isr-memory/`, `crates/isr-mind/`, `crates/isr-llm/` | F1–F4 full-duplex floor, World State v2 (inverted-index O(k) digest, 128-deep Undo Ring, zero-poll `WatchEngine`), event-sourced memory, KV-cache-stable 8-slot `PromptCompiler` |
 | Causal Tape Ledger | `crates/isr-tape/` | Sole `rusqlite` WAL owner, hash-chained JSONL segments, periodic `StateSnapshot` checkpoints, content-addressed blob store, zero-leak Private Mode, atomic JSONL redaction, `WriterLease` |
 | ActionGateway & MCP Hub | `crates/isr-tools/`, `crates/isr-runtime/`, `crates/isr-mcp/`, `crates/isr-daemon/` | Tier-0 `< 100 us` Reflex Engine, Typed Settings Registry, ~42 built-in tools, Policy Gate (`safety_read_only`, taint, 2nd-channel approvals), Live Voice Bridge, hardened loopback MCP HTTP/SSE (`127.0.0.1:18910`) & async TS MCP client hub |

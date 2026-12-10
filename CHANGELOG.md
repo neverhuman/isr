@@ -2,6 +2,15 @@
 
 All notable changes to ISR are documented in this file.
 
+## [1.0.1] - 2026-12-10
+
+### Changed
+- **XSR v6-Capable Engine & 48 kHz `v5.0.0` Pin:** Bumped pinned `neverhuman/xsr` crates (`xsr-engine`, `xsr-audio`, `xsr-core`, `xsr-text`) from `v1.1.0` (`491381df`) to `main@ddc56b92` (supporting both `xsr.bundle/v5` and `xsr.bundle/v6`) paired with the published `v5.0.0` 48 kHz studio bundle (`xsr-v5.0.0-jenny-48k.tar.gz`).
+- **Installer & Model Discovery:** Updated `ops/install-models.sh` to fetch `xsr-v5.0.0-jenny-48k.tar.gz`, added `--force` upgrade support with stale-bundle warnings, and extended `discover_xsr_model_dir()` to auto-discover local `~/xsr/models/` dev bundles.
+
+### Added
+- **Explicit JSR & XSR Version Readouts in TUI:** Added compiled pin version constants (`JSR_PIN_VERSION`, `XSR_PIN_VERSION`) verified against `pins.toml` by `isr verify-pins`, and surfaced both `JSR v5.2.0` and `XSR v5.0.0` (plus loaded XSR bundle schema and sample rate) across the Header HUD, Zen Presence panel, and Studio `5:Hub` tab.
+
 ## [1.0.0] - 2026-12-10 — J.A.R.V.I.S. Main Hub
 
 Major release transforming ISR into a unified, lightning-fast Rust + TypeScript J.A.R.V.I.S. voice hub with live OKLCH constraint-solved Light/Dark product customization, ~42 real built-in actions, hardened MCP servers, universal undo, closed-loop causal Tape learning, and a 5-tab JARVIS TUI + Studio v2 experience.

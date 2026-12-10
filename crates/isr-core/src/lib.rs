@@ -11,7 +11,8 @@ pub use config::{
     default_tts_speed_from_env, step_tts_speed, validate_tts_speed, BargeInMode, FastBackend,
     IsrConfig, PinsManifest, TeacherProvider, DEFAULT_FAST_MODEL_1B, DEFAULT_FAST_MODEL_2B,
     DEFAULT_FAST_MODEL_30B, DEFAULT_FAST_MODEL_35B, DEFAULT_FAST_MODEL_4B, DEFAULT_TTS_SPEED,
-    JSR_PIN_REV, MAX_TTS_SPEED, MIN_TTS_SPEED, TTS_SPEED_STEP, XSR_PIN_REV,
+    JSR_PIN_REV, JSR_PIN_VERSION, MAX_TTS_SPEED, MIN_TTS_SPEED, TTS_SPEED_STEP, XSR_PIN_REV,
+    XSR_PIN_VERSION,
 };
 pub use contracts::{
     canonical_json_schemas, canonical_typescript_contracts, AdmissionDecision, AgentError,

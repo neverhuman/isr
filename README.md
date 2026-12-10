@@ -1,10 +1,14 @@
-# ISR v1.0.0 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
+# ISR v1.0.1 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
 [![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
 
 > Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md) · Roadmap (`v1.1+`): [`docs/roadmap.md`](docs/roadmap.md)
 
-A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v5.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`v1.1.0`), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v5.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`main@ddc56b92`, v6-capable engine + `v5.0.0` 48 kHz bundle), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+
+## What's New in v1.0.1
+- **XSR v6-Capable Engine & 48 kHz `v5.0.0` Model Pin:** Upgraded pinned `neverhuman/xsr` crates to `main@ddc56b92` (supports both `xsr.bundle/v5` and `xsr.bundle/v6`) with the published `v5.0.0` lossless 48 kHz studio bundle (`xsr-v5.0.0-jenny-48k.tar.gz`), updated `ops/install-models.sh` (`--force` upgrade support), and added `~/xsr/models` dev auto-discovery.
+- **Explicit JSR & XSR Version Readouts in TUI:** Surfacing compiled pin versions (`JSR v5.2.0`, `XSR v5.0.0`) plus loaded XSR bundle schema and sample rate (`48kHz`) directly in the Header HUD, Zen Presence panel, and Studio `5:Hub` tab, enforced against `pins.toml` by `verify-pins`.
 
 ## What's New in v1.0.0 ("J.A.R.V.I.S. Main Hub")
 

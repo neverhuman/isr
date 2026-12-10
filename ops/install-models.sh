@@ -1,14 +1,23 @@
 #!/usr/bin/env bash
-# Download & verify the pinned JSR/Isosyll (v5.2.0) and XSR (v1.1.0) INT8 model bundles.
+# Download & verify the pinned JSR/Isosyll (v5.2.0) and XSR (v5.0.0 48 kHz) INT8 model bundles.
+# Pass --force (or ISR_FORCE_INSTALL=1) to re-download / upgrade an existing bundle.
 # Installs into:
 #   ~/.local/share/isosyll/model
 #   ~/.local/share/xsr/model
 set -euo pipefail
 
+FORCE_INSTALL="${ISR_FORCE_INSTALL:-0}"
+for arg in "$@"; do
+  if [ "${arg}" = "--force" ] || [ "${arg}" = "-f" ]; then
+    FORCE_INSTALL=1
+  fi
+done
+
 JSR_REPO="${JSR_REPO:-neverhuman/jsr}"
 JSR_TAG="${JSR_TAG:-v5.2.0}"
 XSR_REPO="${XSR_REPO:-neverhuman/xsr}"
-XSR_TAG="${XSR_TAG:-v1.1.0}"
+XSR_TAG="${XSR_TAG:-v5.0.0}"
+XSR_BUNDLE_ASSET="${XSR_BUNDLE_ASSET:-xsr-${XSR_TAG}-jenny-48k.tar.gz}"
 
 JSR_DIR="${ISOSYLL_MODEL:-${HOME}/.local/share/isosyll/model}"
 XSR_DIR="${XSR_MODEL:-${HOME}/.local/share/xsr/model}"
@@ -42,12 +51,16 @@ else
 fi
 
 echo "[isr-install] 2/2 Installing XSR INT8 TTS bundle (${XSR_REPO} @ ${XSR_TAG})..."
-if [ -f "${XSR_DIR}/MANIFEST.json" ]; then
-  echo "[isr-install] XSR model already present at ${XSR_DIR} (skipping download)"
+if [ -f "${XSR_DIR}/MANIFEST.json" ] && [ "${FORCE_INSTALL}" != "1" ]; then
+  if ! grep -q '"xsr\.bundle/v[56]"' "${XSR_DIR}/MANIFEST.json" 2>/dev/null; then
+    echo "[isr-install] WARN: existing XSR bundle at ${XSR_DIR} looks older than v5/v6 — re-run with --force to upgrade to ${XSR_TAG}"
+  else
+    echo "[isr-install] XSR model already present at ${XSR_DIR} (skipping download)"
+  fi
 else
   TMPDIR_DL="$(mktemp -d)"
   trap 'rm -rf "${TMPDIR_DL}"' EXIT
-  BUNDLE="xsr-s-mr-${XSR_TAG}-int8-bundle.tar.gz"
+  BUNDLE="${XSR_BUNDLE_ASSET}"
   _download "${XSR_REPO}" "${XSR_TAG}" "${BUNDLE}" "${TMPDIR_DL}/${BUNDLE}"
   mkdir -p "$(dirname "${XSR_DIR}")"
   rm -rf "${XSR_DIR}.next"

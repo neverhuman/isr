@@ -4,7 +4,9 @@ use std::path::Path;
 
 use isr_asr::AsrModelDir;
 use isr_audio::capture::list_input_devices;
-use isr_core::{IsrConfig, PinsManifest, JSR_PIN_REV, XSR_PIN_REV};
+use isr_core::{
+    IsrConfig, PinsManifest, JSR_PIN_REV, JSR_PIN_VERSION, XSR_PIN_REV, XSR_PIN_VERSION,
+};
 use isr_llm::FastLlmClient;
 use xsr_core::manifest::{load_arch, verify_manifest};
 
@@ -50,7 +52,7 @@ pub fn run_verify_pins(pins_path: &Path, cfg: &IsrConfig) -> Result<(), String> 
 pub async fn run_doctor(cfg: &IsrConfig) -> Result<(), String> {
     println!("=== ISR Doctor ===");
     println!(
-        "Compiled pins: JSR={} XSR={}",
+        "Compiled pins: JSR {JSR_PIN_VERSION} ({}) │ XSR {XSR_PIN_VERSION} ({})",
         &JSR_PIN_REV[..10],
         &XSR_PIN_REV[..10]
     );

@@ -24,21 +24,21 @@ members = [
 ]
 
 [workspace.package]
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/neverhuman/isr"
 rust-version = "1.89"
 
 [workspace.dependencies]
-# Pinned upstream pure-Rust ASR (neverhuman/jsr v5.2.0) and TTS (neverhuman/xsr v1.1.0)
+# Pinned upstream pure-Rust ASR (neverhuman/jsr v5.2.0) and TTS (neverhuman/xsr main@ddc56b92, v6-capable engine + v5.0.0 48 kHz bundle)
 ultra-engine = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e", default-features = false }
 ultra-frontend = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e" }
 ultra-gate = { git = "https://github.com/neverhuman/jsr.git", rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e" }
-xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
-xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
-xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
-xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba207b4fc62cc86bb65d703758e08d4" }
+xsr-engine = { git = "https://github.com/neverhuman/xsr.git", rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889" }
+xsr-audio = { git = "https://github.com/neverhuman/xsr.git", rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889" }
+xsr-core = { git = "https://github.com/neverhuman/xsr.git", rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889" }
+xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889" }
 
 # Internal workspace crates
 isr-core = { path = "crates/isr-core" }

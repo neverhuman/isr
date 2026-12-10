@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+pub const JSR_PIN_VERSION: &str = "v5.2.0";
 pub const JSR_PIN_REV: &str = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e";
-pub const XSR_PIN_REV: &str = "491381dfeba207b4fc62cc86bb65d703758e08d4";
+pub const XSR_PIN_VERSION: &str = "v5.0.0";
+pub const XSR_PIN_REV: &str = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889";
 
 pub const DEFAULT_FAST_MODEL_35B: &str = "mlx-community/Qwen3.5-35B-A3B-4bit";
 pub const DEFAULT_FAST_MODEL_30B: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";
@@ -510,6 +512,17 @@ pub fn discover_xsr_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let home = home_dir();
     candidates.push(home.join(".local/share/xsr/model"));
+    // Check installed dev checkout under ~/xsr/models if present (prefer highest versioned bundle).
+    let xsr_models = home.join("xsr/models");
+    if let Ok(entries) = std::fs::read_dir(&xsr_models) {
+        let mut dev_dirs: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.join("MANIFEST.json").is_file() || p.join("arch.json").is_file())
+            .collect();
+        dev_dirs.sort_by(|a, b| b.file_name().cmp(&a.file_name()));
+        candidates.extend(dev_dirs);
+    }
     candidates
         .into_iter()
         .find(|c| c.join("MANIFEST.json").is_file() || c.join("arch.json").is_file())
@@ -550,10 +563,22 @@ impl PinsManifest {
                 self.jsr.git_rev
             ));
         }
+        if self.jsr.model_release_tag != JSR_PIN_VERSION {
+            return Err(format!(
+                "pins.toml jsr.model_release_tag ({}) != compiled JSR_PIN_VERSION ({JSR_PIN_VERSION})",
+                self.jsr.model_release_tag
+            ));
+        }
         if self.xsr.git_rev != XSR_PIN_REV {
             return Err(format!(
                 "pins.toml xsr.git_rev ({}) != compiled XSR_PIN_REV ({XSR_PIN_REV})",
                 self.xsr.git_rev
+            ));
+        }
+        if self.xsr.model_release_tag != XSR_PIN_VERSION {
+            return Err(format!(
+                "pins.toml xsr.model_release_tag ({}) != compiled XSR_PIN_VERSION ({XSR_PIN_VERSION})",
+                self.xsr.model_release_tag
             ));
         }
         Ok(())
@@ -652,5 +677,35 @@ mod tests {
         let (provider, _, key) = auto_detect_teacher(false);
         assert_eq!(provider, TeacherProvider::Disabled);
         assert!(key.is_none());
+    }
+
+    #[test]
+    fn pins_manifest_verifies_revs_and_release_tags() {
+        let valid = PinsManifest {
+            schema: PinsSchema {
+                version: "isr.pins/v1".to_owned(),
+            },
+            jsr: RepoPin {
+                repo: "https://github.com/neverhuman/jsr".to_owned(),
+                git_rev: JSR_PIN_REV.to_owned(),
+                model_release_tag: JSR_PIN_VERSION.to_owned(),
+                default_model_dir: "~/.local/share/isosyll/model".to_owned(),
+            },
+            xsr: RepoPin {
+                repo: "https://github.com/neverhuman/xsr".to_owned(),
+                git_rev: XSR_PIN_REV.to_owned(),
+                model_release_tag: XSR_PIN_VERSION.to_owned(),
+                default_model_dir: "~/.local/share/xsr/model".to_owned(),
+            },
+        };
+        assert!(valid.verify_compiled_revs().is_ok());
+
+        let mut bad_xsr_tag = valid.clone();
+        bad_xsr_tag.xsr.model_release_tag = "v1.1.0".to_owned();
+        assert!(bad_xsr_tag.verify_compiled_revs().is_err());
+
+        let mut bad_jsr_tag = valid;
+        bad_jsr_tag.jsr.model_release_tag = "v4.0.0".to_owned();
+        assert!(bad_jsr_tag.verify_compiled_revs().is_err());
     }
 }

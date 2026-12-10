@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Zero-friction one-command Apple Silicon Mac launcher for ISR:
-# 1. Installs pinned JSR (v5.2.0) & XSR (v1.1.0) INT8 bundles if missing.
+# 1. Installs pinned JSR (v5.2.0) & XSR (v5.0.0 48 kHz / v6-ready) INT8 bundles if missing.
 # 2. Starts mlx_lm.server on 127.0.0.1:8080 if not already running (and cleans it up on exit).
 # 3. Launches the full-duplex ISR voice TUI.
 #

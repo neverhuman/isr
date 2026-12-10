@@ -1,7 +1,7 @@
 //! Pure-Rust JARVIS-grade `ratatui` renderer with high-res Unicode Braille Arc Core orb,
 //! dual-channel phosphor oscilloscope, low-power HUD, and Zen vs Studio layouts.
 
-use isr_core::{TurnState, MAX_TTS_SPEED, MIN_TTS_SPEED};
+use isr_core::{TurnState, JSR_PIN_REV, MAX_TTS_SPEED, MIN_TTS_SPEED, XSR_PIN_REV};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -101,12 +101,20 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             "ISR·JARVIS",
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
         ),
+        Span::raw("  "),
+        if app.asr_ready {
+            Span::styled(
+                format!("JSR {}", app.jsr_version),
+                Style::default().fg(p.fg),
+            )
+        } else {
+            Span::styled(
+                format!("JSR {}:OFF", app.jsr_version),
+                Style::default().fg(p.dim),
+            )
+        },
         Span::styled(
-            format!(
-                "  JSR:{} │ {} ",
-                if app.asr_ready { "INT8" } else { "OFF" },
-                short_model(&app.fast_model_label),
-            ),
+            format!(" │ {} ", short_model(&app.fast_model_label)),
             Style::default().fg(p.fg),
         ),
         if app.abliterated {
@@ -168,11 +176,17 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         Span::styled(" │ ", Style::default().fg(p.fg)),
         if app.tts_ready {
             Span::styled(
-                format!("XSR#{} {:.2}×", app.speaker_id, app.tts_speed),
+                format!(
+                    "XSR {} #{} {:.2}×",
+                    app.xsr_version, app.speaker_id, app.tts_speed
+                ),
                 speed_style,
             )
         } else {
-            Span::styled("XSR:OFF", Style::default().fg(p.dim))
+            Span::styled(
+                format!("XSR {}:OFF", app.xsr_version),
+                Style::default().fg(p.dim),
+            )
         },
         Span::styled(format!(" │ {wake_pill}"), Style::default().fg(p.fg)),
         Span::raw("   "),
@@ -206,7 +220,7 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         .constraints([
             Constraint::Min(9),    // Large animated Arc Core orb
             Constraint::Length(5), // Live Braille voice ribbon
-            Constraint::Length(7), // Clean status + TTS speed + power readout
+            Constraint::Length(8), // Clean status + JSR/XSR versions + TTS speed + power readout
         ])
         .split(area);
 
@@ -297,10 +311,25 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     } else {
         "NLMS AEC standby".to_owned()
     };
+    let xsr_rate_tag = app
+        .xsr_sample_rate_hz
+        .map(|sr| format!(" ({}kHz)", sr / 1000))
+        .unwrap_or_default();
     let info_lines = vec![
         Line::from(Span::styled(
             state_caption(app.state),
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "JSR {} {} │ XSR {}{} {}",
+                app.jsr_version,
+                if app.asr_ready { "INT8" } else { "OFF" },
+                app.xsr_version,
+                xsr_rate_tag,
+                if app.tts_ready { "INT8" } else { "OFF" },
+            ),
+            Style::default().fg(p.fg),
         )),
         Line::from(Span::styled(
             format!(
@@ -706,10 +735,30 @@ fn render_inspector_hub(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palett
     } else {
         app.connected_mcp_servers.join(", ")
     };
+    let xsr_detail = match (&app.xsr_schema, app.xsr_sample_rate_hz) {
+        (Some(schema), Some(sr)) => format!(" ({schema} · {}kHz)", sr / 1000),
+        (Some(schema), None) => format!(" ({schema})"),
+        (None, Some(sr)) => format!(" ({}kHz)", sr / 1000),
+        (None, None) => String::new(),
+    };
     let mut lines = vec![
         Line::from(Span::styled(
-            format!("J.A.R.V.I.S. Hub v1.0.0 │ {} pinned tools", app.total_tools),
+            format!(
+                "J.A.R.V.I.S. Hub v{} │ {} pinned tools",
+                env!("CARGO_PKG_VERSION"),
+                app.total_tools
+            ),
             Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Speech: JSR {} ({}) │ XSR {} ({}){xsr_detail}",
+                app.jsr_version,
+                &JSR_PIN_REV[..8],
+                app.xsr_version,
+                &XSR_PIN_REV[..8],
+            ),
+            Style::default().fg(p.fg),
         )),
         Line::from(Span::styled(
             format!("MCP Servers: {servers}"),
@@ -1393,5 +1442,75 @@ mod tests {
             y_new < y_old,
             "newest turn ({y_new}) should be above older turn ({y_old})"
         );
+    }
+
+    #[test]
+    fn header_zen_and_hub_display_jsr_and_xsr_versions() {
+        use isr_core::{BargeInMode, JSR_PIN_VERSION, XSR_PIN_VERSION};
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut app = AppState::new(
+            crate::tui::theme::ThemeKind::Obsidian,
+            BargeInMode::PushToTalk,
+            0,
+            1,
+            "mlx-community/Qwen3.5-4B-4bit".into(),
+            "Disabled:none".into(),
+            "Mic".into(),
+            "Sink".into(),
+            true,
+            true,
+        );
+        app.xsr_schema = Some("xsr.bundle/v5".into());
+        app.xsr_sample_rate_hz = Some(48_000);
+        app.inspector_tab = InspectorTab::Hub;
+
+        let render_text = |state: &AppState| -> String {
+            let backend = TestBackend::new(120, 32);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal.draw(|f| draw(f, state)).expect("draw");
+            let buf = terminal.backend().buffer();
+            let mut out = String::new();
+            for y in 0..buf.area.height {
+                for x in 0..buf.area.width {
+                    out.push_str(buf[(x, y)].symbol());
+                }
+                out.push('\n');
+            }
+            out
+        };
+
+        let jsr_expected = format!("JSR {JSR_PIN_VERSION}");
+        let xsr_expected = format!("XSR {XSR_PIN_VERSION}");
+
+        // Studio mode (Header + 5:Hub tab)
+        let studio = render_text(&app);
+        let header_row = studio.lines().nth(1).unwrap_or("");
+        assert!(
+            header_row.contains(&jsr_expected),
+            "header missing '{jsr_expected}': {header_row}"
+        );
+        assert!(
+            header_row.contains(&xsr_expected),
+            "header missing '{xsr_expected}': {header_row}"
+        );
+        assert!(
+            studio.contains("xsr.bundle/v5"),
+            "Hub tab missing loaded XSR bundle schema"
+        );
+
+        // Zen mode (Header + Zen Presence panel)
+        app.zen_mode = true;
+        let zen = render_text(&app);
+        assert!(
+            zen.contains(&jsr_expected),
+            "Zen view missing '{jsr_expected}'"
+        );
+        assert!(
+            zen.contains(&xsr_expected),
+            "Zen view missing '{xsr_expected}'"
+        );
+        assert!(zen.contains("48kHz"), "Zen view missing XSR 48kHz readout");
     }
 }

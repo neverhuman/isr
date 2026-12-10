@@ -3,7 +3,10 @@
 use std::collections::VecDeque;
 
 use isr_audio::{AecStats, BargeInTelemetry, WAVEFORM_BINS};
-use isr_core::{BargeInMode, LatencyStats, TeacherReview, TurnState, DEFAULT_TTS_SPEED};
+use isr_core::{
+    BargeInMode, LatencyStats, TeacherReview, TurnState, DEFAULT_TTS_SPEED, JSR_PIN_VERSION,
+    XSR_PIN_VERSION,
+};
 use isr_runtime::{ActionCard, PendingApproval};
 use isr_theme::SolvedTheme;
 
@@ -206,6 +209,10 @@ pub struct AppState {
     pub sink_label: String,
     pub asr_ready: bool,
     pub tts_ready: bool,
+    pub jsr_version: String,
+    pub xsr_version: String,
+    pub xsr_schema: Option<String>,
+    pub xsr_sample_rate_hz: Option<u32>,
 
     pub live_partial: String,
     pub turns: Vec<DisplayTurn>,
@@ -298,6 +305,10 @@ impl AppState {
             sink_label,
             asr_ready,
             tts_ready,
+            jsr_version: JSR_PIN_VERSION.to_owned(),
+            xsr_version: XSR_PIN_VERSION.to_owned(),
+            xsr_schema: None,
+            xsr_sample_rate_hz: None,
             live_partial: String::new(),
             turns: Vec::new(),
             selected_turn: None,

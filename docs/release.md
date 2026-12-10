@@ -3,7 +3,7 @@
 ## Version Sources
 - Rust workspace version: `Cargo.toml` (`[workspace.package].version`)
 - TypeScript workspace version: `package.json` (`version`)
-- Speech model pins: `pins.toml` (`JSR v5.2.0`, `XSR v1.1.0`)
+- Speech model pins: `pins.toml` (`JSR v5.2.0`, `XSR v5.0.0` on `main@ddc56b92` v6-capable engine)
 - Release history: `CHANGELOG.md`
 
 ## Pre-Release Verification
