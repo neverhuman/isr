@@ -1,0 +1,185 @@
+//! Curated Light, Dark, OLED, and High-Contrast OKLCH theme seed presets.
+
+use serde::{Deserialize, Serialize};
+
+use crate::solver::{DensityMode, MotionMode, Polarity, ThemeSeed};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetInfo {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub default_polarity: Polarity,
+    pub summary: &'static str,
+}
+
+pub fn all_presets() -> Vec<PresetInfo> {
+    vec![
+        PresetInfo {
+            id: "obsidian",
+            label: "Obsidian",
+            default_polarity: Polarity::Dark,
+            summary: "Deep midnight slate with cyan-violet JARVIS accents",
+        },
+        PresetInfo {
+            id: "paper",
+            label: "Paper",
+            default_polarity: Polarity::Light,
+            summary: "Warm daylight editorial light mode with crisp sapphire accents",
+        },
+        PresetInfo {
+            id: "ember",
+            label: "Ember",
+            default_polarity: Polarity::Dark,
+            summary: "Warm low-glare dark espresso with amber-coral highlights",
+        },
+        PresetInfo {
+            id: "solar",
+            label: "Solar",
+            default_polarity: Polarity::Light,
+            summary: "Soft sunlit sand light mode designed for long daytime coding",
+        },
+        PresetInfo {
+            id: "phosphor",
+            label: "Phosphor",
+            default_polarity: Polarity::Dark,
+            summary: "Classic emerald-green phosphor terminal studio",
+        },
+        PresetInfo {
+            id: "nord",
+            label: "Nord",
+            default_polarity: Polarity::Dark,
+            summary: "Arctic muted blue-grey palette with frost cyan accents",
+        },
+        PresetInfo {
+            id: "slate-light",
+            label: "Slate Light",
+            default_polarity: Polarity::Light,
+            summary: "Cool daylight studio light mode with high-clarity borders",
+        },
+        PresetInfo {
+            id: "oled",
+            label: "OLED Pure",
+            default_polarity: Polarity::Dark,
+            summary: "True zero-black canvas for minimal OLED power draw",
+        },
+    ]
+}
+
+pub fn preset_seed(name: &str) -> Option<ThemeSeed> {
+    let key = name.trim().to_ascii_lowercase().replace('_', "-");
+    match key.as_str() {
+        "obsidian" | "cyberpunk" | "dark" => Some(ThemeSeed {
+            preset: "obsidian".to_owned(),
+            polarity: Polarity::Dark,
+            base_hue: 258.0,
+            neutral_chroma: 0.020,
+            accent_hue: 215.0,
+            contrast_boost: 1.0,
+            warmth: 0.0,
+            vividness: 1.0,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "paper" | "light" | "day" | "daylight" => Some(ThemeSeed {
+            preset: "paper".to_owned(),
+            polarity: Polarity::Light,
+            base_hue: 82.0,
+            neutral_chroma: 0.014,
+            accent_hue: 235.0,
+            contrast_boost: 1.0,
+            warmth: 0.18,
+            vividness: 1.0,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "ember" | "amber" | "warm" => Some(ThemeSeed {
+            preset: "ember".to_owned(),
+            polarity: Polarity::Dark,
+            base_hue: 48.0,
+            neutral_chroma: 0.024,
+            accent_hue: 52.0,
+            contrast_boost: 1.0,
+            warmth: 0.45,
+            vividness: 1.0,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "solar" | "solarized" | "sand" => Some(ThemeSeed {
+            preset: "solar".to_owned(),
+            polarity: Polarity::Light,
+            base_hue: 76.0,
+            neutral_chroma: 0.028,
+            accent_hue: 205.0,
+            contrast_boost: 1.0,
+            warmth: 0.40,
+            vividness: 0.95,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "phosphor" | "mono" | "matrix" => Some(ThemeSeed {
+            preset: "phosphor".to_owned(),
+            polarity: Polarity::Dark,
+            base_hue: 148.0,
+            neutral_chroma: 0.024,
+            accent_hue: 150.0,
+            contrast_boost: 1.0,
+            warmth: -0.10,
+            vividness: 1.05,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "nord" | "cool" | "arctic" => Some(ThemeSeed {
+            preset: "nord".to_owned(),
+            polarity: Polarity::Dark,
+            base_hue: 242.0,
+            neutral_chroma: 0.022,
+            accent_hue: 210.0,
+            contrast_boost: 1.0,
+            warmth: -0.25,
+            vividness: 0.85,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "slate-light" | "slate" | "crisp" => Some(ThemeSeed {
+            preset: "slate-light".to_owned(),
+            polarity: Polarity::Light,
+            base_hue: 244.0,
+            neutral_chroma: 0.012,
+            accent_hue: 228.0,
+            contrast_boost: 1.05,
+            warmth: -0.15,
+            vividness: 1.0,
+            oled_black: false,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        "oled" | "pitch" | "black" => Some(ThemeSeed {
+            preset: "oled".to_owned(),
+            polarity: Polarity::Dark,
+            base_hue: 255.0,
+            neutral_chroma: 0.012,
+            accent_hue: 205.0,
+            contrast_boost: 1.12,
+            warmth: 0.0,
+            vividness: 1.05,
+            oled_black: true,
+            colorblind_safe: false,
+            density: DensityMode::Comfortable,
+            motion: MotionMode::Full,
+        }),
+        _ => None,
+    }
+}

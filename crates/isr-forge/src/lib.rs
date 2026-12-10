@@ -1,17 +1,22 @@
 //! The Forge (`isr-forge`, Master Spec §14):
 //! - Immutable dataset snapshots (`isr.example/v1`) refusing overwrite
 //! - Sealed conversation-hash splits (`H(conversation_id) mod 100`: TRAIN 0-84, DEV 85-94, CONFIRM 95-99)
-//! - Exact served-context preservation (never leaks commit-pass ASR into DPO prompts!)
+//! - Exact served-context hydration into trainer-ready `mlx_lm.lora` chat SFT (`sft_train.jsonl`,
+//!   `sft_valid.jsonl`) including serialized `[[tool args]]` Call steps, plus real `(chosen, rejected)`
+//!   DPO preference pairs (`dpo_preferences.jsonl`)
 //! - Registered promotion gates `G1-G7` + atomic `AdapterRegistry` with instant rollback.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
-use isr_core::{sha256_hex, ForgeExample, TraceStep, TurnOutcome, EXAMPLE_SCHEMA_VERSION};
-use isr_tape::{conversation_split, TapeStore};
+use isr_core::{
+    sha256_hex, ChatMessage, ChatRole, ForgeExample, TapeLane, TapePayload, TraceStep, TurnOutcome,
+    EXAMPLE_SCHEMA_VERSION,
+};
+use isr_tape::{conversation_split, TapeQuery, TapeStore};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -23,11 +28,16 @@ pub struct SnapshotManifest {
     pub train_rows: usize,
     pub dev_rows: usize,
     pub confirm_rows: usize,
+    pub sft_train_rows: usize,
+    pub sft_valid_rows: usize,
+    pub dpo_pairs: usize,
     pub excluded_private_or_tombstoned: usize,
     pub file_sha256s: BTreeMap<String, String>,
 }
 
 /// Build an immutable dataset snapshot from `TapeStore` into `dest_dir` (refuses overwrite).
+/// Emits canonical `train.jsonl` / `dev.jsonl` / `confirm.jsonl` AND hydrated trainer-ready
+/// `sft_train.jsonl` / `sft_valid.jsonl` (`mlx_lm.lora` chat format) + `dpo_preferences.jsonl`.
 pub fn build_snapshot(
     tape: &TapeStore,
     snapshot_id: &str,
@@ -42,10 +52,35 @@ pub fn build_snapshot(
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("create snapshot dir {}: {e}", dest_dir.display()))?;
 
+    // Collect human-edited rewrites from `human.label` events so DPO pairs have real chosen vs rejected!
+    let mut human_edits: HashMap<String, String> = HashMap::new();
+    if let Ok(meta_events) = tape.query_events(&TapeQuery {
+        lane: Some(TapeLane::Meta),
+        limit: 100_000,
+        ..Default::default()
+    }) {
+        for ev in meta_events {
+            if let TapePayload::HumanLabel {
+                target_turn_id,
+                edited_text: Some(ed),
+                ..
+            } = ev.payload
+            {
+                let clean = ed.trim().to_owned();
+                if !clean.is_empty() && clean != "[private]" && clean != "[redacted]" {
+                    human_edits.insert(target_turn_id, clean);
+                }
+            }
+        }
+    }
+
     let turns = tape.recent_turns(100_000)?;
     let mut train_rows = Vec::new();
     let mut dev_rows = Vec::new();
     let mut confirm_rows = Vec::new();
+    let mut sft_train_lines: Vec<String> = Vec::new();
+    let mut sft_valid_lines: Vec<String> = Vec::new();
+    let mut dpo_lines: Vec<String> = Vec::new();
     let mut excluded = 0usize;
 
     for tv in turns {
@@ -59,6 +94,49 @@ pub fn build_snapshot(
         if tv.spoken_text.trim().is_empty() {
             continue;
         }
+
+        // Include every successful tool Call step alongside the spoken Say step in the trace!
+        let mut live_trace: Vec<TraceStep> = tv
+            .tool_calls
+            .iter()
+            .filter(|tc| tc.ok != Some(false))
+            .map(|tc| TraceStep::Call {
+                name: tc.tool_name.clone(),
+                args: tc.args.clone(),
+            })
+            .collect();
+        live_trace.push(TraceStep::Say {
+            text: tv.spoken_text.clone(),
+        });
+
+        let (chosen, rejected, margin, agreement) =
+            if let Some(edited) = human_edits.get(&tv.turn_id) {
+                let mut edited_trace: Vec<TraceStep> = tv
+                    .tool_calls
+                    .iter()
+                    .filter(|tc| tc.ok != Some(false))
+                    .map(|tc| TraceStep::Call {
+                        name: tc.tool_name.clone(),
+                        args: tc.args.clone(),
+                    })
+                    .collect();
+                edited_trace.push(TraceStep::Say {
+                    text: edited.clone(),
+                });
+                (edited_trace, Some(live_trace), 0.9, 1.0)
+            } else {
+                (
+                    live_trace,
+                    None,
+                    0.0,
+                    if tv.human_decision.is_some() {
+                        1.0
+                    } else {
+                        0.85
+                    },
+                )
+            };
+
         let example = ForgeExample {
             schema: EXAMPLE_SCHEMA_VERSION.to_owned(),
             id: format!("ex_{}", tv.turn_id),
@@ -67,12 +145,10 @@ pub fn build_snapshot(
                 .prompt_format_id
                 .clone()
                 .unwrap_or_else(|| "isr-pc-v2:route_json".to_owned()),
-            context_messages_blob: prompt_blob,
-            chosen: vec![TraceStep::Say {
-                text: tv.spoken_text.clone(),
-            }],
-            rejected: None,
-            weight: 1.0,
+            context_messages_blob: prompt_blob.clone(),
+            chosen: chosen.clone(),
+            rejected: rejected.clone(),
+            weight: if rejected.is_some() { 1.5 } else { 1.0 },
             persona_tag: "jarvis".to_owned(),
             interrupted: tv.outcome == Some(TurnOutcome::Interrupted),
             tools: tv.tool_calls.iter().map(|t| t.tool_name.clone()).collect(),
@@ -82,11 +158,45 @@ pub fn build_snapshot(
                 .or(tv.critic_status.clone())
                 .unwrap_or_else(|| "live_clean".to_owned()),
             turn_id: tv.turn_id.clone(),
-            margin: 0.0,
-            agreement: 1.0,
+            margin,
+            agreement,
         };
 
-        match conversation_split(&tv.conversation_id) {
+        let split = conversation_split(&tv.conversation_id);
+
+        // Hydrate prompt blob into trainer-ready `mlx_lm.lora` chat SFT & DPO records.
+        if let Ok(Some(bytes)) = tape.get_blob(&prompt_blob) {
+            if let Ok(context_msgs) = serde_json::from_slice::<Vec<ChatMessage>>(&bytes) {
+                let chosen_str = render_trace_as_assistant_text(&chosen);
+                let mut sft_msgs = context_msgs.clone();
+                sft_msgs.push(ChatMessage::new(ChatRole::Assistant, chosen_str.clone()));
+                if let Ok(sft_line) = serde_json::to_string(&serde_json::json!({
+                    "messages": sft_msgs,
+                    "turn_id": tv.turn_id,
+                    "prompt_format_id": example.prompt_format_id,
+                })) {
+                    match split {
+                        "train" => sft_train_lines.push(sft_line),
+                        "dev" => sft_valid_lines.push(sft_line),
+                        _ => {}
+                    }
+                }
+                if let Some(ref rej) = rejected {
+                    let rej_str = render_trace_as_assistant_text(rej);
+                    if let Ok(dpo_line) = serde_json::to_string(&serde_json::json!({
+                        "prompt": context_msgs,
+                        "chosen": chosen_str,
+                        "rejected": rej_str,
+                        "turn_id": tv.turn_id,
+                        "split": split,
+                    })) {
+                        dpo_lines.push(dpo_line);
+                    }
+                }
+            }
+        }
+
+        match split {
             "train" => train_rows.push(example),
             "dev" => dev_rows.push(example),
             _ => confirm_rows.push(example),
@@ -109,6 +219,20 @@ pub fn build_snapshot(
         hashes.insert(fname.to_owned(), sha256_hex(&bytes));
     }
 
+    for (fname, lines) in [
+        ("sft_train.jsonl", &sft_train_lines),
+        ("sft_valid.jsonl", &sft_valid_lines),
+        ("dpo_preferences.jsonl", &dpo_lines),
+    ] {
+        let p = dest_dir.join(fname);
+        let mut f = File::create(&p).map_err(|e| format!("create {}: {e}", p.display()))?;
+        for line in lines {
+            writeln!(f, "{line}").map_err(|e| e.to_string())?;
+        }
+        let bytes = fs::read(&p).map_err(|e| e.to_string())?;
+        hashes.insert(fname.to_owned(), sha256_hex(&bytes));
+    }
+
     let manifest = SnapshotManifest {
         schema: "isr.dataset-manifest/v1".to_owned(),
         snapshot_id: snapshot_id.to_owned(),
@@ -117,12 +241,32 @@ pub fn build_snapshot(
         train_rows: train_rows.len(),
         dev_rows: dev_rows.len(),
         confirm_rows: confirm_rows.len(),
+        sft_train_rows: sft_train_lines.len(),
+        sft_valid_rows: sft_valid_lines.len(),
+        dpo_pairs: dpo_lines.len(),
         excluded_private_or_tombstoned: excluded,
         file_sha256s: hashes,
     };
     let raw = serde_json::to_string_pretty(&manifest).map_err(|e| e.to_string())?;
     fs::write(dest_dir.join("MANIFEST.json"), raw).map_err(|e| e.to_string())?;
     Ok(manifest)
+}
+
+fn render_trace_as_assistant_text(steps: &[TraceStep]) -> String {
+    let mut parts = Vec::with_capacity(steps.len());
+    for step in steps {
+        match step {
+            TraceStep::Call { name, args } => {
+                parts.push(format!("[[{name} {args}]]"));
+            }
+            TraceStep::Say { text } => {
+                if !text.trim().is_empty() {
+                    parts.push(text.trim().to_owned());
+                }
+            }
+        }
+    }
+    parts.join(" ")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -268,6 +412,7 @@ impl AdapterRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use isr_core::{DeliveryAlignment, DeliveryEvidenceGrade, InputEvidenceLevel, LatencyStats};
 
     #[test]
     fn gates_block_failing_candidate_and_allow_promote_plus_rollback() {
@@ -311,6 +456,138 @@ mod tests {
         assert!(verify_sft_token_mask(3, &[false, false, false, true, true]).is_ok());
         assert!(verify_sft_token_mask(3, &[false, true, false, true, true]).is_err());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hydrated_snapshot_emits_mlx_sft_with_tool_calls_and_dpo_pairs() {
+        let dir = std::env::temp_dir().join(format!("isr-forge-snap-{}", uuid::Uuid::new_v4()));
+        let tape = TapeStore::open(&dir).expect("open tape");
+        let msgs = vec![
+            ChatMessage::new(ChatRole::System, "You are Jarvis."),
+            ChatMessage::new(ChatRole::User, "Switch to light mode"),
+        ];
+        let blob = tape
+            .put_blob(&serde_json::to_vec(&msgs).expect("enc"))
+            .expect("blob");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "user",
+            TapePayload::InputTyped {
+                text: "Switch to light mode".into(),
+            },
+        )
+        .expect("in");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "isr-mind",
+            TapePayload::LlmRequest {
+                role: "reflex".into(),
+                model_id: "4b".into(),
+                adapter_gen: None,
+                prompt_format_id: "isr-pc-v2:route_json".into(),
+                prompt_blob_sha256: blob,
+                catalog_sha256: "c".into(),
+                digest_sha256: "d".into(),
+                state_digest_preview: "".into(),
+                evidence_level: InputEvidenceLevel::IsrRequestExact,
+                observed_through_seq: 1,
+            },
+        )
+        .expect("req");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "isr-tools",
+            TapePayload::ToolCall {
+                call_id: "call_1".into(),
+                operation_id: "op_1".into(),
+                tool_name: "ui.mode".into(),
+                args: serde_json::json!({"mode": "light"}),
+                codec: "route_json".into(),
+                card_sha256: "sha".into(),
+                tainted: false,
+                cited_utterance_seq: Some(1),
+            },
+        )
+        .expect("tc");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "isr-tts",
+            TapePayload::TtsPlayed {
+                spoken_text: "I have switched the interface over to light mode for you now.".into(),
+                unspoken_text: String::new(),
+                played_samples: 24_000,
+                alignment: DeliveryAlignment::AsrPrefix,
+                evidence_grade: DeliveryEvidenceGrade::HeadlessSilent,
+                device_latency_ms: 0.0,
+                loopback_wer: Some(0.0),
+            },
+        )
+        .expect("tts");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "owner",
+            TapePayload::HumanLabel {
+                target_turn_id: "t1".into(),
+                decision: "edited".into(),
+                edited_text: Some("Light mode on.".into()),
+                blind_pair_choice: Some("B".into()),
+            },
+        )
+        .expect("label");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "isr-runtime",
+            TapePayload::TurnClose {
+                outcome: TurnOutcome::Completed,
+                latencies: LatencyStats::default(),
+                tokens: 12,
+                tool_hops: 1,
+                segments: 1,
+            },
+        )
+        .expect("close");
+
+        let snap_dir = dir.join("snap-1");
+        let manifest = build_snapshot(&tape, "snap-1", &snap_dir).expect("snapshot");
+        assert_eq!(manifest.dpo_pairs, 1);
+        let dpo_raw = fs::read_to_string(snap_dir.join("dpo_preferences.jsonl")).expect("dpo");
+        let dpo_json: serde_json::Value =
+            serde_json::from_str(dpo_raw.trim()).expect("valid dpo json");
+        assert_eq!(
+            dpo_json["chosen"],
+            "[[ui.mode {\"mode\":\"light\"}]] Light mode on."
+        );
+        assert!(dpo_json["rejected"]
+            .as_str()
+            .unwrap_or("")
+            .contains("I have switched the interface"));
+
+        drop(tape);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1,6 +1,6 @@
 {
   "name": "neverhuman-isr",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "description": "ISR full-duplex voice nervous system (JSR ASR + XSR TTS + 6-lane Causal Tape + MCP Hub)",
   "mcpServers": "./.mcp.json",
   "skills": "./skills",

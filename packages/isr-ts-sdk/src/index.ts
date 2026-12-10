@@ -34,6 +34,17 @@ export interface McpToolCallResult {
   readonly isError?: boolean;
 }
 
+export interface ThemePatchArgs {
+  readonly mode?: "dark" | "light" | "auto";
+  readonly preset?: string;
+  readonly warmth_delta?: number;
+  readonly bg_l_delta?: number;
+  readonly contrast_delta?: number;
+  readonly chroma_delta?: number;
+  readonly dim_boost?: boolean;
+  readonly cvd?: "none" | "deuteranopia" | "protanopia" | "tritanopia";
+}
+
 /**
  * Typed MCP 2026-07-28 Streamable HTTP client for `isrd` (default `http://127.0.0.1:18910`).
  */
@@ -47,6 +58,10 @@ export class IsrMcpClient {
     this.baseUrl = (options.baseUrl ?? "http://127.0.0.1:18910").replace(/\/+$/, "");
     this.bearerToken = options.bearerToken;
     this.fetchFn = options.fetchImpl ?? globalThis.fetch;
+  }
+
+  get eventsUrl(): string {
+    return `${this.baseUrl}/events`;
   }
 
   async rpc<T>(method: string, params: Record<string, unknown> = {}): Promise<T> {
@@ -92,6 +107,50 @@ export class IsrMcpClient {
 
   async say(text: string, priority: AttentionLevel = "info"): Promise<Record<string, unknown>> {
     return this.callTool<Record<string, unknown>>("isr_say", { text, priority });
+  }
+
+  async doUtterance(utterance: string): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_do", { utterance });
+  }
+
+  async interrupt(reason = "sdk_client"): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_interrupt", { reason });
+  }
+
+  async undo(token?: string): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_undo", token !== undefined ? { token } : {});
+  }
+
+  async themeGet(): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_theme_get");
+  }
+
+  async themeSet(patch: ThemePatchArgs): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_theme_set", { ...patch });
+  }
+
+  async setPrivateMode(enabled: boolean): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_private_mode", { enabled });
+  }
+
+  async approvalsList(): Promise<readonly Record<string, unknown>[]> {
+    return this.callTool<readonly Record<string, unknown>[]>("isr_approvals_list");
+  }
+
+  async approvalResolve(id: string, approve: boolean): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_approval_resolve", { id, approve });
+  }
+
+  async memoryList(): Promise<readonly Record<string, unknown>[]> {
+    return this.callTool<readonly Record<string, unknown>[]>("isr_memory_list");
+  }
+
+  async memoryPromote(id: string): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_memory_promote", { id });
+  }
+
+  async memoryQuarantine(id: string): Promise<Record<string, unknown>> {
+    return this.callTool<Record<string, unknown>>("isr_memory_quarantine", { id });
   }
 
   async notify(

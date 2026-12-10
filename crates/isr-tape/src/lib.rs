@@ -1,5 +1,6 @@
 //! The Tape (`isr.tape/v1`) — single-writer, hash-chained, 6-lane causal ledger,
-//! content-addressed blob store, rebuildable SQLite WAL index, projections, and redaction.
+//! content-addressed blob store, rebuildable SQLite WAL index, periodic state checkpoints,
+//! zero-leak Private Mode, hydration queries, and atomic JSONL redaction.
 //!
 //! Jankurai boundary (`HLT-006` / `HLT-030`): `crates/isr-tape` is the SOLE owner of `rusqlite`
 //! in the entire workspace.
@@ -15,6 +16,8 @@ use chrono::{DateTime, Utc};
 use isr_core::{sha256_hex, DatasetEntry, TapeEvent, TapeLane, TapePayload, TurnView};
 use rusqlite::{params, Connection};
 use tokio::sync::broadcast;
+
+const STATE_CHECKPOINT_INTERVAL: u64 = 512;
 
 const SCHEMA_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -41,6 +44,7 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE INDEX IF NOT EXISTS idx_events_turn ON events(turn_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_conv ON events(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_lane ON events(lane, seq);
+CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, seq);
 
 CREATE TABLE IF NOT EXISTS tombstones (
     target_id TEXT PRIMARY KEY,
@@ -177,11 +181,14 @@ struct TapeInner {
     next_seq: u64,
     last_sha256: String,
     started_at: Instant,
+    private_mode: bool,
+    state_deltas_since_ckpt: u64,
+    state_cache: BTreeMap<String, serde_json::Value>,
     _lease: WriterLease,
 }
 
 /// Durable, hash-chained 6-lane Tape store with content-addressed blobs, rebuildable SQLite WAL
-/// index, and live broadcast bus for TUI / MCP / ISR Studio subscribers.
+/// index, periodic state checkpoints, zero-leak Private Mode, and live broadcast bus.
 #[derive(Clone)]
 pub struct TapeStore {
     inner: Arc<Mutex<TapeInner>>,
@@ -218,7 +225,7 @@ impl TapeStore {
         let (next_seq, last_sha256) = recover_head(&segment_path)?;
         let (bus, _) = broadcast::channel(512);
 
-        Ok(Self {
+        let store = Self {
             inner: Arc::new(Mutex::new(TapeInner {
                 root: data_dir.to_path_buf(),
                 segment_path,
@@ -227,32 +234,53 @@ impl TapeStore {
                 next_seq,
                 last_sha256,
                 started_at: Instant::now(),
+                private_mode: false,
+                state_deltas_since_ckpt: 0,
+                state_cache: BTreeMap::new(),
                 _lease: lease,
             })),
             bus,
-        })
+        };
+        if let Ok(initial_state) = store.state_at(u64::MAX) {
+            if let Ok(mut guard) = store.inner.lock() {
+                guard.state_cache = initial_state;
+            }
+        }
+        Ok(store)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<TapeEvent> {
         self.bus.subscribe()
     }
 
-    /// Store an arbitrary payload in the content-addressed blob store and return its `sha256` hex.
-    pub fn put_blob(&self, bytes: &[u8]) -> Result<String, String> {
-        let digest = sha256_hex(bytes);
+    pub fn set_private_mode(&self, enabled: bool) -> Result<(), String> {
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| "tape store mutex poisoned".to_owned())?;
+        guard.private_mode = enabled;
+        Ok(())
+    }
+
+    pub fn is_private_mode(&self) -> Result<bool, String> {
         let guard = self
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        let subdir = guard.blobs_dir.join(&digest[..2]);
-        fs::create_dir_all(&subdir).map_err(|e| format!("create blob subdir: {e}"))?;
-        let path = subdir.join(&digest);
-        if !path.exists() {
-            let tmp = subdir.join(format!("{digest}.tmp"));
-            fs::write(&tmp, bytes).map_err(|e| format!("write blob tmp: {e}"))?;
-            fs::rename(&tmp, &path).map_err(|e| format!("rename blob: {e}"))?;
+        Ok(guard.private_mode)
+    }
+
+    /// Store an arbitrary payload in the content-addressed blob store and return its `sha256` hex.
+    /// In Private Mode, no plaintext bytes are persisted to disk.
+    pub fn put_blob(&self, bytes: &[u8]) -> Result<String, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "tape store mutex poisoned".to_owned())?;
+        if guard.private_mode {
+            return Ok(sha256_hex(b"[private]"));
         }
-        Ok(digest)
+        put_blob_locked(&guard.blobs_dir, bytes)
     }
 
     pub fn get_blob(&self, digest: &str) -> Result<Option<Vec<u8>>, String> {
@@ -263,17 +291,11 @@ impl TapeStore {
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        let path = guard.blobs_dir.join(&digest[..2]).join(digest);
-        if !path.is_file() {
-            return Ok(None);
-        }
-        fs::read(&path)
-            .map(Some)
-            .map_err(|e| format!("read blob {digest}: {e}"))
+        get_blob_locked(&guard.blobs_dir, digest)
     }
 
     /// Append a hash-chained event durably to the segment JSONL and WAL SQLite index, then publish
-    /// to live bus subscribers.
+    /// to live bus subscribers. Automatically emits periodic `StateSnapshot` checkpoints.
     #[allow(clippy::too_many_arguments)]
     pub fn append(
         &self,
@@ -285,55 +307,101 @@ impl TapeStore {
         src: impl Into<String>,
         payload: TapePayload,
     ) -> Result<TapeEvent, String> {
-        let event = {
+        let session_id = session_id.into();
+        let conversation_id = conversation_id.into();
+        let trace_id = trace_id.into();
+        let src = src.into();
+
+        let (event, ckpt_event) = {
             let mut guard = self
                 .inner
                 .lock()
                 .map_err(|_| "tape store mutex poisoned".to_owned())?;
-            let seq = guard.next_seq;
-            let prev = guard.last_sha256.clone();
-            let t_mono_ns = guard.started_at.elapsed().as_nanos() as u64;
-            let t_wall = Utc::now();
-            let ev = TapeEvent::seal(
-                seq,
-                prev,
-                t_mono_ns,
-                t_wall,
-                session_id.into(),
-                conversation_id.into(),
+            let sanitized_payload = if guard.private_mode {
+                sanitize_payload(payload, "[private]")
+            } else {
+                payload
+            };
+            let ev = append_locked(
+                &mut guard,
+                session_id.clone(),
+                conversation_id.clone(),
                 turn_id,
                 generation_id,
-                trace_id.into(),
-                src.into(),
-                payload,
+                trace_id.clone(),
+                src,
+                sanitized_payload,
             )?;
 
-            let line = serde_json::to_string(&ev).map_err(|e| format!("serialize event: {e}"))?;
-            let mut file = OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&guard.segment_path)
-                .map_err(|e| format!("open segment: {e}"))?;
-            writeln!(file, "{line}").map_err(|e| format!("write segment: {e}"))?;
-            let force_sync = matches!(
-                ev.payload,
-                TapePayload::TurnClose { .. }
-                    | TapePayload::ToolCall { .. }
-                    | TapePayload::Consent { .. }
-            );
-            if force_sync {
-                file.sync_data()
-                    .map_err(|e| format!("fsync segment: {e}"))?;
+            // Track live state cache and auto-checkpoint every STATE_CHECKPOINT_INTERVAL deltas.
+            let mut ckpt = None;
+            if let TapePayload::StateDelta {
+                ref path,
+                ref value,
+                ..
+            } = ev.payload
+            {
+                guard.state_cache.insert(path.clone(), value.clone());
+                guard.state_deltas_since_ckpt += 1;
+                if guard.state_deltas_since_ckpt >= STATE_CHECKPOINT_INTERVAL && !guard.private_mode
+                {
+                    let bytes =
+                        serde_json::to_vec(&guard.state_cache).map_err(|e| e.to_string())?;
+                    let sha = put_blob_locked(&guard.blobs_dir, &bytes)?;
+                    let leaf_count = guard.state_cache.len();
+                    guard.state_deltas_since_ckpt = 0;
+                    let snap_ev = append_locked(
+                        &mut guard,
+                        session_id,
+                        conversation_id,
+                        None,
+                        generation_id,
+                        trace_id,
+                        "isr-tape::checkpoint".to_owned(),
+                        TapePayload::StateSnapshot {
+                            leaf_count,
+                            blob_sha256: sha,
+                        },
+                    )?;
+                    ckpt = Some(snap_ev);
+                }
             }
-
-            index_event(&guard.conn, &ev, &line)?;
-            guard.next_seq = seq + 1;
-            guard.last_sha256 = ev.entry_sha256.clone();
-            ev
+            (ev, ckpt)
         };
 
         let _ = self.bus.send(event.clone());
+        if let Some(c) = ckpt_event {
+            let _ = self.bus.send(c);
+        }
         Ok(event)
+    }
+
+    /// Explicitly write a `StateSnapshot` checkpoint onto the Tape.
+    pub fn write_state_snapshot(
+        &self,
+        session_id: impl Into<String>,
+        conversation_id: impl Into<String>,
+        map: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<TapeEvent, String> {
+        let bytes = serde_json::to_vec(map).map_err(|e| format!("encode state snapshot: {e}"))?;
+        let sha = self.put_blob(&bytes)?;
+        let ev = self.append(
+            session_id,
+            conversation_id,
+            None,
+            0,
+            "state-checkpoint",
+            "isr-tape::checkpoint",
+            TapePayload::StateSnapshot {
+                leaf_count: map.len(),
+                blob_sha256: sha,
+            },
+        )?;
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.state_cache = map.clone();
+            guard.state_deltas_since_ckpt = 0;
+        }
+        Ok(ev)
     }
 
     pub fn head_seq(&self) -> Result<u64, String> {
@@ -362,30 +430,7 @@ impl TapeStore {
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        guard
-            .conn
-            .execute("DELETE FROM events", [])
-            .map_err(|e| format!("clear events table: {e}"))?;
-        if !guard.segment_path.is_file() {
-            return Ok(0);
-        }
-        let file = File::open(&guard.segment_path).map_err(|e| format!("open segment: {e}"))?;
-        let mut count = 0usize;
-        for line in BufReader::new(file).lines() {
-            let line = line.map_err(|e| format!("read segment: {e}"))?;
-            let trimmed = line.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let ev: TapeEvent =
-                serde_json::from_str(trimmed).map_err(|e| format!("parse segment event: {e}"))?;
-            if !ev.verify_hash()? {
-                return Err(format!("hash mismatch at seq {}", ev.seq));
-            }
-            index_event(&guard.conn, &ev, trimmed)?;
-            count += 1;
-        }
-        Ok(count)
+        rebuild_index_locked(&guard)
     }
 
     pub fn query_events(&self, q: &TapeQuery) -> Result<Vec<TapeEvent>, String> {
@@ -473,18 +518,12 @@ impl TapeStore {
         Ok(views)
     }
 
-    /// Reconstruct exact World State leaf map at sequence `at_seq` (`StateAt(seq)` projection).
+    /// Reconstruct exact World State leaf map at sequence `at_seq` (`StateAt(seq)` projection),
+    /// starting from the nearest `state.snapshot` checkpoint `<= at_seq` for O(<=512) replay.
     pub fn state_at(&self, at_seq: u64) -> Result<BTreeMap<String, serde_json::Value>, String> {
-        let events = self.query_events(&TapeQuery {
-            lane: Some(TapeLane::Known),
-            limit: 100_000,
-            ..Default::default()
-        })?;
-        let mut state = BTreeMap::new();
+        let (snapshot_seq, mut state) = self.latest_snapshot_before(at_seq)?;
+        let events = self.query_known_range(snapshot_seq, at_seq)?;
         for ev in events {
-            if ev.seq > at_seq {
-                break;
-            }
             match ev.payload {
                 TapePayload::StateSnapshot { blob_sha256, .. } => {
                     if let Some(bytes) = self.get_blob(&blob_sha256)? {
@@ -498,14 +537,139 @@ impl TapeStore {
                 TapePayload::StateDelta { path, value, .. } => {
                     state.insert(path, value);
                 }
+                TapePayload::SettingChange { key, new_value, .. } => {
+                    state.insert(format!("settings/{key}"), new_value);
+                }
                 _ => {}
             }
         }
         Ok(state)
     }
 
-    /// Tombstone a turn and delete its content-addressed blobs while keeping the Tape hash chain
-    /// intact (`isr tape redact --turn <id>`).
+    /// Hydrate startup state cleanly: returns the latest snapshot map (if any) plus all subsequent
+    /// `Known`-lane events so `WorldStateTree` preserves leaf timestamps, priorities, and TTLs.
+    #[allow(clippy::type_complexity)]
+    pub fn hydrate_state_events(
+        &self,
+    ) -> Result<(Option<BTreeMap<String, serde_json::Value>>, Vec<TapeEvent>), String> {
+        let (snap_seq, snap_map) = self.latest_snapshot_before(u64::MAX)?;
+        let events = self.query_known_range(snap_seq, u64::MAX)?;
+        let opt_map = if snap_seq > 0 { Some(snap_map) } else { None };
+        Ok((opt_map, events))
+    }
+
+    /// List all `memory.transition` events in chronological order for startup `PromotionMemory` hydration.
+    pub fn list_memory_transitions(&self) -> Result<Vec<TapeEvent>, String> {
+        self.query_by_kind("memory.transition", 50_000, true)
+    }
+
+    /// List recent `critic.review` events (newest first).
+    pub fn list_critic_reviews(&self, limit: usize) -> Result<Vec<TapeEvent>, String> {
+        self.query_by_kind("critic.review", limit, false)
+    }
+
+    fn query_by_kind(
+        &self,
+        kind: &str,
+        limit: usize,
+        ascending: bool,
+    ) -> Result<Vec<TapeEvent>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "tape store mutex poisoned".to_owned())?;
+        let order = if ascending { "ASC" } else { "DESC" };
+        let sql =
+            format!("SELECT raw_json FROM events WHERE kind = ?1 ORDER BY seq {order} LIMIT ?2");
+        let mut stmt = guard
+            .conn
+            .prepare(&sql)
+            .map_err(|e| format!("prepare kind query: {e}"))?;
+        let rows = stmt
+            .query_map(params![kind, limit.max(1) as i64], |r| {
+                r.get::<_, String>(0)
+            })
+            .map_err(|e| format!("exec kind query: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| format!("row error: {e}"))?;
+            let ev: TapeEvent =
+                serde_json::from_str(&raw).map_err(|e| format!("decode kind event: {e}"))?;
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    fn latest_snapshot_before(
+        &self,
+        at_seq: u64,
+    ) -> Result<(u64, BTreeMap<String, serde_json::Value>), String> {
+        let at_i64 = at_seq.min(i64::MAX as u64) as i64;
+        let maybe_ev: Option<TapeEvent> = {
+            let guard = self
+                .inner
+                .lock()
+                .map_err(|_| "tape store mutex poisoned".to_owned())?;
+            let mut stmt = guard
+                .conn
+                .prepare(
+                    "SELECT raw_json FROM events WHERE kind = 'state.snapshot' AND seq <= ?1 \
+                     ORDER BY seq DESC LIMIT 1",
+                )
+                .map_err(|e| format!("prepare snapshot lookup: {e}"))?;
+            let mut rows = stmt
+                .query_map(params![at_i64], |r| r.get::<_, String>(0))
+                .map_err(|e| format!("query snapshot lookup: {e}"))?;
+            if let Some(row) = rows.next() {
+                let raw = row.map_err(|e| format!("snapshot row: {e}"))?;
+                Some(serde_json::from_str(&raw).map_err(|e| format!("decode snapshot: {e}"))?)
+            } else {
+                None
+            }
+        };
+
+        if let Some(ev) = maybe_ev {
+            if let TapePayload::StateSnapshot { blob_sha256, .. } = ev.payload {
+                if let Some(bytes) = self.get_blob(&blob_sha256)? {
+                    if let Ok(map) =
+                        serde_json::from_slice::<BTreeMap<String, serde_json::Value>>(&bytes)
+                    {
+                        return Ok((ev.seq, map));
+                    }
+                }
+            }
+        }
+        Ok((0, BTreeMap::new()))
+    }
+
+    fn query_known_range(&self, after_seq: u64, at_seq: u64) -> Result<Vec<TapeEvent>, String> {
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| "tape store mutex poisoned".to_owned())?;
+        let at_i64 = at_seq.min(i64::MAX as u64) as i64;
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT raw_json FROM events WHERE lane = 'known' AND seq > ?1 AND seq <= ?2 \
+                 ORDER BY seq ASC",
+            )
+            .map_err(|e| format!("prepare known range: {e}"))?;
+        let rows = stmt
+            .query_map(params![after_seq as i64, at_i64], |r| r.get::<_, String>(0))
+            .map_err(|e| format!("exec known range: {e}"))?;
+        let mut out = Vec::new();
+        for row in rows {
+            let raw = row.map_err(|e| format!("known row: {e}"))?;
+            let ev: TapeEvent =
+                serde_json::from_str(&raw).map_err(|e| format!("decode known event: {e}"))?;
+            out.push(ev);
+        }
+        Ok(out)
+    }
+
+    /// Tombstone a turn, delete its content-addressed blobs, AND atomically scrub plaintext from
+    /// the segment JSONL while re-sealing the SHA-256 hash chain (`isr tape redact --turn <id>`).
     pub fn redact_turn(&self, turn_id: &str, reason: &str) -> Result<usize, String> {
         let events = self.query_events(&TapeQuery {
             turn_id: Some(turn_id.to_owned()),
@@ -527,7 +691,7 @@ impl TapeStore {
                 _ => {}
             }
         }
-        let guard = self
+        let mut guard = self
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
@@ -539,6 +703,7 @@ impl TapeStore {
                 params![turn_id, reason, Utc::now().to_rfc3339()],
             )
             .map_err(|e| format!("record tombstone: {e}"))?;
+
         let mut deleted = 0usize;
         for digest in blobs_to_delete {
             if digest.len() >= 4 {
@@ -548,6 +713,58 @@ impl TapeStore {
                 }
             }
         }
+
+        // Atomically rewrite the segment JSONL scrubbing every event belonging to `turn_id`
+        // and re-sealing the SHA-256 chain cleanly so `verify_chain()` stays valid.
+        if guard.segment_path.is_file() {
+            let tmp_path = guard.segment_path.with_extension("jsonl.redacting");
+            let in_file =
+                File::open(&guard.segment_path).map_err(|e| format!("open segment: {e}"))?;
+            let mut out_file =
+                File::create(&tmp_path).map_err(|e| format!("create redacting tmp: {e}"))?;
+
+            let mut prev_sha = "genesis".to_owned();
+            for line in BufReader::new(in_file).lines() {
+                let line = line.map_err(|e| format!("read segment: {e}"))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let ev: TapeEvent = serde_json::from_str(trimmed)
+                    .map_err(|e| format!("parse segment event: {e}"))?;
+                let new_payload = if ev.turn_id.as_deref() == Some(turn_id) {
+                    sanitize_payload(ev.payload, "[redacted]")
+                } else {
+                    ev.payload
+                };
+                let resealed = TapeEvent::seal(
+                    ev.seq,
+                    prev_sha,
+                    ev.t_mono_ns,
+                    ev.t_wall,
+                    ev.session_id,
+                    ev.conversation_id,
+                    ev.turn_id,
+                    ev.generation_id,
+                    ev.trace_id,
+                    ev.src,
+                    new_payload,
+                )?;
+                prev_sha = resealed.entry_sha256.clone();
+                let encoded =
+                    serde_json::to_string(&resealed).map_err(|e| format!("encode event: {e}"))?;
+                writeln!(out_file, "{encoded}").map_err(|e| format!("write redacted: {e}"))?;
+            }
+            out_file
+                .sync_all()
+                .map_err(|e| format!("fsync redacted tmp: {e}"))?;
+            drop(out_file);
+            fs::rename(&tmp_path, &guard.segment_path)
+                .map_err(|e| format!("atomic rename redacted segment: {e}"))?;
+            guard.last_sha256 = prev_sha;
+            let _ = rebuild_index_locked(&guard)?;
+        }
+
         Ok(deleted)
     }
 
@@ -627,6 +844,305 @@ impl TapeStore {
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
         Ok(guard.root.clone())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_locked(
+    guard: &mut TapeInner,
+    session_id: String,
+    conversation_id: String,
+    turn_id: Option<String>,
+    generation_id: u64,
+    trace_id: String,
+    src: String,
+    payload: TapePayload,
+) -> Result<TapeEvent, String> {
+    let seq = guard.next_seq;
+    let prev = guard.last_sha256.clone();
+    let t_mono_ns = guard.started_at.elapsed().as_nanos() as u64;
+    let t_wall = Utc::now();
+    let ev = TapeEvent::seal(
+        seq,
+        prev,
+        t_mono_ns,
+        t_wall,
+        session_id,
+        conversation_id,
+        turn_id,
+        generation_id,
+        trace_id,
+        src,
+        payload,
+    )?;
+
+    let line = serde_json::to_string(&ev).map_err(|e| format!("serialize event: {e}"))?;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&guard.segment_path)
+        .map_err(|e| format!("open segment: {e}"))?;
+    writeln!(file, "{line}").map_err(|e| format!("write segment: {e}"))?;
+    let force_sync = matches!(
+        ev.payload,
+        TapePayload::TurnClose { .. }
+            | TapePayload::ToolCall { .. }
+            | TapePayload::Consent { .. }
+            | TapePayload::StateSnapshot { .. }
+    );
+    if force_sync {
+        file.sync_data()
+            .map_err(|e| format!("fsync segment: {e}"))?;
+    }
+
+    index_event(&guard.conn, &ev, &line)?;
+    guard.next_seq = seq + 1;
+    guard.last_sha256 = ev.entry_sha256.clone();
+    Ok(ev)
+}
+
+fn put_blob_locked(blobs_dir: &Path, bytes: &[u8]) -> Result<String, String> {
+    let digest = sha256_hex(bytes);
+    let subdir = blobs_dir.join(&digest[..2]);
+    fs::create_dir_all(&subdir).map_err(|e| format!("create blob subdir: {e}"))?;
+    let path = subdir.join(&digest);
+    if !path.exists() {
+        let tmp = subdir.join(format!("{digest}.tmp"));
+        fs::write(&tmp, bytes).map_err(|e| format!("write blob tmp: {e}"))?;
+        fs::rename(&tmp, &path).map_err(|e| format!("rename blob: {e}"))?;
+    }
+    Ok(digest)
+}
+
+fn get_blob_locked(blobs_dir: &Path, digest: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = blobs_dir.join(&digest[..2]).join(digest);
+    if !path.is_file() {
+        return Ok(None);
+    }
+    fs::read(&path)
+        .map(Some)
+        .map_err(|e| format!("read blob {digest}: {e}"))
+}
+
+fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
+    guard
+        .conn
+        .execute("DELETE FROM events", [])
+        .map_err(|e| format!("clear events table: {e}"))?;
+    if !guard.segment_path.is_file() {
+        return Ok(0);
+    }
+    let file = File::open(&guard.segment_path).map_err(|e| format!("open segment: {e}"))?;
+    let mut count = 0usize;
+    for line in BufReader::new(file).lines() {
+        let line = line.map_err(|e| format!("read segment: {e}"))?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ev: TapeEvent =
+            serde_json::from_str(trimmed).map_err(|e| format!("parse segment event: {e}"))?;
+        if !ev.verify_hash()? {
+            return Err(format!("hash mismatch at seq {}", ev.seq));
+        }
+        index_event(&guard.conn, &ev, trimmed)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Scrub sensitive content from a payload for zero-leak Private Mode or turn redaction while
+/// preserving timing, sequence, and structural skeleton fields.
+fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
+    let m = marker.to_owned();
+    match payload {
+        TapePayload::AsrPartial { mic_sample, .. } => TapePayload::AsrPartial {
+            text: m,
+            mic_sample,
+        },
+        TapePayload::AsrEndpoint {
+            mic_sample_start,
+            mic_sample_end,
+            live_ms,
+            hangover_ms,
+            ..
+        } => TapePayload::AsrEndpoint {
+            raw_live_text: m,
+            mic_sample_start,
+            mic_sample_end,
+            live_ms,
+            hangover_ms,
+        },
+        TapePayload::AsrCommit { commit_ms, .. } => TapePayload::AsrCommit {
+            text: m,
+            words: Vec::new(),
+            commit_ms,
+        },
+        TapePayload::InputTyped { .. } => TapePayload::InputTyped { text: m },
+        TapePayload::HeardOverlap {
+            class,
+            duration_ms,
+            mic_rms,
+            ref_rms,
+            ..
+        } => TapePayload::HeardOverlap {
+            class,
+            text: m,
+            duration_ms,
+            mic_rms,
+            ref_rms,
+        },
+        TapePayload::StateDelta {
+            path,
+            value,
+            source,
+            priority,
+            ttl_ms,
+        } => {
+            if path.starts_with("ui/") || path.starts_with("isr/") {
+                TapePayload::StateDelta {
+                    path,
+                    value,
+                    source,
+                    priority,
+                    ttl_ms,
+                }
+            } else {
+                TapePayload::StateDelta {
+                    path,
+                    value: serde_json::Value::String(m),
+                    source,
+                    priority,
+                    ttl_ms,
+                }
+            }
+        }
+        TapePayload::StateDigest {
+            state_rev,
+            digest_sha256,
+            omitted_count,
+            ..
+        } => TapePayload::StateDigest {
+            state_rev,
+            digest_sha256,
+            shown_paths: Vec::new(),
+            omitted_count,
+        },
+        TapePayload::LlmRequest {
+            role,
+            model_id,
+            adapter_gen,
+            prompt_format_id,
+            catalog_sha256,
+            digest_sha256,
+            evidence_level,
+            observed_through_seq,
+            ..
+        } => TapePayload::LlmRequest {
+            role,
+            model_id,
+            adapter_gen,
+            prompt_format_id,
+            prompt_blob_sha256: sha256_hex(marker.as_bytes()),
+            catalog_sha256,
+            digest_sha256,
+            state_digest_preview: m,
+            evidence_level,
+            observed_through_seq,
+        },
+        TapePayload::LlmResponse {
+            tokens,
+            cancelled,
+            shadow,
+            ..
+        } => TapePayload::LlmResponse {
+            raw_blob_sha256: sha256_hex(marker.as_bytes()),
+            preview: m,
+            tokens,
+            cancelled,
+            shadow,
+        },
+        TapePayload::ToolCall {
+            call_id,
+            operation_id,
+            tool_name,
+            codec,
+            card_sha256,
+            tainted,
+            cited_utterance_seq,
+            ..
+        } => TapePayload::ToolCall {
+            call_id,
+            operation_id,
+            tool_name,
+            args: serde_json::json!({"redacted": marker}),
+            codec,
+            card_sha256,
+            tainted,
+            cited_utterance_seq,
+        },
+        TapePayload::ToolResult {
+            call_id,
+            operation_id,
+            ok,
+            outcome_unknown,
+            latency_ms,
+            state_writes,
+            ..
+        } => TapePayload::ToolResult {
+            call_id,
+            operation_id,
+            ok,
+            outcome_unknown,
+            result_blob_sha256: sha256_hex(marker.as_bytes()),
+            preview: m,
+            latency_ms,
+            state_writes,
+        },
+        TapePayload::TtsPlayed {
+            played_samples,
+            alignment,
+            evidence_grade,
+            device_latency_ms,
+            loopback_wer,
+            ..
+        } => TapePayload::TtsPlayed {
+            spoken_text: m,
+            unspoken_text: String::new(),
+            played_samples,
+            alignment,
+            evidence_grade,
+            device_latency_ms,
+            loopback_wer,
+        },
+        TapePayload::HumanLabel {
+            target_turn_id,
+            decision,
+            blind_pair_choice,
+            ..
+        } => TapePayload::HumanLabel {
+            target_turn_id,
+            decision,
+            edited_text: Some(m),
+            blind_pair_choice,
+        },
+        TapePayload::MemoryTransition {
+            item_id,
+            state,
+            evidence_turn_ids,
+            proposer,
+            ..
+        } => TapePayload::MemoryTransition {
+            item_id,
+            text: m,
+            state,
+            evidence_turn_ids,
+            proposer,
+        },
+        TapePayload::LegacyTurn { .. } => TapePayload::LegacyTurn {
+            raw_json: serde_json::json!({"redacted": marker}),
+        },
+        other => other,
     }
 }
 
@@ -755,7 +1271,7 @@ mod tests {
     };
 
     #[test]
-    fn tape_store_chains_verifies_rebuilds_and_redacts() {
+    fn tape_store_chains_verifies_rebuilds_and_redacts_jsonl() {
         let dir = std::env::temp_dir().join(format!("isr-tape-test-{}", uuid::Uuid::new_v4()));
         let _ = fs::remove_dir_all(&dir);
         let store = TapeStore::open(&dir).expect("open tape");
@@ -866,7 +1382,6 @@ mod tests {
         assert_eq!(check.total_events, 5);
         assert_eq!(check.head_seq, 5);
 
-        // Rebuild SQLite index from scratch and verify projection still matches.
         let rebuilt = store.rebuild_index().expect("rebuild index");
         assert_eq!(rebuilt, 5);
 
@@ -878,12 +1393,84 @@ mod tests {
         let st = store.state_at(2).expect("state_at");
         assert_eq!(st["fleet/xbabe2/run"]["completed"], 417);
 
-        // Redact removes blob while preserving chain integrity.
+        // Redact removes blob AND scrubs JSONL plaintext while preserving chain integrity.
         let removed = store.redact_turn("t1", "owner_request").expect("redact");
         assert_eq!(removed, 1);
         assert!(store.is_tombstoned("t1").expect("tombstoned"));
         assert!(store.get_blob(&blob).expect("blob gone").is_none());
         assert!(store.verify_chain().expect("chain still valid").valid);
+
+        let raw_seg = fs::read_to_string(dir.join("tape/tape-000000.jsonl")).expect("read seg");
+        assert!(!raw_seg.contains("How is xbabe2?"));
+        assert!(!raw_seg.contains("417 of 600 done."));
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_mode_strips_plaintext_and_blocks_blob_writes() {
+        let dir = std::env::temp_dir().join(format!("isr-tape-priv-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = TapeStore::open(&dir).expect("open tape");
+
+        store.set_private_mode(true).expect("enable private");
+        let blob = store.put_blob(b"my super secret ssn 123-45").expect("blob");
+        assert!(store.get_blob(&blob).expect("read").is_none());
+
+        store
+            .append(
+                "s1",
+                "c1",
+                Some("t_priv".into()),
+                1,
+                "trace-p",
+                "user",
+                TapePayload::InputTyped {
+                    text: "top secret launch code".into(),
+                },
+            )
+            .expect("append");
+
+        let raw_seg = fs::read_to_string(dir.join("tape/tape-000000.jsonl")).expect("read seg");
+        assert!(!raw_seg.contains("top secret launch code"));
+        assert!(raw_seg.contains("[private]"));
+        assert!(store.verify_chain().expect("verify").valid);
+
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_snapshot_checkpoint_accelerates_state_at() {
+        let dir = std::env::temp_dir().join(format!("isr-tape-ckpt-{}", uuid::Uuid::new_v4()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = TapeStore::open(&dir).expect("open tape");
+
+        let mut snap = BTreeMap::new();
+        snap.insert("ui/theme/preset".into(), serde_json::json!("paper"));
+        store.write_state_snapshot("s1", "c1", &snap).expect("snap");
+        store
+            .append(
+                "s1",
+                "c1",
+                None,
+                1,
+                "tr",
+                "user",
+                TapePayload::StateDelta {
+                    path: "ui/theme/mode".into(),
+                    value: serde_json::json!("light"),
+                    source: "user".into(),
+                    priority: AttentionLevel::Info,
+                    ttl_ms: None,
+                },
+            )
+            .expect("delta");
+
+        let st = store.state_at(u64::MAX).expect("state_at");
+        assert_eq!(st["ui/theme/preset"], "paper");
+        assert_eq!(st["ui/theme/mode"], "light");
 
         drop(store);
         let _ = fs::remove_dir_all(&dir);

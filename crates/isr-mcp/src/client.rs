@@ -359,7 +359,14 @@ impl McpClientHub {
                 "packages/mcp-calendar-reminders/dist/index.js",
                 vec!["calendar://next-events".to_owned()],
             ),
+            ("web", "packages/mcp-web-research/dist/index.js", vec![]),
         ];
+
+        let data_dir = rt
+            .tape()
+            .data_dir()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
 
         let mut attached = Vec::new();
         for (name, rel, state_uris) in candidates {
@@ -367,11 +374,15 @@ impl McpClientHub {
             if !script.is_file() {
                 continue;
             }
+            let mut env = BTreeMap::new();
+            if !data_dir.is_empty() {
+                env.insert("ISR_DATA_DIR".to_owned(), data_dir.clone());
+            }
             let entry = McpServerEntry {
                 name: name.to_owned(),
                 url: None,
                 command: vec!["node".to_owned(), script.display().to_string()],
-                env: BTreeMap::new(),
+                env,
                 state: state_uris,
                 events: vec![],
                 allow: vec![],
@@ -385,11 +396,57 @@ impl McpClientHub {
         attached
     }
 
+    /// Attach configured `[[mcp.server]]` entries from `LayeredConfig`.
+    pub fn attach_configured_servers(
+        &self,
+        entries: &[McpServerEntry],
+        rt: &RuntimeHandle,
+    ) -> Vec<String> {
+        let mut attached = Vec::new();
+        for entry in entries {
+            if entry.command.is_empty() {
+                continue;
+            }
+            if self.attach_server(entry, rt).is_ok() {
+                attached.push(entry.name.clone());
+            }
+        }
+        attached
+    }
+
     pub fn connected_servers(&self) -> Vec<String> {
         self.conns
             .lock()
             .map(|g| g.keys().cloned().collect())
             .unwrap_or_default()
+    }
+
+    /// Call a namespaced tool asynchronously with a hard timeout so stalled MCP servers never
+    /// block live audio or TUI ticks.
+    pub async fn call_namespaced_async(
+        &self,
+        namespaced_tool: String,
+        args: Value,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let hub = self.clone();
+        let tool_for_err = namespaced_tool.clone();
+        let handle =
+            tokio::task::spawn_blocking(move || hub.call_namespaced(&namespaced_tool, args));
+        match tokio::time::timeout(
+            std::time::Duration::from_millis(timeout_ms.max(250)),
+            handle,
+        )
+        .await
+        {
+            Ok(Ok(res)) => res,
+            Ok(Err(join_err)) => Err(format!(
+                "MCP task join error for {tool_for_err}: {join_err}"
+            )),
+            Err(_) => Err(format!(
+                "MCP tool '{tool_for_err}' timed out after {timeout_ms}ms (outcome_unknown)"
+            )),
+        }
     }
 
     /// Call a namespaced tool (`"<server>.<tool>"`) on the corresponding persistent MCP server.

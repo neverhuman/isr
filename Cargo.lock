@@ -939,7 +939,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "isr-asr"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "isr-core",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "isr-audio"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "isr-cli"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "crossterm",
@@ -980,6 +980,7 @@ dependencies = [
  "isr-runtime",
  "isr-tape",
  "isr-teacher",
+ "isr-theme",
  "isr-tools",
  "isr-tts",
  "libc",
@@ -989,6 +990,7 @@ dependencies = [
  "tokio",
  "tokio-tungstenite",
  "tokio-util",
+ "toml",
  "ultra-frontend",
  "uuid",
  "xsr-audio",
@@ -998,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "isr-config"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "isr-core",
  "serde",
@@ -1008,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "isr-core"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "serde",
@@ -1021,17 +1023,18 @@ dependencies = [
 
 [[package]]
 name = "isr-critic"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
  "serde",
  "serde_json",
+ "toml",
 ]
 
 [[package]]
 name = "isr-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "isr-config",
  "isr-core",
@@ -1042,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "isr-floor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "isr-asr",
  "isr-core",
@@ -1051,18 +1054,19 @@ dependencies = [
 
 [[package]]
 name = "isr-forge"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
  "isr-tape",
  "serde",
  "serde_json",
+ "uuid",
 ]
 
 [[package]]
 name = "isr-llm"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1078,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "isr-mcp"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "isr-config",
  "isr-core",
@@ -1092,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "isr-memory"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1103,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "isr-mind"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "isr-core",
  "isr-tools",
@@ -1113,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "isr-runtime"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-config",
@@ -1123,6 +1127,7 @@ dependencies = [
  "isr-mind",
  "isr-state",
  "isr-tape",
+ "isr-theme",
  "isr-tools",
  "serde",
  "serde_json",
@@ -1132,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "isr-state"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1142,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "isr-tape"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1155,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "isr-teacher"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1166,20 +1171,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "isr-theme"
+version = "1.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "isr-tools"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "chrono",
  "isr-core",
  "serde",
  "serde_json",
  "tokio",
+ "toml",
  "uuid",
 ]
 
 [[package]]
 name = "isr-tts"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "crossbeam-channel",
  "isr-audio",
@@ -3207,6 +3221,7 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 [[package]]
 name = "xsr-audio"
 version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]
@@ -3214,6 +3229,7 @@ dependencies = [
 [[package]]
 name = "xsr-core"
 version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "serde",
  "serde_json",
@@ -3224,6 +3240,7 @@ dependencies = [
 [[package]]
 name = "xsr-engine"
 version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "serde_json",
  "xsr-audio",
@@ -3235,6 +3252,7 @@ dependencies = [
 [[package]]
 name = "xsr-kernels"
 version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]
@@ -3242,6 +3260,7 @@ dependencies = [
 [[package]]
 name = "xsr-text"
 version = "1.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=491381dfeba207b4fc62cc86bb65d703758e08d4#491381dfeba207b4fc62cc86bb65d703758e08d4"
 dependencies = [
  "xsr-core",
 ]

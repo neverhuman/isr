@@ -5,15 +5,15 @@ use isr_core::{TurnState, MAX_TTS_SPEED, MIN_TTS_SPEED};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Gauge, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Gauge, Paragraph, Wrap};
 use ratatui::Frame;
 
-use crate::tui::app::AppState;
+use crate::tui::app::{AppState, InspectorTab};
 use crate::tui::canvas::{render_braille_scope, render_jarvis_orb};
 use crate::tui::theme::Palette;
 
 pub fn draw(f: &mut Frame<'_>, app: &AppState) {
-    let p = app.theme.palette();
+    let p = app.active_palette();
     let area = f.area();
 
     f.render_widget(Block::default().style(Style::default().bg(p.bg)), area);
@@ -38,7 +38,7 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
         render_zen_presence(f, body[0], app, p);
         render_conversation(f, body[1], app, p);
     } else if app.show_inspector && area.width >= 96 {
-        // Studio Mode: Conversation left + Arc Core / Braille Scopes / AEC / Teacher Studio right
+        // Studio Mode: Conversation left + 5-Tab Hub Inspector right
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(59), Constraint::Percentage(41)])
@@ -50,12 +50,22 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
     }
 
     render_footer(f, root[2], app, p);
+
+    // Protected Second-Channel Approval Card Modal (if an approval awaits owner confirmation)
+    if let Some(appr) = app.pending_approvals.first() {
+        render_approval_modal(f, area, appr, p);
+    }
+
+    // Command Palette Modal (Ctrl+P or '/')
+    if app.command_palette_open {
+        render_command_palette(f, area, app, p);
+    }
 }
 
 fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let (badge_color, icon) = match app.state {
         TurnState::Dormant => (p.dim, "☾"),
-        TurnState::Listening => (p.user, "●"),
+        TurnState::Listening => (p.ind_mic_live, "●"),
         TurnState::Thinking => (p.accent, "⚡"),
         TurnState::Speaking => (p.assistant, "▶"),
         TurnState::SoftDucking => (p.warn, "◐"),
@@ -114,6 +124,43 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             Span::styled(
                 " WS",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
+        Span::styled(
+            format!(
+                " {} ",
+                app.solved_theme.resolved_polarity.label().to_uppercase()
+            ),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ),
+        if app.private_mode {
+            Span::styled(
+                " PRIVATE ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.ind_private)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else if app.asr_ready && !app.muted {
+            Span::styled(
+                " REC ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.ind_recording)
+                    .add_modifier(Modifier::BOLD),
+            )
+        } else {
+            Span::raw("")
+        },
+        if app.safety_read_only {
+            Span::styled(
+                " READ-ONLY ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.warn)
+                    .add_modifier(Modifier::BOLD),
             )
         } else {
             Span::raw("")
@@ -474,13 +521,387 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
 }
 
 fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let outer = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Min(10)])
+        .split(area);
+
+    // 5-Tab Hub Inspector Header
+    let mut tab_spans = Vec::new();
+    for tab in InspectorTab::all() {
+        let active = app.inspector_tab == tab;
+        tab_spans.push(Span::styled(
+            format!(" {} ", tab.label()),
+            if active {
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default().fg(p.dim).bg(p.panel)
+            },
+        ));
+        tab_spans.push(Span::raw(" "));
+    }
+    f.render_widget(
+        Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(p.bg)),
+        outer[0],
+    );
+
+    match app.inspector_tab {
+        InspectorTab::Core => render_inspector_core(f, outer[1], app, p),
+        InspectorTab::Actions => render_inspector_actions(f, outer[1], app, p),
+        InspectorTab::State => render_inspector_state(f, outer[1], app, p),
+        InspectorTab::Tape => render_inspector_tape(f, outer[1], app, p),
+        InspectorTab::Hub => render_inspector_hub(f, outer[1], app, p),
+    }
+}
+
+fn render_inspector_actions(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "Action Cards ({}) │ Pending Approvals ({}) │ Press 'u' to Undo",
+            app.recent_action_cards.len(),
+            app.pending_approvals.len()
+        ),
+        Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+    ))];
+    if app.recent_action_cards.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No actions executed yet. Try '/' Command Palette or say 'light mode', 'timer 5m', 'undo'.",
+            Style::default().fg(p.dim),
+        )));
+    } else {
+        for card in app.recent_action_cards.iter().take(10) {
+            let undo_tag = card
+                .undo_token
+                .as_deref()
+                .map(|t| format!(" [{t}]"))
+                .unwrap_or_default();
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("[{}] ", card.badge),
+                    Style::default().fg(p.user).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    &card.title,
+                    Style::default().fg(p.fg).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(undo_tag, Style::default().fg(p.dim)),
+            ]));
+            lines.push(Line::from(Span::styled(
+                format!("  {}", card.summary),
+                Style::default().fg(p.dim),
+            )));
+        }
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            " Actions & Undo Ring ",
+            Style::default().fg(p.accent),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_inspector_state(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let mut lines = vec![Line::from(Span::styled(
+        format!(
+            "World State v2 │ rev={} │ {} leaves",
+            app.state_rev,
+            app.state_snapshot_lines.len()
+        ),
+        Style::default().fg(p.ok).add_modifier(Modifier::BOLD),
+    ))];
+    if app.state_snapshot_lines.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "No state leaves hydrated yet.",
+            Style::default().fg(p.dim),
+        )));
+    } else {
+        for (k, v) in app.state_snapshot_lines.iter().take(24) {
+            lines.push(Line::from(vec![
+                Span::styled(format!("{k} = "), Style::default().fg(p.accent)),
+                Span::styled(v, Style::default().fg(p.fg)),
+            ]));
+        }
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            " Live World State (Known Lane) ",
+            Style::default().fg(p.ok),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_inspector_tape(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                "6-Lane Causal Tape │ head_seq={} │ {} turns ({} reviewed)",
+                app.tape_head_seq, app.dataset_turns, app.dataset_reviewed
+            ),
+            Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Privacy: {} │ Safety Lock: {}",
+                if app.private_mode {
+                    "PRIVATE (zero-leak)"
+                } else {
+                    "Normal"
+                },
+                if app.safety_read_only {
+                    "READ-ONLY"
+                } else {
+                    "Unlocked"
+                }
+            ),
+            Style::default().fg(p.fg),
+        )),
+    ];
+    for t in app.turns.iter().rev().take(6) {
+        let badge = t.tool_badge.as_deref().unwrap_or("direct");
+        lines.push(Line::from(vec![
+            Span::styled(format!("[{badge}] "), Style::default().fg(p.accent)),
+            Span::styled(&t.user_text, Style::default().fg(p.user)),
+        ]));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  -> {} ({:.0}ms)",
+                t.assistant_spoken, t.latencies.e2e_speech_to_audio_ms
+            ),
+            Style::default().fg(p.dim),
+        )));
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            " Tape & Critic Telemetry ",
+            Style::default().fg(p.teacher),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_inspector_hub(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let rep = &app.solved_theme.report;
+    let servers = if app.connected_mcp_servers.is_empty() {
+        "none".to_owned()
+    } else {
+        app.connected_mcp_servers.join(", ")
+    };
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!("J.A.R.V.I.S. Hub v1.0.0 │ {} pinned tools", app.total_tools),
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!("MCP Servers: {servers}"),
+            Style::default().fg(p.user),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Theme: {} ({}) │ WCAG FG {:.1}:1 · DIM {:.1}:1 · ACC {:.1}:1",
+                app.solved_theme.seed.preset,
+                app.solved_theme.resolved_polarity.label(),
+                rep.fg_on_panel_contrast,
+                rep.dim_on_panel_contrast,
+                rep.accent_on_panel_contrast
+            ),
+            Style::default().fg(p.ok),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "Warmth: {:+.2} │ Contrast: {:.2} │ CVD Safe: {}",
+                app.solved_theme.seed.warmth,
+                app.solved_theme.seed.contrast_boost,
+                app.solved_theme.seed.colorblind_safe
+            ),
+            Style::default().fg(p.dim),
+        )),
+        Line::raw(""),
+        Line::from(Span::styled(
+            format!("Memory Facts ({}):", app.memory_facts.len()),
+            Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
+        )),
+    ];
+    for fact in app.memory_facts.iter().rev().take(6) {
+        lines.push(Line::from(Span::styled(
+            format!("• {fact}"),
+            Style::default().fg(p.fg),
+        )));
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            " Hub, Theme Lab & Memory ",
+            Style::default().fg(p.accent),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.border))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn render_command_palette(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
+    let w = area.width.clamp(48, 76);
+    let h = area.height.clamp(12, 20);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h) / 2,
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let items = app.filtered_palette_commands();
+    let mut lines = vec![
+        Line::from(vec![
+            Span::styled(
+                " > ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.accent)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(&app.palette_query, Style::default().fg(p.fg)),
+            Span::styled(
+                "▍  (↑↓ select · Enter run · Esc close)",
+                Style::default().fg(p.dim),
+            ),
+        ]),
+        Line::raw(""),
+    ];
+    for (idx, cmd) in items.iter().take(h.saturating_sub(5) as usize).enumerate() {
+        let selected = idx == app.palette_cursor;
+        lines.push(Line::from(vec![
+            Span::styled(
+                if selected { "▸ " } else { "  " },
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                &cmd.label,
+                if selected {
+                    Style::default()
+                        .fg(p.bg)
+                        .bg(p.accent)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(p.fg)
+                },
+            ),
+            Span::styled(format!("  — {}", cmd.hint), Style::default().fg(p.dim)),
+        ]));
+    }
+    let block = Block::default()
+        .title(Span::styled(
+            " Command Palette (Ctrl+P / /) ",
+            Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+        ))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.focus))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        rect,
+    );
+}
+
+fn render_approval_modal(
+    f: &mut Frame<'_>,
+    area: Rect,
+    appr: &isr_runtime::PendingApproval,
+    p: Palette,
+) {
+    let w = area.width.clamp(50, 74);
+    let h = 8u16.min(area.height);
+    let rect = Rect {
+        x: area.x + area.width.saturating_sub(w) / 2,
+        y: area.y + area.height.saturating_sub(h + 3),
+        width: w,
+        height: h,
+    };
+    f.render_widget(Clear, rect);
+    let lines = vec![
+        Line::from(vec![
+            Span::styled(
+                if appr.requires_second_channel {
+                    " 2CH APPROVAL REQUIRED "
+                } else {
+                    " CONFIRM ACTION "
+                },
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.warn)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::raw(" "),
+            Span::styled(
+                &appr.tool_name,
+                Style::default().fg(p.fg).add_modifier(Modifier::BOLD),
+            ),
+        ]),
+        Line::from(Span::styled(&appr.reason, Style::default().fg(p.fg))),
+        Line::from(Span::styled(
+            format!("Args: {}", appr.args),
+            Style::default().fg(p.dim),
+        )),
+        Line::from(vec![
+            Span::styled(
+                " Shift+A ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.ok)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Approve   ", Style::default().fg(p.fg)),
+            Span::styled(
+                " Shift+D ",
+                Style::default()
+                    .fg(p.bg)
+                    .bg(p.danger)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" Deny", Style::default().fg(p.fg)),
+        ]),
+    ];
+    let block = Block::default()
+        .title(Span::styled(" Policy Gate ", Style::default().fg(p.warn)))
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(p.warn))
+        .style(Style::default().bg(p.panel));
+    f.render_widget(
+        Paragraph::new(lines).block(block).wrap(Wrap { trim: true }),
+        rect,
+    );
+}
+
+fn render_inspector_core(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(9), // Animated Braille JARVIS Arc Core
+            Constraint::Length(8), // Animated Braille JARVIS Arc Core
             Constraint::Length(5), // Braille Dual Oscilloscope (Mic + XSR)
             Constraint::Length(3), // VAD + NLMS AEC gauge
-            Constraint::Min(7),    // Interactive Teacher Curation Studio
+            Constraint::Min(6),    // Interactive Teacher Curation Studio
             Constraint::Length(5), // Active Memory
         ])
         .split(area);
@@ -809,6 +1230,23 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
                 Style::default().fg(p.teacher).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" curate ", Style::default().fg(p.dim)),
+            Span::styled(
+                "/",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" cmd ", Style::default().fg(p.dim)),
+            Span::styled("u", Style::default().fg(p.ok).add_modifier(Modifier::BOLD)),
+            Span::styled(" undo ", Style::default().fg(p.dim)),
+            Span::styled(
+                "l",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" light/dark ", Style::default().fg(p.dim)),
+            Span::styled(
+                "1-5",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" tabs ", Style::default().fg(p.dim)),
             Span::styled(
                 "F2",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),

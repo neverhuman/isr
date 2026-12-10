@@ -2,6 +2,24 @@
 
 All notable changes to ISR are documented in this file.
 
+## [1.0.0] - 2026-12-10 — J.A.R.V.I.S. Main Hub
+
+Major release transforming ISR into a unified, lightning-fast Rust + TypeScript J.A.R.V.I.S. voice hub with live OKLCH constraint-solved Light/Dark product customization, ~42 real built-in actions, hardened MCP servers, universal undo, closed-loop causal Tape learning, and a 5-tab JARVIS TUI + Studio v2 experience.
+
+### Added
+- **Pure OKLCH Theme Engine (`crates/isr-theme`):** Zero-I/O perceptual OKLCH theme solver with 8 curated Light & Dark presets (`obsidian`, `paper`, `ember`, `solar`, `phosphor`, `nord`, `slate-light`, `oled`), auto terminal polarity detection (`COLORFGBG`/`NO_COLOR`), hard WCAG 2.2 AA/AAA contrast floors (`fg >= 7:1`, `dim/accent/roles >= 4.5:1`, `border >= 3:1`), CVD safety separation, and 3 non-hijackable safety indicators (`ind_mic_live`, `ind_private`, `ind_recording >= 7:1`) synced 1:1 between TUI and `@isr/studio`.
+- **World State v2, Undo Ring & Zero-Poll Watches (`crates/isr-state`):** Per-leaf trust, monotonic `state_rev`, `ver`/`told_ver` delta tracking, candidate-driven O(k) inverted-index digest compiler (`compile_digest_v2`), transactional `commit_tx` with 128-deep Universal Undo/Redo ring, zero-poll Rust `WatchEngine`, and deterministic Tape hydration.
+- **Tier-0 `< 100 us` Reflex Engine, Settings Registry & ~42 Real Built-In Tools (`crates/isr-tools`):** Instant voice/text reflex resolution for floor control, live Light/Dark/semantic themes (*"make it warmer"*, *"I can't read the grey text"*), universal undo/redo, privacy & read-only safety lock (*"hands off"*), countdown timers, focus blocks, deterministic calculator, memory, macros, briefings, and hub diagnostics, plus `tools/*.toml` VoiceCard loading and `safety_read_only` Policy Gate enforcement.
+- **Unified `ActionGateway` & Live Voice Bridge (`crates/isr-runtime`):** Real execution of all built-in tools with `ActionReceipt`, `ActionCard`, `PendingApproval` queue, countdown timers (`tick_timers`), live `LiveVoiceCommand` broadcast channel driving live TUI/XSR playback from `isr_say`/`isr_interrupt`/timers/watches/Studio, and startup hydration of World State & Promotion Memory from The Tape.
+- **Hardened Bidirectional MCP Hub (`crates/isr-mcp`):** Loopback `Origin`/`Host` anti-DNS-rebinding enforcement (no wildcard CORS), optional constant-time Bearer auth (`ISR_MCP_TOKEN`), async bounded-timeout `call_namespaced_async`, auto-attachment of all 5 TypeScript MCP servers + `[[mcp.server]]` config entries, `prompts/get`, and new MCP tools (`isr_undo`, `isr_theme_get`, `isr_theme_set`, `isr_approvals_list`, `isr_approval_resolve`, `isr_memory_list`, `isr_memory_promote`, `isr_memory_quarantine`, `isr_do`).
+- **Upgraded 5 TypeScript MCP Servers, `@isr/ts-sdk` & `@isr/studio` v2 (`packages/`):** Real `repo_pulse`/`code_search`/`git_log_recent`/`run_allowlisted_check` (`mcp-dev-workspace`), OS window/clipboard/appearance detection (`mcp-macos-context`), durable JSON persistence & 7 tools (`mcp-calendar-reminders`), real host/GPU/disk telemetry & file-backed runs (`mcp-fleet-monitor`), DNS-resolved IPv4+IPv6+redirect SSRF defense (`mcp-web-research`), and OKLCH Light/Dark synchronized Studio v2 with Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, Memory Promotion controls, and fixed Live Test Console.
+- **Unified `isr-cli` Orchestrator, JARVIS TUI v2 & Operator Commands:** Single KV-cache-stable 8-slot `PromptCompiler` path (eliminating split-brain), Command Palette (`Ctrl+P` / `/`), 5-tab Hub Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), universal Undo (`u`) / Redo (`U`), instant Light/Dark toggle (`l`), protected `PRIVATE` / `READ-ONLY` HUD badges, and new CLI commands (`isr do`, `isr theme`, `isr memory`, `isr persona`, `isr tool approve`, `--mode light|dark|auto`).
+- **Critic v2 Rubric Loader & Hydrated Forge Snapshots (`crates/isr-critic`, `crates/isr-forge`):** `rubrics/default.toml` loading + `LoopOutcome` closed-loop reward calibration, and trainer-ready hydrated `mlx_lm.lora` chat SFT (`sft_train.jsonl`, `sft_valid.jsonl` with tool `Call` steps) + real `(chosen, rejected)` DPO pairs (`dpo_preferences.jsonl`).
+
+### Fixed
+- **Zero-Leak Private Mode & Atomic JSONL Redaction (`crates/isr-tape`):** Private Mode now strips plaintext payloads and blocks blob writes to disk; `isr tape redact` atomically scrubs JSONL plaintext and re-seals the SHA-256 hash chain; periodic `StateSnapshot` checkpoints accelerate `state_at()` to O(<=512).
+- **Non-Blocking MCP Dispatch:** Live voice turns execute MCP calls asynchronously with 4 s timeouts instead of blocking the 50 Hz audio/TUI tick thread.
+
 ## [0.2.0] - 2026-12-06
 
 ### Added

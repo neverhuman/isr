@@ -1,0 +1,14 @@
+schema = "isr.toolcard/v1"
+tool = "act.undo"
+speakable = "undo the last change"
+latency_class = "instant"
+side_effect = "write_reversible"
+confirm = "none"
+interruptible = true
+filler = []
+state_writes = []
+enabled_when = "always"
+
+[[examples]]
+user = "undo that"
+args = {}

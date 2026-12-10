@@ -1,5 +1,5 @@
 //! Interactive power-aware terminal event loop (4 Hz Dormant / 35 Hz Active) and headless
-//! `--smoke-render` verification across all themes, states, and Zen/Studio layouts.
+//! `--smoke-render` verification across all 8 OKLCH Light/Dark themes, states, modals, and layouts.
 
 pub mod app;
 pub mod canvas;
@@ -16,22 +16,40 @@ use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
 };
 use isr_core::{IsrConfig, LatencyStats, TeacherReview, TeacherScores, TurnState, TTS_SPEED_STEP};
+use isr_runtime::{ActionCard, PendingApproval};
+use isr_theme::Polarity;
 use ratatui::backend::{CrosstermBackend, TestBackend};
 use ratatui::Terminal;
 
 use crate::orchestrator::VoiceOrchestrator;
 use crate::power::PowerSnapshot;
-use crate::tui::app::{AppState, DisplayTurn};
+use crate::tui::app::{AppState, DisplayTurn, InspectorTab};
 use crate::tui::fx::AdaptiveCadence;
 use crate::tui::theme::ThemeKind;
 
-pub fn run_tui(cfg: IsrConfig, initial_theme: ThemeKind, smoke_render: bool) -> Result<(), String> {
+pub fn run_tui(
+    cfg: IsrConfig,
+    initial_theme: ThemeKind,
+    mode_override: Option<Polarity>,
+    smoke_render: bool,
+) -> Result<(), String> {
     if smoke_render {
         return run_smoke_render();
     }
 
     let (mut orch, mut app) = VoiceOrchestrator::build(cfg)?;
-    app.theme = initial_theme;
+    let solved = initial_theme.solve(mode_override);
+    app.apply_solved_theme(solved);
+    if let Some(pol) = mode_override {
+        let mode_str = match pol {
+            Polarity::Dark => "dark",
+            Polarity::Light => "light",
+            Polarity::Auto => "auto",
+        };
+        orch.apply_theme_mode(mode_str, &mut app);
+    } else if initial_theme != ThemeKind::Obsidian {
+        orch.apply_theme_preset(initial_theme.id(), &mut app);
+    }
 
     enable_raw_mode().map_err(|e| format!("failed to enable raw mode: {e}"))?;
     let mut stdout = io::stdout();
@@ -60,9 +78,8 @@ fn run_loop(
         last_frame = Instant::now();
         app.step_fx(dt_s);
 
-        // D2: Decouple adaptive draw cadence (4 Hz Dormant vs 35 Hz Active) from audio polling
-        // cadence (<= 20 ms) so dormant sleep never starves microphone capture.
-        let (draw_interval, _fps) = AdaptiveCadence::poll_interval(app.state, app.input_mode);
+        let (draw_interval, _fps) =
+            AdaptiveCadence::poll_interval(app.state, app.input_mode || app.command_palette_open);
         if last_draw.elapsed() >= draw_interval {
             terminal
                 .draw(|f| render::draw(f, app))
@@ -79,6 +96,12 @@ fn run_loop(
                 if ctrl {
                     match key.code {
                         KeyCode::Char('q') | KeyCode::Char('c') => break,
+                        KeyCode::Char('p') => {
+                            app.command_palette_open = !app.command_palette_open;
+                            app.palette_query.clear();
+                            app.palette_cursor = 0;
+                            continue;
+                        }
                         KeyCode::Char('n') => {
                             orch.new_session(app);
                             continue;
@@ -97,6 +120,47 @@ fn run_loop(
                         }
                         _ => {}
                     }
+                }
+
+                // Command Palette Modal key handling
+                if app.command_palette_open {
+                    let filtered = app.filtered_palette_commands();
+                    match key.code {
+                        KeyCode::Esc => {
+                            app.command_palette_open = false;
+                            app.palette_query.clear();
+                        }
+                        KeyCode::Up => {
+                            app.palette_cursor = app.palette_cursor.saturating_sub(1);
+                        }
+                        KeyCode::Down => {
+                            if !filtered.is_empty() {
+                                app.palette_cursor =
+                                    (app.palette_cursor + 1).min(filtered.len() - 1);
+                            }
+                        }
+                        KeyCode::Enter => {
+                            let cmd_text = filtered
+                                .get(app.palette_cursor)
+                                .map(|c| c.command.clone())
+                                .unwrap_or_else(|| app.palette_query.trim().to_owned());
+                            app.command_palette_open = false;
+                            app.palette_query.clear();
+                            if !cmd_text.is_empty() {
+                                orch.submit_typed_text(cmd_text, app);
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            app.palette_query.pop();
+                            app.palette_cursor = 0;
+                        }
+                        KeyCode::Char(c) if !ctrl && !alt => {
+                            app.palette_query.push(c);
+                            app.palette_cursor = 0;
+                        }
+                        _ => {}
+                    }
+                    continue;
                 }
 
                 // XSR-compatible global speed shortcuts (work even while typing in input mode).
@@ -146,9 +210,36 @@ fn run_loop(
                     KeyCode::Char(' ') | KeyCode::Esc => {
                         orch.trigger_manual_interrupt(app);
                     }
+                    KeyCode::Char('/') => {
+                        app.command_palette_open = true;
+                        app.palette_query.clear();
+                        app.palette_cursor = 0;
+                    }
                     KeyCode::Char('i') => {
                         app.input_mode = true;
                         app.input_buf.clear();
+                    }
+                    KeyCode::Char('u') => {
+                        orch.undo_last(app);
+                    }
+                    KeyCode::Char('U') => {
+                        orch.redo_last(app);
+                    }
+                    KeyCode::Char('l') => {
+                        orch.toggle_light_dark(app);
+                    }
+                    KeyCode::Char('A') => {
+                        orch.resolve_first_approval(true, app);
+                    }
+                    KeyCode::Char('D') => {
+                        orch.resolve_first_approval(false, app);
+                    }
+                    KeyCode::Char(d @ '1'..='5') => {
+                        if let Some(tab) = InspectorTab::from_digit(d) {
+                            app.inspector_tab = tab;
+                            app.show_inspector = true;
+                            app.zen_mode = false;
+                        }
                     }
                     KeyCode::Char('z') => {
                         app.zen_mode = !app.zen_mode;
@@ -219,8 +310,8 @@ fn run_loop(
                         orch.cycle_speaker(app, -1);
                     }
                     KeyCode::F(2) => {
-                        app.theme = app.theme.cycle();
-                        app.status_toast = Some(format!("Theme: {}", app.theme.name()));
+                        let next = app.theme.cycle();
+                        orch.apply_theme_preset(next.id(), app);
                     }
                     _ => {}
                 }
@@ -230,13 +321,18 @@ fn run_loop(
     Ok(())
 }
 
-/// Render all 4 themes × 7 states (including `Dormant`) × 2 layouts (Zen + Studio) via `TestBackend`.
+/// Render all 8 Light & Dark OKLCH themes × 7 states × 5 inspector tabs + Command Palette +
+/// Second-Channel Approval modal via `TestBackend`.
 pub fn run_smoke_render() -> Result<(), String> {
     let themes = [
         ThemeKind::Obsidian,
+        ThemeKind::Paper,
         ThemeKind::Ember,
+        ThemeKind::Solar,
         ThemeKind::Phosphor,
         ThemeKind::Nord,
+        ThemeKind::SlateLight,
+        ThemeKind::Oled,
     ];
     let states = [
         TurnState::Dormant,
@@ -248,6 +344,7 @@ pub fn run_smoke_render() -> Result<(), String> {
         TurnState::Muted,
     ];
     let layouts = [false, true];
+    let mut frames = 0usize;
 
     for theme in themes {
         let mut app = AppState::new(
@@ -262,11 +359,26 @@ pub fn run_smoke_render() -> Result<(), String> {
             true,
             true,
         );
-        app.live_partial = "actually tell me about Kyoto".into();
+        app.live_partial = "switch to paper light mode".into();
         app.memory_facts = vec![
             "User prefers concise 2-sentence spoken answers".into(),
             "User runs ISR on Apple Silicon".into(),
         ];
+        app.connected_mcp_servers = vec!["fleet".into(), "dev".into(), "calendar".into()];
+        app.total_tools = 58;
+        app.tape_head_seq = 42;
+        app.state_rev = 19;
+        app.state_snapshot_lines = vec![
+            ("ui/theme/preset".into(), theme.id().into()),
+            ("fleet/xbabe2/run".into(), "417/600 running".into()),
+        ];
+        app.push_action_card(ActionCard {
+            title: format!("Theme: {}", theme.name()),
+            summary: app.solved_theme.spoken_explanation(),
+            badge: app.solved_theme.resolved_polarity.label().to_uppercase(),
+            undo_token: Some("undo_19_abcd1234".into()),
+            details: serde_json::json!({}),
+        });
         app.dataset_turns = 12;
         app.dataset_reviewed = 11;
         app.dataset_interrupted = 3;
@@ -324,7 +436,7 @@ pub fn run_smoke_render() -> Result<(), String> {
                 train_worthy: true,
             }),
             human_override: Some(true),
-            tool_badge: Some("memory saved".into()),
+            tool_badge: Some("ui.mode".into()),
         });
         app.selected_turn = Some(0);
         app.latest_review = app.turns[0].teacher_review.clone();
@@ -334,23 +446,48 @@ pub fn run_smoke_render() -> Result<(), String> {
 
         for zen in layouts {
             app.zen_mode = zen;
-            for ablit in [false, true] {
-                app.abliterated = ablit;
-                for st in states {
-                    app.state = st;
-                    let backend = TestBackend::new(132, 38);
-                    let Ok(mut terminal) = Terminal::new(backend);
-                    let Ok(_) = terminal.draw(|f| render::draw(f, &app));
-                }
+            for st in states {
+                app.state = st;
+                let backend = TestBackend::new(132, 38);
+                let Ok(mut terminal) = Terminal::new(backend);
+                let Ok(_) = terminal.draw(|f| render::draw(f, &app));
+                frames += 1;
             }
         }
+
+        // Verify all 5 Inspector Tabs + Command Palette + Approval Modal + Private/Read-Only badges
+        app.zen_mode = false;
+        app.private_mode = true;
+        app.safety_read_only = true;
+        for tab in InspectorTab::all() {
+            app.inspector_tab = tab;
+            let backend = TestBackend::new(132, 38);
+            let Ok(mut terminal) = Terminal::new(backend);
+            let Ok(_) = terminal.draw(|f| render::draw(f, &app));
+            frames += 1;
+        }
+        app.command_palette_open = true;
+        app.pending_approvals.push(PendingApproval {
+            id: "appr_smoke".into(),
+            tool_name: "calendar.create_event".into(),
+            speakable: "create calendar event".into(),
+            args: serde_json::json!({"title": "Design Review"}),
+            reason: "Confirm create calendar event?".into(),
+            requires_second_channel: true,
+            created_at: chrono::Utc::now(),
+            turn_id: Some("smoke-1".into()),
+        });
+        let backend = TestBackend::new(132, 38);
+        let Ok(mut terminal) = Terminal::new(backend);
+        let Ok(_) = terminal.draw(|f| render::draw(f, &app));
+        frames += 1;
     }
     println!(
-        "OK: rendered {} themes x {} states x {} layouts ({} frames) cleanly via TestBackend",
+        "OK: rendered {} OKLCH Light/Dark themes x {} states x {} layouts + 5 tabs + modals ({} frames) cleanly via TestBackend",
         themes.len(),
         states.len(),
         layouts.len(),
-        themes.len() * states.len() * layouts.len()
+        frames
     );
     Ok(())
 }

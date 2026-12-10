@@ -1,0 +1,14 @@
+schema = "isr.toolcard/v1"
+tool = "brief.catch_up"
+speakable = "give a catch-up briefing of timers, alerts, and pending approvals"
+latency_class = "instant"
+side_effect = "read"
+confirm = "none"
+interruptible = true
+filler = []
+state_writes = []
+enabled_when = "always"
+
+[[examples]]
+user = "catch me up"
+args = {}

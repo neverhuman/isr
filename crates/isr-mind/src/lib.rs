@@ -43,7 +43,10 @@ pub enum MindDelta {
 /// Input bundle to the single deterministic `PromptCompiler`.
 pub struct PromptInput<'a> {
     pub persona: &'a PersonaConfig,
+    /// Stable always-on tools placed in KV-cache-friendly System Slot `[2]`.
     pub tools: &'a [&'a ToolSpec],
+    /// Volatile per-utterance retrieved tools placed late in User Slot `[7]` so KV prefix stays hot.
+    pub retrieved_tools: &'a [&'a ToolSpec],
     pub promoted_lessons: &'a [String],
     pub slow_pinned_state: &'a str,
     pub history: &'a [ChatMessage],
@@ -139,12 +142,32 @@ pub fn compile_prompt(input: &PromptInput<'_>) -> CompiledPrompt {
     let start = input.history.len().saturating_sub(input.max_history_turns);
     messages.extend_from_slice(&input.history[start..]);
 
-    // Slots [6] + [7] + [8]: volatile per-turn context & user utterance placed late so prefix cache stays hot!
+    // Slots [6] + [7] + [8]: volatile per-turn context, retrieved tools, & user utterance placed late so KV prefix stays hot!
     let mut user_turn = String::new();
     if !input.volatile_state_delta.trim().is_empty() {
         user_turn.push_str("[system_state_data] ");
         user_turn.push_str(input.volatile_state_delta.trim());
         user_turn.push_str(" [/system_state_data]\n");
+    }
+    if !input.retrieved_tools.is_empty() {
+        user_turn.push_str("[extra_tools]\n");
+        for t in input.retrieved_tools {
+            match input.codec {
+                CodecKind::RouteJson => {
+                    user_turn.push_str(&format!("- [[{} {{...}}]]: {}\n", t.name, t.description));
+                }
+                CodecKind::RouteTag => {
+                    user_turn.push_str(&format!("- [[ROUTE:{}|arg]]: {}\n", t.name, t.description));
+                }
+                CodecKind::NativeTemplate => {
+                    user_turn.push_str(&format!(
+                        "- <tool_call>{{\"name\":\"{}\",\"arguments\":{{...}}}}</tool_call>: {}\n",
+                        t.name, t.description
+                    ));
+                }
+            }
+        }
+        user_turn.push_str("[/extra_tools]\n");
     }
     if !input.retrieved_facts.is_empty() {
         user_turn.push_str("[memory_data] ");
@@ -445,12 +468,15 @@ mod tests {
     fn prompt_compiler_keeps_stable_prefix_when_volatile_state_changes() {
         let persona = PersonaConfig::default();
         let reg = ToolRegistry::with_builtins();
-        let tools = reg.shortlist_for_utterance("xbabe2", 4);
+        let always_on = reg.always_on_specs();
+        let retrieved_1 = reg.retrieve_for_utterance("macro list", 4);
+        let retrieved_2 = reg.retrieve_for_utterance("watch gpu", 4);
         let lessons = vec!["Lead status updates with counts.".to_owned()];
 
         let p1 = compile_prompt(&PromptInput {
             persona: &persona,
-            tools: &tools,
+            tools: &always_on,
+            retrieved_tools: &retrieved_1,
             promoted_lessons: &lessons,
             slow_pinned_state: "jmcp/approvals = 1",
             history: &[],
@@ -466,7 +492,8 @@ mod tests {
         });
         let p2 = compile_prompt(&PromptInput {
             persona: &persona,
-            tools: &tools,
+            tools: &always_on,
+            retrieved_tools: &retrieved_2,
             promoted_lessons: &lessons,
             slow_pinned_state: "jmcp/approvals = 1",
             history: &[],
@@ -478,7 +505,7 @@ mod tests {
             max_history_turns: 12,
         });
 
-        // System message (slots [1..4]) is byte-identical across turns -> KV prefix cache hit!
+        // System message (slots [1..4]) is byte-identical across turns even when retrieved tools differ!
         assert_eq!(p1.messages[0].content, p2.messages[0].content);
         assert!(p1
             .messages

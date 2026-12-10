@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
   "crates/isr-core",
+  "crates/isr-theme",
   "crates/isr-config",
   "crates/isr-tape",
   "crates/isr-audio",
@@ -23,7 +24,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/neverhuman/isr"
@@ -41,6 +42,7 @@ xsr-text = { git = "https://github.com/neverhuman/xsr.git", rev = "491381dfeba20
 
 # Internal workspace crates
 isr-core = { path = "crates/isr-core" }
+isr-theme = { path = "crates/isr-theme" }
 isr-config = { path = "crates/isr-config" }
 isr-tape = { path = "crates/isr-tape" }
 isr-audio = { path = "crates/isr-audio" }

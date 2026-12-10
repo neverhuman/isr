@@ -253,6 +253,12 @@ pub enum TapePayload {
         fact_ids: Vec<String>,
         lesson_ids: Vec<String>,
     },
+    StateDigest {
+        state_rev: u64,
+        digest_sha256: String,
+        shown_paths: Vec<String>,
+        omitted_count: usize,
+    },
 
     // ── Thought lane (Reasoning, Timing & Initiative) ────────────────────────
     EotDecision {
@@ -427,6 +433,29 @@ pub enum TapePayload {
         receipt_sha256: String,
         reason: String,
     },
+    UiChange {
+        surface: String,
+        summary: String,
+        theme_digest: Option<String>,
+        undo_token: Option<String>,
+    },
+    UndoApply {
+        target_undo_token: String,
+        summary: String,
+        restored_rev: u64,
+    },
+    SettingChange {
+        key: String,
+        old_value: serde_json::Value,
+        new_value: serde_json::Value,
+        undo_token: String,
+    },
+    LoopOutcome {
+        turn_id: String,
+        reward: f32,
+        signals: Vec<String>,
+        verified: bool,
+    },
 }
 
 impl TapePayload {
@@ -445,7 +474,8 @@ impl TapePayload {
             Self::StateSnapshot { .. }
             | Self::StateDelta { .. }
             | Self::ToolCatalog { .. }
-            | Self::MemoryContext { .. } => TapeLane::Known,
+            | Self::MemoryContext { .. }
+            | Self::StateDigest { .. } => TapeLane::Known,
             Self::EotDecision { .. }
             | Self::RouteDecision { .. }
             | Self::TurnMerge { .. }
@@ -479,7 +509,11 @@ impl TapePayload {
             | Self::MemoryTransition { .. }
             | Self::LessonTransition { .. }
             | Self::DatasetSnapshot { .. }
-            | Self::AdapterTransition { .. } => TapeLane::Meta,
+            | Self::AdapterTransition { .. }
+            | Self::UiChange { .. }
+            | Self::UndoApply { .. }
+            | Self::SettingChange { .. }
+            | Self::LoopOutcome { .. } => TapeLane::Meta,
         }
     }
 
@@ -507,6 +541,7 @@ impl TapePayload {
             Self::StateDelta { .. } => "state.delta",
             Self::ToolCatalog { .. } => "tool.catalog",
             Self::MemoryContext { .. } => "memory.context",
+            Self::StateDigest { .. } => "state.digest",
             Self::EotDecision { .. } => "eot.decision",
             Self::RouteDecision { .. } => "route.decision",
             Self::TurnMerge { .. } => "turn.merge",
@@ -533,6 +568,10 @@ impl TapePayload {
             Self::LessonTransition { .. } => "lesson.transition",
             Self::DatasetSnapshot { .. } => "dataset.snapshot",
             Self::AdapterTransition { .. } => "adapter.transition",
+            Self::UiChange { .. } => "ui.change",
+            Self::UndoApply { .. } => "undo.apply",
+            Self::SettingChange { .. } => "setting.change",
+            Self::LoopOutcome { .. } => "loop.outcome",
         }
     }
 }

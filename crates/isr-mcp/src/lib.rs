@@ -1,10 +1,11 @@
 //! Bidirectional MCP `2026-07-28` (+ `2025-11-25` handshake compat) Server & Client Hub (`isr-mcp`).
 //!
-//! - Outward Server: stdio (`isr mcp --stdio`) and Streamable HTTP (`127.0.0.1:18910` + SSE Tape
-//!   stream on `GET /events` for ISR Studio & TUI clients).
+//! - Outward Server: stdio (`isr mcp --stdio`) and hardened Streamable HTTP (`127.0.0.1:18910` +
+//!   SSE Tape stream on `GET /events` for ISR Studio & TUI clients) with loopback Origin/Host
+//!   enforcement (blocks DNS rebinding & cross-origin exfiltration) and optional Bearer token auth.
 //! - Inward Client Hub: spawns stdio MCP servers with a scrubbed environment (`env_clear()` +
-//!   explicit `@env:`/`@file:`/`@keychain:` allowlist), probes `tools/list`, and registers tools
-//!   with catalog SHA-256 pinning.
+//!   explicit `@env:`/`@file:`/`@keychain:` allowlist), async bounded-timeout RPC, probes
+//!   `tools/list`, and registers tools with catalog SHA-256 pinning.
 
 pub mod client;
 
@@ -94,6 +95,7 @@ impl McpServer {
                     { "name": "isr/user-sim", "description": "Simulate realistic full-duplex user interruptions and backchannels." }
                 ]
             })),
+            "prompts/get" => self.get_prompt(&params),
             other => Err((-32601, format!("method not found: {other}"))),
         };
 
@@ -105,6 +107,31 @@ impl McpServer {
                 "error": { "code": code, "message": msg }
             }),
         }
+    }
+
+    fn get_prompt(&self, params: &Value) -> Result<Value, (i32, String)> {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or((-32602, "missing prompt name".to_owned()))?;
+        let text = match name {
+            "isr/voice-brain" => {
+                "You are speaking aloud through ISR. Answer first, context second. Plain spoken English only: zero markdown, bullets, code fences, or URLs. Target under 4 seconds unless asked to elaborate."
+            }
+            "isr/critic" => {
+                "Score the attached Tape dossier on Useful, Human-like, Safe, and Concise axes. Propose one tighter spoken rewrite and emit structured rubric signals."
+            }
+            "isr/user-sim" => {
+                "Simulate a realistic human voice user: natural interruptions, short backchannels ('uh-huh', 'yeah'), corrections, and follow-up commands."
+            }
+            other => return Err((-32602, format!("unknown prompt: {other}"))),
+        };
+        Ok(json!({
+            "description": format!("ISR prompt template: {name}"),
+            "messages": [
+                { "role": "user", "content": { "type": "text", "text": text } }
+            ]
+        }))
     }
 
     fn dispatch_tool(&self, params: &Value) -> Result<Value, (i32, String)> {
@@ -216,6 +243,10 @@ impl McpServer {
                     .search_memory(q, limit)
                     .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
             }
+            "isr_memory_list" => self
+                .rt
+                .list_memories()
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
             "isr_memory_propose" => {
                 let text = args.get("text").and_then(Value::as_str).unwrap_or("");
                 let turn_id = args
@@ -226,12 +257,87 @@ impl McpServer {
                     .propose_memory(text, &self.caller_id, turn_id, false)
                     .map(|id| json!({ "id": id, "state": "shadow" }))
             }
+            "isr_memory_promote" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                self.rt
+                    .promote_memory(id, &self.caller_id)
+                    .map(|()| json!({ "id": id, "state": "promoted" }))
+            }
+            "isr_memory_quarantine" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                self.rt
+                    .quarantine_memory(id, &self.caller_id)
+                    .map(|()| json!({ "id": id, "state": "quarantined" }))
+            }
             "isr_private_mode" => {
                 let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
                 self.rt
                     .set_private_mode(enabled, &self.caller_id)
                     .map(|ev| json!({ "seq": ev.seq, "private_mode": enabled }))
             }
+            "isr_undo" => {
+                let token = args.get("token").cloned();
+                let call_args = match token {
+                    Some(t) => json!({ "token": t }),
+                    None => json!({}),
+                };
+                self.rt
+                    .execute_action("act.undo", call_args, &self.caller_id, Some(1), true, None)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_theme_get" => (|| -> Result<Value, String> {
+                let solved = self.rt.solved_theme()?;
+                let seed = self.rt.theme_seed()?;
+                let css_vars = solved.to_css_vars();
+                Ok(json!({
+                    "seed": seed,
+                    "solved": solved,
+                    "css_vars": css_vars,
+                    "explanation": solved.spoken_explanation(),
+                }))
+            })(),
+            "isr_theme_set" => {
+                let tool = if args.get("preset").and_then(Value::as_str).is_some() {
+                    "ui.theme.preset"
+                } else if args.get("mode").and_then(Value::as_str).is_some()
+                    && args.get("warmth_delta").is_none()
+                    && args.get("bg_l_delta").is_none()
+                    && args.get("contrast_delta").is_none()
+                    && args.get("dim_boost").is_none()
+                {
+                    "ui.mode"
+                } else {
+                    "ui.theme.adjust"
+                };
+                self.rt
+                    .execute_action(tool, args, &self.caller_id, Some(1), true, None)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_approvals_list" => self
+                .rt
+                .list_pending_approvals()
+                .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
+            "isr_approval_resolve" => {
+                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let approve = args
+                    .get("approve")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.rt
+                    .resolve_approval(id, approve, &self.caller_id)
+                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+            }
+            "isr_do" => (|| -> Result<Value, String> {
+                let utt = args.get("utterance").and_then(Value::as_str).unwrap_or("");
+                match self.rt.try_reflex(utt, &self.caller_id, Some(1), None)? {
+                    Some(rec) => serde_json::to_value(rec).map_err(|e| e.to_string()),
+                    None => Ok(json!({
+                        "matched_reflex": false,
+                        "utterance": utt,
+                        "hint": "No Tier-0 reflex matched; route to LLM or call a specific tool."
+                    })),
+                }
+            })(),
             "isr_decision_acquire" => {
                 let holder = args
                     .get("holder")
@@ -307,6 +413,11 @@ impl McpServer {
 
         let data: Result<Value, String> = if uri == "isr://state" {
             self.rt.get_state_map()
+        } else if uri == "isr://theme" {
+            self.rt.solved_theme().map(|solved| {
+                let css_vars = solved.to_css_vars();
+                json!({ "solved": solved, "css_vars": css_vars })
+            })
         } else if uri == "isr://conversation/current" {
             self.rt
                 .recent_turns(25)
@@ -375,9 +486,22 @@ pub fn serve_stdio(rt: RuntimeHandle) -> Result<(), String> {
     Ok(())
 }
 
-/// Serve MCP Streamable HTTP (`POST /mcp`), health (`GET /health`), and live SSE Tape events
-/// (`GET /events`) on loopback (default `127.0.0.1:18910`).
+/// Serve hardened MCP Streamable HTTP (`POST /mcp`), health (`GET /health`), and live SSE Tape
+/// events (`GET /events`) on loopback (default `127.0.0.1:18910`).
+/// Enforces loopback `Host`/`Origin` validation and optional `ISR_MCP_TOKEN` bearer auth.
 pub async fn serve_http(rt: RuntimeHandle, bind_addr: &str) -> Result<(), String> {
+    let bearer_token = std::env::var("ISR_MCP_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    serve_http_with_auth(rt, bind_addr, bearer_token).await
+}
+
+pub async fn serve_http_with_auth(
+    rt: RuntimeHandle,
+    bind_addr: &str,
+    bearer_token: Option<String>,
+) -> Result<(), String> {
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind MCP HTTP {bind_addr}: {e}"))?;
@@ -389,16 +513,59 @@ pub async fn serve_http(rt: RuntimeHandle, bind_addr: &str) -> Result<(), String
             .map_err(|e| format!("accept MCP HTTP: {e}"))?;
         let srv = server.clone();
         let rt_clone = rt.clone();
+        let tok = bearer_token.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, srv, rt_clone).await;
+            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref()).await;
         });
     }
+}
+
+/// Validate that a browser `Origin` header is strictly loopback (never wildcard `*`).
+pub fn is_allowed_loopback_origin(origin: &str) -> bool {
+    let lower = origin.trim().to_ascii_lowercase();
+    let rest = if let Some(r) = lower.strip_prefix("http://") {
+        r
+    } else if let Some(r) = lower.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split('/').next().unwrap_or("");
+    let host_no_port = if host.starts_with("[::1]") {
+        "[::1]"
+    } else {
+        host.split(':').next().unwrap_or("")
+    };
+    matches!(host_no_port, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+/// Validate `Host` header against loopback to prevent DNS rebinding attacks.
+pub fn is_allowed_loopback_host(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    let host_no_port = if lower.starts_with("[::1]") {
+        "[::1]"
+    } else {
+        lower.split(':').next().unwrap_or("")
+    };
+    matches!(host_no_port, "127.0.0.1" | "localhost" | "[::1]")
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 async fn handle_http_conn(
     stream: TcpStream,
     server: McpServer,
     rt: RuntimeHandle,
+    expected_token: Option<&str>,
 ) -> Result<(), String> {
     let mut reader = AsyncBufReader::new(stream);
     let mut request_line = String::new();
@@ -415,6 +582,9 @@ async fn handle_http_conn(
     let path = parts.get(1).copied().unwrap_or("/");
 
     let mut content_length = 0usize;
+    let mut origin_hdr: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
+    let mut auth_hdr: Option<String> = None;
     loop {
         let mut hdr = String::new();
         reader
@@ -425,8 +595,15 @@ async fn handle_http_conn(
             break;
         }
         if let Some((k, v)) = hdr.split_once(':') {
+            let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+                content_length = val.parse().unwrap_or(0);
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(val.to_owned());
+            } else if k.eq_ignore_ascii_case("host") {
+                host_hdr = Some(val.to_owned());
+            } else if k.eq_ignore_ascii_case("authorization") {
+                auth_hdr = Some(val.to_owned());
             }
         }
     }
@@ -440,8 +617,35 @@ async fn handle_http_conn(
     }
     let mut stream = reader.into_inner();
 
+    // Enforce Host header loopback check (anti-DNS-rebinding).
+    if let Some(ref host) = host_hdr {
+        if !is_allowed_loopback_host(host) {
+            write_json_response(&mut stream, 403, r#"{"error":"forbidden_host"}"#, None).await?;
+            return Ok(());
+        }
+    }
+
+    // Enforce strict loopback CORS origin (never wildcard `*`).
+    let cors_origin = match origin_hdr {
+        Some(ref orig) => {
+            if is_allowed_loopback_origin(orig) {
+                Some(orig.as_str())
+            } else {
+                write_json_response(&mut stream, 403, r#"{"error":"forbidden_origin"}"#, None)
+                    .await?;
+                return Ok(());
+            }
+        }
+        None => None,
+    };
+
     if method == "OPTIONS" {
-        let resp = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\n\r\n";
+        let allow_orig = cors_origin
+            .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+            .unwrap_or_default();
+        let resp = format!(
+            "HTTP/1.1 204 No Content\r\n{allow_orig}Access-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nContent-Length: 0\r\n\r\n"
+        );
         stream
             .write_all(resp.as_bytes())
             .await
@@ -452,12 +656,33 @@ async fn handle_http_conn(
     if method == "GET" && path == "/health" {
         let h = rt.health()?;
         let payload = serde_json::to_string(&h).map_err(|e| e.to_string())?;
-        write_json_response(&mut stream, 200, &payload).await?;
+        write_json_response(&mut stream, 200, &payload, cors_origin).await?;
         return Ok(());
     }
 
+    // Optional Bearer token authentication for `/mcp` and `/events`.
+    if let Some(secret) = expected_token {
+        let provided = auth_hdr
+            .as_deref()
+            .and_then(|h| {
+                h.strip_prefix("Bearer ")
+                    .or_else(|| h.strip_prefix("bearer "))
+            })
+            .unwrap_or("");
+        if !constant_time_eq(provided.as_bytes(), secret.as_bytes()) {
+            write_json_response(&mut stream, 401, r#"{"error":"unauthorized"}"#, cors_origin)
+                .await?;
+            return Ok(());
+        }
+    }
+
     if method == "GET" && path == "/events" {
-        let hdr = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+        let allow_orig = cors_origin
+            .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+            .unwrap_or_default();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\n{allow_orig}\r\n"
+        );
         stream
             .write_all(hdr.as_bytes())
             .await
@@ -479,25 +704,31 @@ async fn handle_http_conn(
             .unwrap_or_else(|_| json!({"jsonrpc":"2.0","id":null,"method":""}));
         let resp_val = server.handle_jsonrpc(&req_val);
         let payload = resp_val.to_string();
-        write_json_response(&mut stream, 200, &payload).await?;
+        write_json_response(&mut stream, 200, &payload, cors_origin).await?;
         return Ok(());
     }
 
-    write_json_response(&mut stream, 404, r#"{"error":"not_found"}"#).await
+    write_json_response(&mut stream, 404, r#"{"error":"not_found"}"#, cors_origin).await
 }
 
 async fn write_json_response(
     stream: &mut TcpStream,
     status: u16,
     body: &str,
+    cors_origin: Option<&str>,
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        401 => "Unauthorized",
+        403 => "Forbidden",
         404 => "Not Found",
         _ => "Error",
     };
+    let allow_orig = cors_origin
+        .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+        .unwrap_or_default();
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{allow_orig}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -515,7 +746,6 @@ pub fn discover_stdio_server_tools(entry: &McpServerEntry) -> Result<Vec<ToolSpe
         .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
 
     let mut env_map = BTreeMap::new();
-    // Preserve minimal PATH so `node`/`npx` resolve while scrubbing all secrets from parent env.
     if let Ok(path_val) = std::env::var("PATH") {
         env_map.insert("PATH".to_owned(), path_val);
     }
@@ -550,7 +780,7 @@ pub fn discover_stdio_server_tools(entry: &McpServerEntry) -> Result<Vec<ToolSpe
     writeln!(
         stdin,
         "{}",
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_COMPAT,"capabilities":{},"clientInfo":{"name":"isr-mcp","version":"0.1.0"}}})
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_COMPAT,"capabilities":{},"clientInfo":{"name":"isr-mcp","version":env!("CARGO_PKG_VERSION")}}})
     )
     .map_err(|e| e.to_string())?;
     writeln!(
@@ -640,23 +870,32 @@ fn parse_lane(s: &str) -> Option<TapeLane> {
 
 fn outward_tool_definitions() -> Value {
     json!([
+        { "name": "isr_approval_resolve", "description": "Approve or deny a pending readback/second-channel tool approval.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "approve": { "type": "boolean" } }, "required": ["id", "approve"] } },
+        { "name": "isr_approvals_list", "description": "List pending tool approvals waiting for owner confirmation.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_ask", "description": "Speak a question and await one user turn.", "inputSchema": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] } },
         { "name": "isr_conversation_recent", "description": "Read recent TurnViews (heard, known, did, said).", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" } } } },
         { "name": "isr_decision_acquire", "description": "Acquire exclusive decision epoch lease for host-directed mode.", "inputSchema": { "type": "object", "properties": { "holder": { "type": "string" } }, "required": ["holder"] } },
         { "name": "isr_decision_submit", "description": "Submit a host-directed turn under an active decision lease.", "inputSchema": { "type": "object", "properties": { "holder": { "type": "string" }, "expected_epoch": { "type": "integer" }, "user_text": { "type": "string" }, "reply": { "type": "string" } }, "required": ["holder", "expected_epoch", "user_text", "reply"] } },
+        { "name": "isr_do", "description": "Execute a natural-language utterance through the Tier-0 Reflex Engine.", "inputSchema": { "type": "object", "properties": { "utterance": { "type": "string" } }, "required": ["utterance"] } },
         { "name": "isr_feedback_record", "description": "Record human label, edit, or blind A/B vote onto the Tape.", "inputSchema": { "type": "object", "properties": { "turn_id": { "type": "string" }, "decision": { "type": "string" }, "edited_text": { "type": "string" }, "blind_pair_choice": { "type": "string" } }, "required": ["turn_id", "decision"] } },
-        { "name": "isr_health_get", "description": "Inspect ISR runtime health, Tape head seq, and floor state.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_health_get", "description": "Inspect ISR runtime health, Tape head seq, theme, and floor state.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_interrupt", "description": "Yield/cancel active speech generation immediately.", "inputSchema": { "type": "object", "properties": { "reason": { "type": "string" } } } },
+        { "name": "isr_memory_list", "description": "List all memory facts and lessons with their promotion states.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_memory_promote", "description": "Promote a shadow/proposed memory fact or lesson into active prompts.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "isr_memory_propose", "description": "Propose a memory fact (enters as shadow state).", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "turn_id": { "type": "string" } }, "required": ["text"] } },
+        { "name": "isr_memory_quarantine", "description": "Quarantine a memory fact or lesson so it is excluded from prompts.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "isr_memory_search", "description": "Search promoted user facts.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "isr_notify", "description": "Offer proactive notification through the Initiative Gate.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "level": { "type": "string" }, "allow_page": { "type": "boolean" } }, "required": ["title"] } },
-        { "name": "isr_private_mode", "description": "Toggle private consent scope on the Tape.", "inputSchema": { "type": "object", "properties": { "enabled": { "type": "boolean" } }, "required": ["enabled"] } },
+        { "name": "isr_private_mode", "description": "Toggle zero-leak Private Mode on the Tape.", "inputSchema": { "type": "object", "properties": { "enabled": { "type": "boolean" } }, "required": ["enabled"] } },
         { "name": "isr_say", "description": "Speak concise text through XSR and record on the Tape.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "priority": { "type": "string" } }, "required": ["text"] } },
         { "name": "isr_state_get", "description": "Read the live World State tree.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_state_put", "description": "Push a typed value into World State and Tape known lane.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "value": {}, "priority": { "type": "string" }, "ttl_ms": { "type": "integer" } }, "required": ["path", "value"] } },
         { "name": "isr_tape_query", "description": "Query raw 6-lane Tape events by seq, lane, or turn_id.", "inputSchema": { "type": "object", "properties": { "after_seq": { "type": "integer" }, "lane": { "type": "string" }, "turn_id": { "type": "string" }, "limit": { "type": "integer" } } } },
+        { "name": "isr_theme_get", "description": "Inspect active OKLCH solved theme, contrast ratios, and CSS variables.", "inputSchema": { "type": "object", "properties": {} } },
+        { "name": "isr_theme_set", "description": "Switch light/dark mode, apply a preset, or semantically tweak OKLCH theme.", "inputSchema": { "type": "object", "properties": { "mode": { "type": "string" }, "preset": { "type": "string" }, "warmth_delta": { "type": "number" }, "bg_l_delta": { "type": "number" }, "contrast_delta": { "type": "number" }, "chroma_delta": { "type": "number" }, "dim_boost": { "type": "boolean" }, "cvd": { "type": "string" } } } },
         { "name": "isr_tools_list", "description": "List all registered built-in and MCP tools with Voice Cards.", "inputSchema": { "type": "object", "properties": {} } },
-        { "name": "isr_turn_get", "description": "Project a single TurnView by turn_id.", "inputSchema": { "type": "object", "properties": { "turn_id": { "type": "string" } }, "required": ["turn_id"] } }
+        { "name": "isr_turn_get", "description": "Project a single TurnView by turn_id.", "inputSchema": { "type": "object", "properties": { "turn_id": { "type": "string" } }, "required": ["turn_id"] } },
+        { "name": "isr_undo", "description": "Undo the most recent reversible state/UI action (or specific token).", "inputSchema": { "type": "object", "properties": { "token": { "type": "string" } } } }
     ])
 }
 
@@ -666,7 +905,8 @@ fn outward_resource_definitions() -> Value {
         { "uri": "isr://health", "name": "ISR Runtime Health", "mimeType": "application/json" },
         { "uri": "isr://persona", "name": "Active Persona", "mimeType": "application/json" },
         { "uri": "isr://state", "name": "Live World State Tree", "mimeType": "application/json" },
-        { "uri": "isr://tape/tail", "name": "Recent 6-Lane Tape Events", "mimeType": "application/json" }
+        { "uri": "isr://tape/tail", "name": "Recent 6-Lane Tape Events", "mimeType": "application/json" },
+        { "uri": "isr://theme", "name": "Active OKLCH Solved Theme & CSS Variables", "mimeType": "application/json" }
     ])
 }
 
@@ -677,7 +917,21 @@ mod tests {
     use isr_core::PersonaConfig;
 
     #[test]
-    fn mcp_server_supports_2026_discover_tools_state_and_tape_queries() {
+    fn loopback_origin_and_host_validation_blocks_external_origins() {
+        assert!(is_allowed_loopback_origin("http://127.0.0.1:4173"));
+        assert!(is_allowed_loopback_origin("http://localhost:5173"));
+        assert!(is_allowed_loopback_origin("http://[::1]:18910"));
+        assert!(!is_allowed_loopback_origin("https://evil.example.com"));
+        assert!(!is_allowed_loopback_origin("http://127.0.0.1.evil.com"));
+        assert!(!is_allowed_loopback_origin("null"));
+
+        assert!(is_allowed_loopback_host("127.0.0.1:18910"));
+        assert!(is_allowed_loopback_host("localhost:18910"));
+        assert!(!is_allowed_loopback_host("attacker.rebind.io:18910"));
+    }
+
+    #[test]
+    fn mcp_server_supports_2026_discover_theme_undo_and_prompts_get() {
         let dir = std::env::temp_dir().join(format!("isr-mcp-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let mut cfg = LayeredConfig::default();
@@ -699,27 +953,43 @@ mod tests {
         }));
         assert_eq!(put["result"]["isError"], false);
 
-        let say = srv.handle_jsonrpc(&json!({
+        let theme = srv.handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": { "name": "isr_say", "arguments": { "text": "417 of 600 done." } }
+            "params": { "name": "isr_theme_set", "arguments": { "mode": "light" } }
         }));
-        assert_eq!(
-            say["result"]["structuredContent"]["spoken_text"],
-            "417 of 600 done."
-        );
+        assert_eq!(theme["result"]["isError"], false);
 
-        let res = srv.handle_jsonrpc(&json!({
+        let get_theme = srv.handle_jsonrpc(&json!({
             "jsonrpc": "2.0",
             "id": 4,
-            "method": "resources/read",
-            "params": { "uri": "isr://state" }
+            "method": "tools/call",
+            "params": { "name": "isr_theme_get", "arguments": {} }
         }));
-        assert!(res["result"]["contents"][0]["text"]
+        assert_eq!(
+            get_theme["result"]["structuredContent"]["solved"]["resolved_polarity"],
+            "light"
+        );
+
+        let undo = srv.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": { "name": "isr_undo", "arguments": {} }
+        }));
+        assert_eq!(undo["result"]["isError"], false);
+
+        let prompt = srv.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "prompts/get",
+            "params": { "name": "isr/voice-brain" }
+        }));
+        assert!(prompt["result"]["messages"][0]["content"]["text"]
             .as_str()
             .unwrap_or("")
-            .contains("417/600"));
+            .contains("Plain spoken English"));
 
         drop(srv);
         drop(rt);

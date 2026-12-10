@@ -18,6 +18,7 @@
     "pins.toml": "@neverhuman/isr-speech",
     "tsconfig.base.json": "@neverhuman/isr-ci",
     "crates/isr-core/": "@neverhuman/isr-core",
+    "crates/isr-theme/": "@neverhuman/isr-core",
     "crates/isr-config/": "@neverhuman/isr-core",
     "crates/isr-tape/": "@neverhuman/isr-storage",
     "crates/isr-audio/": "@neverhuman/isr-speech",

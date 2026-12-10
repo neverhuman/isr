@@ -1,7 +1,7 @@
 schema_version = 1
 
 [purity]
-pure_crates = ["crates/isr-core"]
+pure_crates = ["crates/isr-core", "crates/isr-theme"]
 forbidden_imports = ["std::fs", "std::env", "std::net", "std::process", "rusqlite", "reqwest"]
 
 [database]

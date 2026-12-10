@@ -12,6 +12,7 @@ isr-core.workspace = true
 isr-tape.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+uuid.workspace = true
 
 [lints]
 workspace = true

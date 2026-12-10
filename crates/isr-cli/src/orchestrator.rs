@@ -20,7 +20,7 @@ use isr_llm::{
     build_fast_messages, format_interrupted_assistant, FastLlmClient, MemoryStore, StreamDelta,
 };
 use isr_mcp::McpClientHub;
-use isr_runtime::RuntimeHandle;
+use isr_runtime::{LiveVoiceCommand, RuntimeHandle};
 use isr_teacher::{
     export_mlx_datasets, DatasetStore, TeacherClient, TeacherWorker, TeacherWorkerEvent,
 };
@@ -38,6 +38,7 @@ use crate::tui::app::{AppState, DisplayTurn};
 use crate::ws_bridge::{WsBridge, WsCommand};
 
 type EscalationSlot = (String, u64, mpsc::Receiver<Result<String, String>>);
+type PendingMcpResult = (String, String, u64, Result<serde_json::Value, String>, f64);
 
 struct ActiveTurn {
     turn_id: String,
@@ -87,7 +88,11 @@ pub struct VoiceOrchestrator {
     interrupt_log: Option<InterruptLogger>,
     ws_bridge: Option<WsBridge>,
     runtime: Option<RuntimeHandle>,
+    voice_rx: Option<tokio::sync::broadcast::Receiver<LiveVoiceCommand>>,
     mcp_hub: McpClientHub,
+    pending_mcp_tx: tokio::sync::mpsc::UnboundedSender<PendingMcpResult>,
+    pending_mcp_rx: tokio::sync::mpsc::UnboundedReceiver<PendingMcpResult>,
+    last_hub_sync: Instant,
     private_mode: bool,
     last_dropped_chunks: u64,
 }
@@ -240,16 +245,41 @@ impl VoiceOrchestrator {
             }
         };
 
-        let mut layered_cfg = isr_config::LayeredConfig::default();
+        let mut layered_cfg = if std::path::Path::new("isr.toml").is_file() {
+            isr_config::LayeredConfig::load_file(std::path::Path::new("isr.toml"))
+                .unwrap_or_default()
+        } else {
+            isr_config::LayeredConfig::default()
+        };
         layered_cfg.paths.data_dir = cfg.data_dir.display().to_string();
+        let persona = std::fs::read_to_string("personas/jarvis.toml")
+            .ok()
+            .and_then(|raw| toml::from_str::<PersonaConfig>(&raw).ok())
+            .unwrap_or_default();
+
         let mcp_hub = McpClientHub::new();
-        let runtime = match RuntimeHandle::start(layered_cfg, PersonaConfig::default()) {
+        let configured_servers = layered_cfg.mcp.server.clone();
+        let mut voice_rx = None;
+        let runtime = match RuntimeHandle::start(layered_cfg, persona) {
             Ok(rt) => {
+                voice_rx = Some(rt.subscribe_voice());
                 if let Ok(cwd) = std::env::current_dir() {
-                    let attached = mcp_hub.attach_builtin_ts_servers(&cwd, &rt);
+                    let mut attached = mcp_hub.attach_builtin_ts_servers(&cwd, &rt);
+                    attached.extend(mcp_hub.attach_configured_servers(&configured_servers, &rt));
                     if !attached.is_empty() {
                         let _ = mcp_hub.refresh_world_state(&rt);
                     }
+                    app.connected_mcp_servers = attached;
+                }
+                if let Ok(solved) = rt.solved_theme() {
+                    app.apply_solved_theme(solved);
+                }
+                if let Ok(h) = rt.health() {
+                    app.total_tools = h.registered_tools;
+                    app.tape_head_seq = h.tape_head_seq;
+                    app.state_rev = h.state_rev;
+                    app.private_mode = h.private_mode;
+                    app.safety_read_only = h.safety_read_only;
                 }
                 // Expose live MCP HTTP + SSE Tape endpoint on 127.0.0.1:18910 so ISR Studio
                 // shows live voice turns immediately (best-effort if isrd already bound).
@@ -264,6 +294,7 @@ impl VoiceOrchestrator {
                 None
             }
         };
+        let (pending_mcp_tx, pending_mcp_rx) = tokio::sync::mpsc::unbounded_channel();
 
         let orch = Self {
             cfg,
@@ -295,7 +326,11 @@ impl VoiceOrchestrator {
             interrupt_log,
             ws_bridge,
             runtime,
+            voice_rx,
             mcp_hub,
+            pending_mcp_tx,
+            pending_mcp_rx,
+            last_hub_sync: Instant::now(),
             private_mode: false,
             last_dropped_chunks: 0,
         };
@@ -326,17 +361,165 @@ impl VoiceOrchestrator {
 
     pub fn toggle_private_mode(&mut self, app: &mut AppState) {
         self.private_mode = !self.private_mode;
+        app.private_mode = self.private_mode;
         if let Some(rt) = &self.runtime {
             let _ = rt.set_private_mode(self.private_mode, "tui_key");
         }
         app.status_toast = Some(
             if self.private_mode {
-                "Private mode ON (excluded from critics & Forge)"
+                "Private mode ON (zero-leak Tape; excluded from critics & Forge)"
             } else {
                 "Private mode OFF (normal Tape capture)"
             }
             .into(),
         );
+    }
+
+    pub fn undo_last(&mut self, app: &mut AppState) {
+        if let Some(rt) = &self.runtime {
+            match rt.undo_last("tui_key") {
+                Ok(rec) => {
+                    if let Some(card) = rec.ui_card {
+                        app.push_action_card(card);
+                    }
+                    if let Ok(solved) = rt.solved_theme() {
+                        app.apply_solved_theme(solved);
+                    }
+                    app.status_toast = Some(rec.spoken_summary);
+                }
+                Err(e) => {
+                    app.status_toast = Some(format!("Undo: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn redo_last(&mut self, app: &mut AppState) {
+        if let Some(rt) = &self.runtime {
+            match rt.redo_last("tui_key") {
+                Ok(rec) => {
+                    if let Ok(solved) = rt.solved_theme() {
+                        app.apply_solved_theme(solved);
+                    }
+                    app.status_toast = Some(rec.spoken_summary);
+                }
+                Err(e) => {
+                    app.status_toast = Some(format!("Redo: {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn toggle_light_dark(&mut self, app: &mut AppState) {
+        let next_mode = if app.solved_theme.resolved_polarity == isr_theme::ResolvedPolarity::Dark {
+            "light"
+        } else {
+            "dark"
+        };
+        self.apply_theme_mode(next_mode, app);
+    }
+
+    pub fn apply_theme_mode(&mut self, mode: &str, app: &mut AppState) {
+        if let Some(rt) = &self.runtime {
+            match rt.execute_action(
+                "ui.mode",
+                serde_json::json!({ "mode": mode }),
+                "tui_key",
+                Some(1),
+                true,
+                None,
+            ) {
+                Ok(rec) => {
+                    if let Some(card) = rec.ui_card {
+                        app.push_action_card(card);
+                    }
+                    if let Ok(solved) = rt.solved_theme() {
+                        app.apply_solved_theme(solved);
+                    }
+                    app.status_toast = Some(rec.spoken_summary);
+                }
+                Err(e) => app.status_toast = Some(format!("Theme error: {e}")),
+            }
+        } else if let Ok(pol) = isr_theme::Polarity::parse(mode) {
+            let solved = app.theme.solve(Some(pol));
+            app.apply_solved_theme(solved);
+            app.status_toast = Some(format!("Mode: {mode}"));
+        }
+    }
+
+    pub fn apply_theme_preset(&mut self, preset: &str, app: &mut AppState) {
+        if let Some(rt) = &self.runtime {
+            match rt.execute_action(
+                "ui.theme.preset",
+                serde_json::json!({ "preset": preset }),
+                "tui_key",
+                Some(1),
+                true,
+                None,
+            ) {
+                Ok(rec) => {
+                    if let Some(card) = rec.ui_card {
+                        app.push_action_card(card);
+                    }
+                    if let Ok(solved) = rt.solved_theme() {
+                        app.apply_solved_theme(solved);
+                    }
+                    app.status_toast = Some(rec.spoken_summary);
+                }
+                Err(e) => app.status_toast = Some(format!("Theme error: {e}")),
+            }
+        } else if let Ok(tk) = crate::tui::theme::ThemeKind::parse(preset) {
+            app.apply_solved_theme(tk.solve(None));
+            app.status_toast = Some(format!("Theme: {}", tk.name()));
+        }
+    }
+
+    pub fn resolve_first_approval(&mut self, approve: bool, app: &mut AppState) {
+        let Some(first) = app.pending_approvals.first().cloned() else {
+            return;
+        };
+        let mut to_speak: Option<String> = None;
+        if let Some(rt) = &self.runtime {
+            match rt.resolve_approval(&first.id, approve, "tui_2ch") {
+                Ok(rec) => {
+                    if let Some(card) = rec.ui_card {
+                        app.push_action_card(card);
+                    }
+                    app.status_toast = Some(rec.spoken_summary.clone());
+                    if !rec.spoken_summary.is_empty() {
+                        to_speak = Some(rec.spoken_summary);
+                    }
+                }
+                Err(e) => app.status_toast = Some(format!("Approval error: {e}")),
+            }
+            if let Ok(list) = rt.list_pending_approvals() {
+                app.pending_approvals = list;
+            }
+        }
+        if let Some(text) = to_speak {
+            self.speak_direct(&text, app);
+        }
+    }
+
+    fn speak_direct(&mut self, text: &str, app: &mut AppState) {
+        let clean = text.trim();
+        if clean.is_empty() {
+            return;
+        }
+        let gen = self.sink.begin_turn();
+        if let Some(tts) = &self.tts {
+            tts.start_turn(
+                format!("direct_{gen}"),
+                gen,
+                self.cfg.speaker_id,
+                self.cfg.tts_speed,
+                self.schedule.clone(),
+                self.cfg.trim_leading_silence,
+            );
+            tts.push_text(gen, clean.to_owned());
+            tts.finish_segment(gen);
+        }
+        app.state = TurnState::Speaking;
     }
 
     pub fn set_selected_turn_override(&mut self, train_worthy: bool, app: &mut AppState) {
@@ -534,8 +717,9 @@ impl VoiceOrchestrator {
 
     /// Non-blocking single tick called at ~50–60 Hz from the TUI event loop.
     pub fn tick(&mut self, app: &mut AppState) {
-        // 0. Poll live inbound WebSocket pipe commands (--ws-bridge)
+        // 0. Poll live inbound WebSocket pipe commands (--ws-bridge) & RuntimeHub live voice bridge
         self.poll_ws_bridge(app);
+        self.poll_runtime_hub(app);
 
         // 1. Poll audio capture + barge-in + JSR streaming ASR
         self.poll_audio_and_asr(app);
@@ -1032,6 +1216,148 @@ impl VoiceOrchestrator {
         }
     }
 
+    fn poll_runtime_hub(&mut self, app: &mut AppState) {
+        // 1. Drain LiveVoiceCommand bus (from Studio, MCP isr_say/isr_interrupt, timers, watches)
+        let mut cmds = Vec::new();
+        if let Some(rx) = &mut self.voice_rx {
+            while let Ok(cmd) = rx.try_recv() {
+                cmds.push(cmd);
+            }
+        }
+        for cmd in cmds {
+            match cmd {
+                LiveVoiceCommand::Speak { text, .. } => {
+                    app.status_toast = Some(format!("Hub: {text}"));
+                    self.speak_direct(&text, app);
+                }
+                LiveVoiceCommand::Interrupt { .. } => {
+                    self.trigger_manual_interrupt(app);
+                }
+                LiveVoiceCommand::ThemeSync { solved } => {
+                    app.apply_solved_theme(solved);
+                }
+                LiveVoiceCommand::LayoutSync { layout } => {
+                    app.zen_mode = layout == "zen";
+                    app.show_inspector = layout != "zen";
+                }
+                LiveVoiceCommand::MuteSync { muted } => {
+                    self.capture.set_muted(muted);
+                    app.muted = muted;
+                }
+                LiveVoiceCommand::BargeInSync { enabled } => {
+                    let mode = if enabled {
+                        BargeInMode::Auto
+                    } else {
+                        BargeInMode::PushToTalk
+                    };
+                    self.barge_in.set_mode(mode);
+                    app.barge_in_mode = mode;
+                }
+                LiveVoiceCommand::VoiceSpeedSync { speed } => {
+                    self.cfg.tts_speed = speed;
+                    app.tts_speed = speed;
+                }
+                LiveVoiceCommand::VoiceSpeakerSync { speaker } => {
+                    self.cfg.speaker_id = speaker;
+                    app.speaker_id = speaker;
+                }
+                LiveVoiceCommand::PrivateModeSync { enabled } => {
+                    self.private_mode = enabled;
+                    app.private_mode = enabled;
+                }
+                LiveVoiceCommand::ReadOnlySync { enabled } => {
+                    app.safety_read_only = enabled;
+                }
+            }
+        }
+
+        // 2. Drain non-blocking async MCP tool call completions
+        while let Ok((turn_id, tool_name, gen, res, elapsed_ms)) = self.pending_mcp_rx.try_recv() {
+            let (ok, preview, spoken_summary) = match res {
+                Ok(val) => {
+                    let is_err = val
+                        .get("isError")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    let spoken = format_mcp_tool_speech(&tool_name, !is_err, &val);
+                    (!is_err, val.to_string(), spoken)
+                }
+                Err(err) => {
+                    let spoken = format_mcp_tool_speech(
+                        &tool_name,
+                        false,
+                        &serde_json::json!({ "error": err }),
+                    );
+                    (false, err, spoken)
+                }
+            };
+            if !spoken_summary.is_empty() {
+                if let Some(dt) = app.turns.iter_mut().rev().find(|t| t.turn_id == turn_id) {
+                    if !dt.assistant_spoken.is_empty() {
+                        dt.assistant_spoken.push(' ');
+                    }
+                    dt.assistant_spoken.push_str(&spoken_summary);
+                }
+                if let Some(tts) = &self.tts {
+                    tts.push_text(gen, format!(" {spoken_summary}"));
+                }
+            }
+            if let Some(rt) = &self.runtime {
+                if let Ok(blob) = rt.tape().put_blob(preview.as_bytes()) {
+                    let _ = rt.tape().append(
+                        self.session_id.clone(),
+                        self.session_id.clone(),
+                        Some(turn_id),
+                        gen,
+                        "live-mcp-tool",
+                        "isr-mcp",
+                        TapePayload::ToolResult {
+                            call_id: format!("call_{}", Uuid::new_v4().simple()),
+                            operation_id: tool_name,
+                            ok,
+                            outcome_unknown: false,
+                            result_blob_sha256: blob,
+                            preview: preview.chars().take(240).collect(),
+                            latency_ms: elapsed_ms,
+                            state_writes: vec![],
+                        },
+                    );
+                }
+            }
+        }
+
+        // 3. Periodic 500 ms Hub sync: fire due timers & refresh Inspector State/Approvals
+        if self.last_hub_sync.elapsed() >= std::time::Duration::from_millis(500) {
+            self.last_hub_sync = Instant::now();
+            if let Some(rt) = &self.runtime {
+                let _ = rt.tick_timers();
+                if let Ok(h) = rt.health() {
+                    app.tape_head_seq = h.tape_head_seq;
+                    app.state_rev = h.state_rev;
+                    app.total_tools = h.registered_tools;
+                    app.private_mode = h.private_mode;
+                    app.safety_read_only = h.safety_read_only;
+                }
+                if let Ok(apprs) = rt.list_pending_approvals() {
+                    app.pending_approvals = apprs;
+                }
+                if let Ok(serde_json::Value::Object(map)) = rt.get_state_map() {
+                    app.state_snapshot_lines = map
+                        .into_iter()
+                        .take(32)
+                        .map(|(k, v)| {
+                            let s = match v {
+                                serde_json::Value::String(st) => st,
+                                other => other.to_string(),
+                            };
+                            (k, s.chars().take(60).collect())
+                        })
+                        .collect();
+                }
+            }
+        }
+    }
+
     fn start_fast_turn(
         &mut self,
         turn_id: String,
@@ -1042,21 +1368,97 @@ impl VoiceOrchestrator {
         app.last_error = None;
         app.state = TurnState::Thinking;
 
-        let mem_facts = self.memory.retrieve(&user_text, 6);
-        let mut combined_context = mem_facts.clone();
-        let mut state_preview = String::new();
+        // Tier-0 <100us Reflex Fast-Path: instant theme, undo, privacy, safety, timer, calc, health!
         if let Some(rt) = &self.runtime {
-            if let Ok(state_map) = rt.get_state_map() {
-                let s = state_map.to_string();
-                if s != "{}" {
-                    state_preview = s.chars().take(360).collect();
-                    combined_context.push(format!("Live system state: {state_preview}"));
+            if let Ok(Some(receipt)) = rt.try_reflex(
+                &user_text,
+                if asr_live_ms > 0.0 {
+                    "user_voice"
+                } else {
+                    "user_typed"
+                },
+                None,
+                Some(&turn_id),
+            ) {
+                if let Some(card) = receipt.ui_card {
+                    app.push_action_card(card);
                 }
+                if let Ok(solved) = rt.solved_theme() {
+                    app.apply_solved_theme(solved);
+                }
+                let spoken = receipt.spoken_summary.clone();
+                app.turns.push(DisplayTurn {
+                    turn_id: turn_id.clone(),
+                    user_live: user_text.clone(),
+                    user_text: user_text.clone(),
+                    user_refined: false,
+                    assistant_spoken: spoken.clone(),
+                    assistant_unspoken: String::new(),
+                    was_interrupted: false,
+                    interrupted_at_ms: None,
+                    latencies: LatencyStats {
+                        asr_live_ms,
+                        e2e_speech_to_audio_ms: asr_live_ms + 1.0,
+                        ..Default::default()
+                    },
+                    teacher_review: None,
+                    human_override: None,
+                    tool_badge: Some(format!("reflex:{}", receipt.tool_name)),
+                });
+                app.dataset_turns += 1;
+                if !spoken.is_empty() {
+                    app.status_toast = Some(spoken.clone());
+                    self.speak_direct(&spoken, app);
+                } else {
+                    app.state = TurnState::Listening;
+                }
+                return;
             }
         }
-        self.history
-            .push(ChatMessage::new(ChatRole::User, user_text.clone()));
-        let prompt_messages = build_fast_messages(&self.history, &combined_context, 12);
+
+        // Single shared KV-cache-stable 8-slot PromptCompiler (eliminates split-brain!)
+        let mem_facts = self.memory.retrieve(&user_text, 6);
+        let mut state_preview = String::new();
+        let mut catalog_sha = "live".to_owned();
+        let mut digest_sha = String::new();
+        let mut prompt_format_id = "isr-pc-v2:route_tag".to_owned();
+        let prompt_messages = if let Some(rt) = &self.runtime {
+            rt.push_history("", "");
+            match rt.compile_turn_prompt(&user_text, &[], isr_mind::CodecKind::RouteTag) {
+                Ok((compiled, cat_sha, digest)) => {
+                    state_preview = digest.volatile_delta.clone();
+                    catalog_sha = cat_sha;
+                    digest_sha = digest.digest_sha256.clone();
+                    prompt_format_id = compiled.prompt_format_id;
+                    let _ = rt.tape().append(
+                        self.session_id.clone(),
+                        self.session_id.clone(),
+                        Some(turn_id.clone()),
+                        self.sink.current_gen(),
+                        "state-digest",
+                        "isr-state",
+                        TapePayload::StateDigest {
+                            state_rev: digest.state_rev,
+                            digest_sha256: digest.digest_sha256,
+                            shown_paths: digest.included_paths,
+                            omitted_count: 0,
+                        },
+                    );
+                    compiled.messages
+                }
+                Err(_) => {
+                    let mem_facts = self.memory.retrieve(&user_text, 6);
+                    self.history
+                        .push(ChatMessage::new(ChatRole::User, user_text.clone()));
+                    build_fast_messages(&self.history, &mem_facts, 12)
+                }
+            }
+        } else {
+            let mem_facts = self.memory.retrieve(&user_text, 6);
+            self.history
+                .push(ChatMessage::new(ChatRole::User, user_text.clone()));
+            build_fast_messages(&self.history, &mem_facts, 12)
+        };
 
         let gen = self.sink.begin_turn();
         if let Some(rt) = &self.runtime {
@@ -1106,10 +1508,14 @@ impl VoiceOrchestrator {
                             role: "reflex".into(),
                             model_id: self.fast_llm.model_name().to_owned(),
                             adapter_gen: None,
-                            prompt_format_id: "isr-pc-v2:route_tag".into(),
+                            prompt_format_id,
                             prompt_blob_sha256: prompt_blob,
-                            catalog_sha256: "live".into(),
-                            digest_sha256: isr_core::sha256_hex(state_preview.as_bytes()),
+                            catalog_sha256: catalog_sha,
+                            digest_sha256: if digest_sha.is_empty() {
+                                isr_core::sha256_hex(state_preview.as_bytes())
+                            } else {
+                                digest_sha
+                            },
                             state_digest_preview: state_preview,
                             evidence_level: InputEvidenceLevel::IsrRequestExact,
                             observed_through_seq: observed,
@@ -1300,68 +1706,56 @@ impl VoiceOrchestrator {
                             "deep think".to_owned()
                         }
                         other if other.contains('.') => {
-                            // Live inward MCP tool call (e.g. fleet.get_run_status, dev.git_status_diff).
-                            let call_id = format!("call_{}", Uuid::new_v4().simple());
                             let normalized_args = normalize_mcp_tool_args(other, &tool.arguments);
-                            let t0 = Instant::now();
-                            let res = self.mcp_hub.call_namespaced(other, normalized_args.clone());
-                            let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                            let (ok, preview, spoken_summary) = match res {
-                                Ok(val) => {
-                                    let is_err = val
-                                        .get("isError")
-                                        .and_then(|v| v.as_bool())
-                                        .unwrap_or(false);
-                                    let spoken = format_mcp_tool_speech(other, !is_err, &val);
-                                    (!is_err, val.to_string(), spoken)
-                                }
-                                Err(err) => {
-                                    let spoken = format_mcp_tool_speech(
-                                        other,
-                                        false,
-                                        &serde_json::json!({ "error": err }),
-                                    );
-                                    (false, err, spoken)
-                                }
-                            };
-                            if !spoken_summary.is_empty() {
-                                let sep = if act.full_response.is_empty() {
-                                    ""
-                                } else {
-                                    " "
-                                };
-                                let addition = format!("{sep}{spoken_summary}");
-                                act.full_response.push_str(&addition);
-                                act.alignment.record_text_push(addition.len());
-                                if let Some(tts) = &self.tts {
-                                    tts.push_text(act.gen, addition.clone());
-                                }
-                                if let Some(dt) = app.turns.last_mut() {
-                                    if dt.turn_id == act.turn_id {
-                                        dt.assistant_spoken.push_str(&addition);
-                                    }
-                                }
-                            }
+                            // Built-in v1.0 ActionGateway tools execute instantaneously with Policy Gate & Undo!
                             if let Some(rt) = &self.runtime {
-                                let _ = rt.tape().append(
-                                    self.session_id.clone(),
-                                    self.session_id.clone(),
-                                    Some(act.turn_id.clone()),
-                                    act.gen,
-                                    "live-mcp-tool",
-                                    "isr-mcp",
-                                    TapePayload::ToolCall {
-                                        call_id: call_id.clone(),
-                                        operation_id: call_id.clone(),
-                                        tool_name: other.to_owned(),
-                                        args: normalized_args,
-                                        codec: "route_tag".into(),
-                                        card_sha256: "mcp".into(),
-                                        tainted: false,
-                                        cited_utterance_seq: None,
-                                    },
-                                );
-                                if let Ok(blob) = rt.tape().put_blob(preview.as_bytes()) {
+                                if rt.list_tools().ok().is_some_and(|ts| {
+                                    ts.iter().any(|t| t.name == other && t.server == "builtin")
+                                }) {
+                                    match rt.execute_action(
+                                        other,
+                                        normalized_args,
+                                        "fast_router",
+                                        Some(rt.tape().head_seq().unwrap_or(1).max(1)),
+                                        false,
+                                        Some(&act.turn_id),
+                                    ) {
+                                        Ok(rec) => {
+                                            if let Some(card) = rec.ui_card {
+                                                app.push_action_card(card);
+                                            }
+                                            if let Ok(solved) = rt.solved_theme() {
+                                                app.apply_solved_theme(solved);
+                                            }
+                                            if !rec.spoken_summary.is_empty() {
+                                                let sep = if act.full_response.is_empty() {
+                                                    ""
+                                                } else {
+                                                    " "
+                                                };
+                                                let addition =
+                                                    format!("{sep}{}", rec.spoken_summary);
+                                                act.full_response.push_str(&addition);
+                                                act.alignment.record_text_push(addition.len());
+                                                if let Some(tts) = &self.tts {
+                                                    tts.push_text(act.gen, addition.clone());
+                                                }
+                                                if let Some(dt) = app.turns.last_mut() {
+                                                    if dt.turn_id == act.turn_id {
+                                                        dt.assistant_spoken.push_str(&addition);
+                                                    }
+                                                }
+                                            }
+                                            format!("act:{other}")
+                                        }
+                                        Err(e) => {
+                                            app.status_toast = Some(format!("Action error: {e}"));
+                                            format!("err:{other}")
+                                        }
+                                    }
+                                } else {
+                                    // Non-blocking async MCP call with 4s timeout (never stalls 50Hz audio/TUI!)
+                                    let call_id = format!("call_{}", Uuid::new_v4().simple());
                                     let _ = rt.tape().append(
                                         self.session_id.clone(),
                                         self.session_id.clone(),
@@ -1369,20 +1763,41 @@ impl VoiceOrchestrator {
                                         act.gen,
                                         "live-mcp-tool",
                                         "isr-mcp",
-                                        TapePayload::ToolResult {
-                                            call_id,
-                                            operation_id: other.to_owned(),
-                                            ok,
-                                            outcome_unknown: false,
-                                            result_blob_sha256: blob,
-                                            preview: preview.chars().take(240).collect(),
-                                            latency_ms: elapsed_ms,
-                                            state_writes: vec![],
+                                        TapePayload::ToolCall {
+                                            call_id: call_id.clone(),
+                                            operation_id: call_id,
+                                            tool_name: other.to_owned(),
+                                            args: normalized_args.clone(),
+                                            codec: "route_tag".into(),
+                                            card_sha256: "mcp".into(),
+                                            tainted: false,
+                                            cited_utterance_seq: Some(
+                                                rt.tape().head_seq().unwrap_or(1).max(1),
+                                            ),
                                         },
                                     );
+                                    let hub = self.mcp_hub.clone();
+                                    let tx = self.pending_mcp_tx.clone();
+                                    let tid = act.turn_id.clone();
+                                    let gen_id = act.gen;
+                                    let tname = other.to_owned();
+                                    tokio::spawn(async move {
+                                        let t0 = Instant::now();
+                                        let res = hub
+                                            .call_namespaced_async(
+                                                tname.clone(),
+                                                normalized_args,
+                                                4000,
+                                            )
+                                            .await;
+                                        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+                                        let _ = tx.send((tid, tname, gen_id, res, ms));
+                                    });
+                                    format!("mcp:{other}")
                                 }
+                            } else {
+                                format!("mcp:{other}")
                             }
-                            format!("mcp:{other}")
                         }
                         other => other.to_owned(),
                     };

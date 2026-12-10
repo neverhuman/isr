@@ -1,0 +1,18 @@
+schema = "isr.toolcard/v1"
+tool = "ui.mode"
+speakable = "switch light, dark, or auto mode"
+latency_class = "instant"
+side_effect = "write_reversible"
+confirm = "none"
+interruptible = true
+filler = []
+state_writes = ["ui/theme/mode", "ui/theme/preset", "ui/theme/seed"]
+enabled_when = "always"
+
+[[examples]]
+user = "switch to light mode"
+args = { mode = "light" }
+
+[[examples]]
+user = "dark mode"
+args = { mode = "dark" }

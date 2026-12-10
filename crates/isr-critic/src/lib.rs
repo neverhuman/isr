@@ -7,11 +7,93 @@
 //! - Consensus admission (`auto_admitted | clean (CCR) | needs_review`) & Cohen's κ calibration.
 
 use std::collections::HashMap;
+use std::path::Path;
 
 use isr_core::{
     AdmissionDecision, AggregateVerdict, AutoMetrics, PairwiseJudgment, PersonaConfig,
     SpeakabilityCheck, TurnOutcome, TurnView,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RubricThresholds {
+    pub tau_margin: f32,
+    pub tau_agreement: f32,
+    pub kappa_min: f32,
+    pub swap_consistency_min: f32,
+    pub max_round_trip_wer: f32,
+}
+
+impl Default for RubricThresholds {
+    fn default() -> Self {
+        Self {
+            tau_margin: 0.6,
+            tau_agreement: 0.8,
+            kappa_min: 0.6,
+            swap_consistency_min: 0.9,
+            max_round_trip_wer: 0.15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RubricConfig {
+    pub id: String,
+    pub version: String,
+    #[serde(default)]
+    pub thresholds: RubricThresholds,
+}
+
+impl Default for RubricConfig {
+    fn default() -> Self {
+        Self {
+            id: "default".to_owned(),
+            version: "1.0.0".to_owned(),
+            thresholds: RubricThresholds::default(),
+        }
+    }
+}
+
+impl RubricConfig {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = std::fs::read_to_string(path)
+            .map_err(|e| format!("read rubric {}: {e}", path.display()))?;
+        toml::from_str(&raw).map_err(|e| format!("parse rubric {}: {e}", path.display()))
+    }
+}
+
+/// Compute a bounded closed-loop reward in `[-1.0, 1.0]` and verified flag from Stage [0] signals
+/// and human decisions so every turn emits a structured `LoopOutcome` onto The Tape.
+pub fn compute_loop_reward(signals: &[String], turn: &TurnView) -> (f32, bool) {
+    let mut score = 0.65_f32;
+    let mut hard_defect = false;
+    for sig in signals {
+        match sig.as_str() {
+            "positive_ack" => score += 0.30,
+            "hygiene_leak" | "avoid_phrase" | "tool_trouble" => {
+                score -= 0.55;
+                hard_defect = true;
+            }
+            "repair_marker" | "repeat_rephrase" | "early_barge_in" => {
+                score -= 0.40;
+                hard_defect = true;
+            }
+            "over_long" | "opener_repeat" | "slow" => {
+                score -= 0.20;
+            }
+            _ => {}
+        }
+    }
+    match turn.human_decision.as_deref() {
+        Some("accepted") => score += 0.25,
+        Some("discarded") => {
+            score -= 0.60;
+            hard_defect = true;
+        }
+        _ => {}
+    }
+    (score.clamp(-1.0, 1.0), !hard_defect)
+}
 
 /// Detect free deterministic signals from a `TurnView` and optional following user utterance ("Then").
 pub fn detect_signals(
@@ -527,5 +609,29 @@ mod tests {
 
         let k = cohens_kappa(&["A", "B", "A", "B", "A"], &["A", "B", "A", "B", "A"]);
         assert!((k - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn rubric_loader_and_loop_reward_calibrate_clean_vs_defective_turns() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("repo root")
+            .join("rubrics/default.toml");
+        if path.is_file() {
+            let rub = RubricConfig::load(&path).expect("load rubric");
+            assert_eq!(rub.id, "default");
+            assert!((rub.thresholds.tau_margin - 0.6).abs() < 1e-5);
+        }
+
+        let clean = sample_turn("Done in two seconds.", TurnOutcome::Completed, 20_000);
+        let (r_good, ok_good) = compute_loop_reward(&["positive_ack".into()], &clean);
+        assert!(ok_good);
+        assert!(r_good > 0.8);
+
+        let (r_bad, ok_bad) =
+            compute_loop_reward(&["hygiene_leak".into(), "repair_marker".into()], &clean);
+        assert!(!ok_bad);
+        assert!(r_bad < 0.0);
     }
 }

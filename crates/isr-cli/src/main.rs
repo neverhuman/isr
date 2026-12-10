@@ -31,12 +31,16 @@ fn usage() {
         "isr — full-duplex pure-Rust voice TUI (pinned JSR ASR + Fast Local LLM + XSR TTS + Async Teacher)\n\n\
          Commands:\n  \
            isr tui            [OPTIONS]   Launch interactive full-duplex voice TUI (with live Tape + MCP)\n  \
+           isr do             <TEXT...>   Execute a natural-language command via Tier-0 Reflex & ActionGateway\n  \
+           isr theme          <SUBCMD>    list | explain | set <preset|light|dark|auto>\n  \
+           isr memory         <SUBCMD>    list | promote <ID> | quarantine <ID>\n  \
+           isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | redact --turn ID\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
            isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
            isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
-           isr tool           <SUBCMD>    list | probe (built-in + live TypeScript MCP servers)\n  \
+           isr tool           <SUBCMD>    list | probe | approve <NAME>\n  \
            isr mcp            [--stdio]   Serve MCP 2026-07-28 over stdio or HTTP (127.0.0.1:18910)\n  \
            isr schema-export  [--check]   Export/verify JSON Schemas & TypeScript contracts\n  \
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
@@ -72,7 +76,8 @@ fn usage() {
            --speed F                      Speaking speed multiplier [{MIN_TTS_SPEED:.2}..{MAX_TTS_SPEED:.2}] (default {DEFAULT_TTS_SPEED:.2} or $ISR_SPEED/$XSR_SPEED)\n  \
            --dur-scale F                  Legacy inverse duration scale (1.0 / speed)\n  \
            --no-trim-leading-silence      Disable click-free 20 ms XSR leading-silence trimming\n  \
-           --theme NAME                   obsidian | ember | phosphor | nord\n  \
+           --theme NAME                   obsidian | paper | ember | solar | phosphor | nord | slate-light | oled\n  \
+           --mode POLARITY                dark | light | auto (OKLCH contrast solver)\n  \
            --wav FILE                     Replay 16 kHz WAV instead of live microphone\n  \
            --no-audio                     Headless/visual mode (no mic/speaker I/O)\n  \
            --smoke-render                 Render all themes/states to TestBackend and exit"
@@ -254,9 +259,17 @@ async fn run() -> Result<(), String> {
                 Some(name) => ThemeKind::parse(&name)?,
                 None => ThemeKind::Obsidian,
             };
+            let mode_override = match get_opt("--mode") {
+                Some(m) => Some(isr_theme::Polarity::parse(&m)?),
+                None => None,
+            };
             let smoke_render = has_flag("--smoke-render");
-            tui::run_tui(cfg, theme, smoke_render)
+            tui::run_tui(cfg, theme, mode_override, smoke_render)
         }
+        "do" => run_do_cmd(rest, &cfg.data_dir),
+        "theme" => run_theme_cmd(rest, &cfg.data_dir),
+        "memory" => run_memory_cmd(rest, &cfg.data_dir),
+        "persona" => run_persona_cmd(rest),
         "doctor" => doctor::run_doctor(&cfg).await,
         "verify-pins" => {
             let pins_path = PathBuf::from(get_opt("--pins").unwrap_or_else(|| "pins.toml".into()));
@@ -511,6 +524,8 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
     let store = isr_tape::TapeStore::open(data_dir)?;
     let turns = store.recent_turns(limit)?;
     let persona = isr_core::PersonaConfig::default();
+    let rubric = isr_critic::RubricConfig::load(std::path::Path::new("rubrics/default.toml"))
+        .unwrap_or_default();
 
     let mut evaluated = 0usize;
     let mut clean_count = 0usize;
@@ -525,6 +540,7 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
         let next_user = idx.checked_sub(1).map(|i| turns[i].asr_live_raw.as_str());
         let (signals, _metrics) =
             isr_critic::detect_signals(tv, next_user, &persona, &recent_openers);
+        let (reward, verified) = isr_critic::compute_loop_reward(&signals, tv);
         let opener = isr_critic::opening_trigram(&tv.spoken_text);
         if !opener.is_empty() {
             recent_openers.push(opener);
@@ -549,8 +565,22 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
             "isr-critic",
             isr_core::TapePayload::CriticSignals {
                 turn_id: tv.turn_id.clone(),
-                signals,
+                signals: signals.clone(),
                 dossier_sha256: dossier_sha,
+            },
+        )?;
+        let _ = store.append(
+            tv.session_id.clone(),
+            tv.conversation_id.clone(),
+            Some(tv.turn_id.clone()),
+            0,
+            "critic-run",
+            "isr-critic",
+            isr_core::TapePayload::LoopOutcome {
+                turn_id: tv.turn_id.clone(),
+                reward,
+                signals,
+                verified,
             },
         )?;
         evaluated += 1;
@@ -561,7 +591,10 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
     } else {
         (clean_count as f64 * 100.0) / evaluated as f64
     };
-    println!("Critic v2 Summary: evaluated={evaluated}, clean={clean_count}, CCR={ccr:.1}%");
+    println!(
+        "Critic v2 Summary (rubric={}@{}): evaluated={evaluated}, clean={clean_count}, CCR={ccr:.1}%",
+        rubric.id, rubric.version
+    );
     for (sig, count) in signal_counts {
         println!("  signal {sig}: {count}");
     }
@@ -625,10 +658,175 @@ fn run_tool_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             }
             Ok(())
         }
+        "approve" => {
+            let name = rest.get(1).ok_or("usage: isr tool approve <TOOL_NAME>")?;
+            let mut cfg = isr_config::LayeredConfig::default();
+            cfg.paths.data_dir = data_dir.display().to_string();
+            let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+            let hash = rt.approve_tool(name)?;
+            println!("OK: Approved tool '{name}' (pin sha256={})", &hash[..16]);
+            Ok(())
+        }
         other => Err(format!(
-            "unknown `isr tool` subcommand '{other}' (expected list|probe)"
+            "unknown `isr tool` subcommand '{other}' (expected list|probe|approve)"
         )),
     }
+}
+
+fn run_do_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let mut parts = Vec::new();
+    let mut skip_next = false;
+    for arg in rest {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        if arg == "--data-dir" || arg == "--config" {
+            skip_next = true;
+            continue;
+        }
+        if arg.starts_with("--") {
+            continue;
+        }
+        parts.push(arg.as_str());
+    }
+    let utterance = parts.join(" ").trim().to_owned();
+    if utterance.is_empty() {
+        return Err("usage: isr do \"<natural language command>\"".to_owned());
+    }
+    let mut cfg = isr_config::LayeredConfig::default();
+    cfg.paths.data_dir = data_dir.display().to_string();
+    let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+    match rt.try_reflex(&utterance, "cli_do", Some(1), None)? {
+        Some(rec) => {
+            println!("{}", rec.spoken_summary);
+            if let Some(tok) = rec.undo_token {
+                println!("  undo_token: {tok} (state_rev={})", rec.state_rev);
+            }
+            Ok(())
+        }
+        None => Err(format!(
+            "no Tier-0 reflex matched '{utterance}' (try 'light mode', 'make it warmer', 'undo that', 'what is 17 * 24', 'brief me')"
+        )),
+    }
+}
+
+fn run_theme_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    match sub {
+        "list" => {
+            println!("ISR v1.0 OKLCH Theme Presets (WCAG 2.2 AA/AAA contrast-solved):");
+            for p in isr_theme::all_presets() {
+                println!("  - {:12} [{:?}] {}", p.id, p.default_polarity, p.summary);
+            }
+            Ok(())
+        }
+        "explain" => {
+            let mut cfg = isr_config::LayeredConfig::default();
+            cfg.paths.data_dir = data_dir.display().to_string();
+            let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+            let solved = rt.solved_theme()?;
+            println!("{}", solved.spoken_explanation());
+            println!(
+                "  fg/panel={:.2}:1  dim/panel={:.2}:1  accent/panel={:.2}:1  floors_passed={}",
+                solved.report.fg_on_panel_contrast,
+                solved.report.dim_on_panel_contrast,
+                solved.report.accent_on_panel_contrast,
+                solved.report.all_floors_passed
+            );
+            Ok(())
+        }
+        "set" => {
+            let target = rest
+                .get(1)
+                .ok_or("usage: isr theme set <preset|light|dark|auto>")?;
+            let mut cfg = isr_config::LayeredConfig::default();
+            cfg.paths.data_dir = data_dir.display().to_string();
+            let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+            let (tool, args) = if matches!(target.as_str(), "light" | "dark" | "auto") {
+                ("ui.mode", serde_json::json!({ "mode": target }))
+            } else {
+                ("ui.theme.preset", serde_json::json!({ "preset": target }))
+            };
+            let rec = rt.execute_action(tool, args, "cli_theme", Some(1), true, None)?;
+            println!("{}", rec.spoken_summary);
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr theme` subcommand '{other}' (expected list|explain|set)"
+        )),
+    }
+}
+
+fn run_memory_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let mut cfg = isr_config::LayeredConfig::default();
+    cfg.paths.data_dir = data_dir.display().to_string();
+    let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
+    match sub {
+        "list" => {
+            let entries = rt.list_memories()?;
+            if entries.is_empty() {
+                println!("No memory entries recorded on The Tape.");
+            } else {
+                for m in entries {
+                    println!("  - {} [{:?} | {:?}] {}", m.id, m.kind, m.state, m.text);
+                }
+            }
+            Ok(())
+        }
+        "promote" => {
+            let id = rest.get(1).ok_or("usage: isr memory promote <ID>")?;
+            rt.promote_memory(id, "cli_owner")?;
+            println!("OK: Promoted memory {id}");
+            Ok(())
+        }
+        "quarantine" => {
+            let id = rest.get(1).ok_or("usage: isr memory quarantine <ID>")?;
+            rt.quarantine_memory(id, "cli_owner")?;
+            println!("OK: Quarantined memory {id}");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr memory` subcommand '{other}' (expected list|promote|quarantine)"
+        )),
+    }
+}
+
+fn run_persona_cmd(rest: &[String]) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    if sub != "list" {
+        return Err(format!(
+            "unknown `isr persona` subcommand '{sub}' (expected list)"
+        ));
+    }
+    let dir = PathBuf::from("personas");
+    if !dir.is_dir() {
+        println!("Default persona: Jarvis (personas/ directory not found in cwd)");
+        return Ok(());
+    }
+    println!("Available personas:");
+    for entry in std::fs::read_dir(&dir)
+        .map_err(|e| e.to_string())?
+        .flatten()
+    {
+        let p = entry.path();
+        if p.extension().and_then(|s| s.to_str()) == Some("toml") {
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(cfg) = toml::from_str::<isr_core::PersonaConfig>(&raw) {
+                    println!(
+                        "  - {:12} ({:.1}s target, voice #{}, {:.2}x) {}",
+                        cfg.name,
+                        cfg.brevity.target_seconds,
+                        cfg.voice.speaker,
+                        cfg.voice.speed,
+                        cfg.register
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

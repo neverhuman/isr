@@ -15,6 +15,7 @@ isr-memory.workspace = true
 isr-mind.workspace = true
 isr-state.workspace = true
 isr-tape.workspace = true
+isr-theme.workspace = true
 isr-tools.workspace = true
 serde.workspace = true
 serde_json.workspace = true

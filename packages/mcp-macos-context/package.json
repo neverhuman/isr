@@ -1,8 +1,10 @@
 {
   "name": "@isr/mcp-macos-context",
-  "version": "0.2.0",
+  "version": "1.0.0",
   "private": true,
   "type": "module",
   "main": "./dist/index.js",
-  "dependencies": { "@isr/ts-sdk": "0.2.0" }
+  "dependencies": {
+    "@isr/ts-sdk": "1.0.0"
+  }
 }

@@ -1,0 +1,14 @@
+schema = "isr.toolcard/v1"
+tool = "timer.set"
+speakable = "set a countdown timer"
+latency_class = "instant"
+side_effect = "write_reversible"
+confirm = "none"
+interruptible = true
+filler = []
+state_writes = ["timers/*"]
+enabled_when = "always"
+
+[[examples]]
+user = "set a timer for 5 minutes"
+args = { seconds = 300, label = "timer" }

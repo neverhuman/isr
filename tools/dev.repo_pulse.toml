@@ -1,0 +1,14 @@
+schema = "isr.toolcard/v1"
+tool = "dev.repo_pulse"
+speakable = "check workspace git branch, dirty files, and latest commit"
+latency_class = "quick"
+side_effect = "read"
+confirm = "none"
+interruptible = true
+filler = ["Checking the repo."]
+state_writes = ["dev/git-status"]
+enabled_when = "awake"
+
+[[examples]]
+user = "what's the repo status"
+args = {}

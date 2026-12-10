@@ -1,5 +1,6 @@
 //! Event-sourced Facts & behavioural Lessons with JMCP promotion states
-//! (`shadow -> proposed -> promoted | expired | quarantined`, Master Spec §11).
+//! (`shadow -> proposed -> promoted | expired | quarantined`, Master Spec §11)
+//! plus deterministic Tape hydration, pinning, forgetting, and explainability.
 
 use chrono::{DateTime, Utc};
 use isr_core::MemoryPromotionState;
@@ -60,7 +61,6 @@ impl PromotionMemory {
             if !existing.evidence_turn_ids.contains(&turn) {
                 existing.evidence_turn_ids.push(turn);
             }
-            // Second independent observation promotes a Shadow critic proposal to Proposed.
             if existing.state == MemoryPromotionState::Shadow
                 && existing.evidence_turn_ids.len() >= 2
             {
@@ -101,6 +101,53 @@ impl PromotionMemory {
         id
     }
 
+    /// Deterministically replay a `TapePayload::MemoryTransition` during startup hydration.
+    pub fn replay_transition(
+        &mut self,
+        item_id: &str,
+        text: &str,
+        state: MemoryPromotionState,
+        evidence_turn_ids: &[String],
+        proposer: &str,
+        at: DateTime<Utc>,
+    ) {
+        if let Some(existing) = self.entries.iter_mut().find(|e| e.id == item_id) {
+            if !text.trim().is_empty() && text != "[private]" && text != "[redacted]" {
+                existing.text = text.trim().to_owned();
+            }
+            existing.state = state;
+            for ev_id in evidence_turn_ids {
+                if !existing.evidence_turn_ids.contains(ev_id) {
+                    existing.evidence_turn_ids.push(ev_id.clone());
+                }
+            }
+            if state == MemoryPromotionState::Promoted {
+                existing.promoter = Some(proposer.to_owned());
+            }
+            existing.updated_at = at;
+            return;
+        }
+        let kind = if item_id.starts_with("les_") {
+            MemoryKind::Lesson
+        } else {
+            MemoryKind::Fact
+        };
+        self.entries.push(MemoryEntry {
+            id: item_id.to_owned(),
+            kind,
+            text: text.trim().to_owned(),
+            state,
+            proposer: proposer.to_owned(),
+            promoter: (state == MemoryPromotionState::Promoted).then(|| proposer.to_owned()),
+            evidence_turn_ids: evidence_turn_ids.to_vec(),
+            counterexample_turn_ids: Vec::new(),
+            pinned: false,
+            hits: 0,
+            created_at: at,
+            updated_at: at,
+        });
+    }
+
     pub fn promote(&mut self, id: &str, promoter: impl Into<String>) -> Result<(), String> {
         let entry = self
             .entries
@@ -129,6 +176,65 @@ impl PromotionMemory {
             .push(counterexample_turn_id.into());
         entry.updated_at = Utc::now();
         Ok(())
+    }
+
+    pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<(), String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("memory entry '{id}' not found"))?;
+        entry.pinned = pinned;
+        entry.updated_at = Utc::now();
+        Ok(())
+    }
+
+    pub fn forget(&mut self, id: &str) -> Result<MemoryEntry, String> {
+        let entry = self
+            .entries
+            .iter_mut()
+            .find(|e| e.id == id)
+            .ok_or_else(|| format!("memory entry '{id}' not found"))?;
+        entry.state = MemoryPromotionState::Expired;
+        entry.pinned = false;
+        entry.updated_at = Utc::now();
+        Ok(entry.clone())
+    }
+
+    pub fn get(&self, id: &str) -> Option<&MemoryEntry> {
+        self.entries.iter().find(|e| e.id == id)
+    }
+
+    pub fn find_by_text(&self, query: &str) -> Vec<&MemoryEntry> {
+        let low = query.trim().to_ascii_lowercase();
+        if low.is_empty() {
+            return Vec::new();
+        }
+        self.entries
+            .iter()
+            .filter(|e| {
+                e.state != MemoryPromotionState::Expired
+                    && e.text.to_ascii_lowercase().contains(&low)
+            })
+            .collect()
+    }
+
+    pub fn explain(&self, id: &str) -> Option<String> {
+        let e = self.get(id)?;
+        let kind = match e.kind {
+            MemoryKind::Fact => "fact",
+            MemoryKind::Lesson => "lesson",
+        };
+        let promoter = e.promoter.as_deref().unwrap_or("unpromoted");
+        let evidence = if e.evidence_turn_ids.is_empty() {
+            "none".to_owned()
+        } else {
+            e.evidence_turn_ids.join(", ")
+        };
+        Some(format!(
+            "{kind} '{}' is {:?} (proposed by {}, promoter: {}, hits: {}, pinned: {}, evidence turns: {}).",
+            e.text, e.state, e.proposer, promoter, e.hits, e.pinned, evidence
+        ))
     }
 
     pub fn all(&self) -> &[MemoryEntry] {
@@ -205,9 +311,31 @@ mod tests {
 
         mem.promote(&id, "owner").expect("promote");
         assert_eq!(mem.promoted_lessons().len(), 1);
+        assert!(mem.explain(&id).expect("explain").contains("t1, t2"));
 
         mem.quarantine(&id, "t9").expect("quarantine");
         assert!(mem.promoted_lessons().is_empty());
         assert_eq!(mem.all()[0].state, MemoryPromotionState::Quarantined);
+    }
+
+    #[test]
+    fn replay_pin_and_forget_roundtrip() {
+        let mut mem = PromotionMemory::new();
+        let now = Utc::now();
+        mem.replay_transition(
+            "mem_abc",
+            "Owner prefers concise metric units.",
+            MemoryPromotionState::Promoted,
+            &["t10".into()],
+            "owner",
+            now,
+        );
+        mem.set_pinned("mem_abc", true).expect("pin");
+        let found = mem.retrieve_facts("units", 4);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].pinned);
+
+        mem.forget("mem_abc").expect("forget");
+        assert!(mem.retrieve_facts("units", 4).is_empty());
     }
 }

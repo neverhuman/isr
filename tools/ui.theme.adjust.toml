@@ -1,0 +1,18 @@
+schema = "isr.toolcard/v1"
+tool = "ui.theme.adjust"
+speakable = "adjust theme warmth, contrast, or colorblind safety"
+latency_class = "instant"
+side_effect = "write_reversible"
+confirm = "none"
+interruptible = true
+filler = []
+state_writes = ["ui/theme/seed"]
+enabled_when = "always"
+
+[[examples]]
+user = "make it warmer"
+args = { warmth_delta = 0.25 }
+
+[[examples]]
+user = "I can't read the grey text"
+args = { dim_boost = true, contrast_delta = 0.15 }

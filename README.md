@@ -1,41 +1,51 @@
-# ISR — Heard · Known · Said (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
+# ISR v1.0.0 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
 [![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
 
-> Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md)
+> Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md) · Roadmap (`v1.1+`): [`docs/roadmap.md`](docs/roadmap.md)
 
-A full-duplex **Rust + TypeScript** voice conversation runtime, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v5.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`v1.1.0`), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v5.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`v1.1.0`), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
 
-## Architecture Highlights
+## What's New in v1.0.0 ("J.A.R.V.I.S. Main Hub")
 
-- **Pinned Pure-Rust Speech Spine:** In-process **JSR `v5.2.0`** streaming INT8 ASR + Sentinel-0 sleep gate (`600 ms` pre-roll, zero-drop capture drain) and **XSR `v1.1.0`** multi-segment dual-streaming INT8 TTS (`0.50×–2.00×`, default `1.50×`) with pure-Rust 256-tap NLMS AEC and 2-stage barge-in.
-- **Full-Duplex Floor (`isr-floor`):** F1 dynamic end-of-turn hangover (`160–900 ms`), F3 `300 ms` merge window (no false interrupts during thinking), F4 continuous overlap classification (natural *"mm-hm"* / *"okay"* backchannels keep speaking without killing the answer!), and Initiative Gate (`Info | Warn | Page`).
-- **The Tape (`isr-tape`, `isr.tape/v1`):** Single-writer (`WriterLease`), SHA-256 hash-chained, 6-lane causal log (`heard | known | thought | did | said | meta`) + content-addressed blob store + rebuildable SQLite WAL index (`index.sqlite`) + Private Mode (`p`) & retroactive `isr tape redact` tombstoning.
-- **Bidirectional MCP `2026-07-28` (`isr-mcp` & `isrd`):**
-  - **Outward MCP Server:** `isrd` (or embedded in `isr tui`) serves Streamable HTTP on `127.0.0.1:18910` (`/mcp`, `/health`, live SSE `/events`) and `--stdio` (Claude Code plugin in [`plugin/`](plugin/)).
-  - **Inward MCP Client Hub:** Persistent supervised stdio connections with scrubbed environments, catalog SHA-256 pinning, Policy Gate + taint escalation, and **5 built-in TypeScript MCP servers** (`@isr/mcp-macos-context`, `@isr/mcp-dev-workspace`, `@isr/mcp-fleet-monitor`, `@isr/mcp-calendar-reminders`, `@isr/mcp-web-research`).
-- **ISR Curation & Forensic Studio (`packages/isr-studio`):** Real-time SSE web cockpit (`http://127.0.0.1:18911`) displaying all 6 Tape lanes (`Heard`/`Known`/`Thought`/`Did`/`Said` with strikethrough `unspoken_text`), live World State, 1-keystroke blind A/B calibration (`A`/`B`/`T`/`N`), and an interactive Live Test Console.
-- **Critic v2 & The Forge (`isr-critic`, `isr-forge`):** 10 free deterministic signals + Critic-Clean Rate (`CCR`), reversible local PII redaction (local-by-default privacy — cloud requires explicit `allow_cloud = true`), immutable `H(conversation_id) mod 100` sealed splits (`TRAIN 0–84 / DEV 85–94 / CONFIRM 95–99`), registered gates `G1–G7`, and atomic adapter promotion/rollback.
+- **Perceptual OKLCH Light & Dark Theme Solver (`isr-theme`):** 8 curated presets (`obsidian`, `paper`, `ember`, `solar`, `phosphor`, `nord`, `slate-light`, `oled`), auto terminal polarity (`COLORFGBG`/`NO_COLOR`), instant voice/TUI/Studio tweaks (*"light mode"*, *"make it warmer"*, *"I can't read the grey text"*, *"colorblind mode"*), hard WCAG 2.2 AA/AAA contrast floors, and 3 non-hijackable safety indicators (`ind_mic_live`, `ind_private`, `ind_recording >= 7:1`) synced live across TUI and `@isr/studio`.
+- **World State v2 + 128-Deep Universal Undo + Zero-Poll Watches (`isr-state`):** Candidate-driven O(k) inverted-index digest compiler (`compile_digest_v2`), transactional `commit_tx` with instant `undo that` / `redo`, and synchronous Rust predicate watches (`watch.add`).
+- **Tier-0 `< 100 us` Reflex Engine & ~42 Real Built-In Actions (`isr-tools` + `isr-runtime`):** Instant deterministic execution for floor control, live theming, universal undo, typed settings, timers, focus mode, deterministic calculator, memory, macros, briefings, zero-leak Private Mode, and Hands-Off Read-Only safety lock (`safety.read_only`)—zero LLM round-trip for reflexes, zero stubs.
+- **Hardened Bidirectional MCP `2026-07-28` Hub (`isr-mcp` + 5 TypeScript MCP Servers):** Loopback `Origin`/`Host` enforcement (anti-DNS-rebinding, no wildcard CORS), optional Bearer auth (`ISR_MCP_TOKEN`), async bounded-timeout MCP calls, plus upgraded `@isr/mcp-dev-workspace` (`repo_pulse`, `code_search`, `git_log_recent`, `run_allowlisted_check`), `@isr/mcp-macos-context`, durable `@isr/mcp-calendar-reminders`, real-telemetry `@isr/mcp-fleet-monitor`, and DNS-resolved IPv4+IPv6 SSRF-hardened `@isr/mcp-web-research`.
+- **JARVIS TUI v2 & OKLCH-Synced Studio v2:** Command Palette (`Ctrl+P` / `/`), 5-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), protected `PRIVATE` / `READ-ONLY` HUD badges, and `@isr/studio` v2 with live OKLCH Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, and Memory Promotion controls.
+- **Closed-Loop Causal Learning (`isr-tape`, `isr-critic`, `isr-forge`):** Zero-leak Private Mode, atomic JSONL redaction, periodic `StateSnapshot` checkpoints, `rubrics/default.toml` Critic v2 `LoopOutcome` rewards, and hydrated `mlx_lm.lora` chat SFT (`sft_train.jsonl`, `sft_valid.jsonl` with tool `Call` steps) + real `(chosen, rejected)` DPO preference pairs (`dpo_preferences.jsonl`).
 
 ---
 
-## Quick Start (Live Voice + Studio Testing)
+## Quick Start (Live Voice + Studio + CLI)
 
 ```bash
 # 1. Verify environment, models, Tape, and built TypeScript MCP servers
 cargo run -p isr-cli -- doctor
 
-# 2. Terminal 1 — Start fast local LLM + full-duplex voice TUI (auto-writes 6-lane Tape + serves MCP on :18910)
+# 2. Try instant Tier-0 Reflex & OKLCH Theme commands directly from CLI
+cargo run -p isr-cli -- theme list
+cargo run -p isr-cli -- do "switch to light mode"
+cargo run -p isr-cli -- do "make it warmer"
+cargo run -p isr-cli -- do "undo that"
+cargo run -p isr-cli -- do "what is 17 * 24"
+
+# 3. Terminal 1 — Start fast local LLM + full-duplex voice TUI (auto-writes 6-lane Tape + serves MCP on :18910)
 ./ops/launch-mac.sh 4b
 
-# 3. Terminal 2 — Open ISR Curation & Forensic Studio at http://127.0.0.1:18911
+# 4. Terminal 2 — Open ISR Studio v2 (OKLCH Light/Dark synced) at http://127.0.0.1:18911
 ./ops/launch-studio.sh
 ```
 
-### Interactive TUI Controls
-- **Speak naturally**: Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels during replies.
+### Interactive TUI v2 Controls
+- **Speak naturally**: Tier-0 Reflex handles instant commands in `< 1 ms`; Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels.
+- **`/` or `Ctrl+P`**: Open the fuzzy **Command Palette** (Light/Dark/Auto, all 8 presets, Undo/Redo, Focus, Brief Me, Private/Read-Only lock).
+- **`u` / `U`**: Universal **Undo / Redo** across themes, settings, and state transactions.
+- **`l` / `F2`**: Instant **Light ↔ Dark** toggle / cycle all **8 OKLCH presets**.
+- **`1`–`5`**: Switch 5-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`).
+- **`Shift+A` / `Shift+D`**: Approve or Deny pending Second-Channel Policy Gate action cards.
 - **`Space` / `Esc`**: Immediate hard interrupt (logs exact `spoken_text` vs `unspoken_text` to The Tape).
-- **`p`**: Toggle **Private Mode** (`consent{scope:"private"}` — excluded from critics & Forge exports).
+- **`p`**: Toggle **Zero-Leak Private Mode** (`consent{scope:"private"}` — strips payloads & blocks blob writes).
 - **`z` / `s` / `w` / `c` / `a` / `m` / `e`**: Zen layout / Sleep Gate / Wake-Word / Chimes / `SAFE ↔ ABLIT` / Mute / Barge-in mode.
 - **`[` / `]` / `0`**: Adjust XSR speaking speed (`0.50×–2.00×`, `0` resets to `1.50×`).
 - **`i`**: Type a prompt directly (works headless with `--no-audio`).
@@ -47,21 +57,25 @@ cargo run -p isr-cli -- doctor
 
 ```bash
 # Full Jankurai local-parity CI gate (hygiene, lockfile trust, Rust fmt/clippy/tests/pins/smoke, TS strict build/lint/tests, schema drift)
-bash scripts/ci-local.sh gates
+bash ops/ci/quality-gates.sh
+bash ops/ci/security.sh
 
 # Inspect & verify The Tape
 cargo run -p isr-cli -- tape verify
 cargo run -p isr-cli -- tape migrate-v1
 cargo run -p isr-cli -- tape redact --turn <TURN_ID>
 
-# Probe built-in + live TypeScript MCP servers
+# Manage tools, themes, memory & personas
 cargo run -p isr-cli -- tool list
 cargo run -p isr-cli -- tool probe
+cargo run -p isr-cli -- theme explain
+cargo run -p isr-cli -- memory list
+cargo run -p isr-cli -- persona list
 
-# Run Critic v2 signals + Critic-Clean Rate (CCR) report
+# Run Critic v2 signals, LoopOutcome rewards & Critic-Clean Rate (CCR) report
 cargo run -p isr-cli -- critic run
 
-# Build immutable sealed-split Forge snapshot & manage adapters
+# Build immutable sealed-split hydrated Forge snapshot (SFT + DPO) & manage adapters
 cargo run -p isr-cli -- forge snapshot --id snap-001
 cargo run -p isr-cli -- adapter status
 cargo run -p isr-cli -- adapter rollback
@@ -76,7 +90,7 @@ cargo run -p isr-cli -- schema-export --check
 
 | Layer | Crates / Packages |
 |---|---|
-| **Pure Contracts & Config** | `crates/isr-core`, `crates/isr-config`, `contracts/schemas/` *(generated)*, `packages/isr-contracts/` *(generated)* |
+| **Pure Contracts, Theme & Config** | `crates/isr-core`, `crates/isr-theme`, `crates/isr-config`, `contracts/schemas/` *(generated)*, `packages/isr-contracts/` *(generated)* |
 | **Causal Ledger (Sole SQLite Owner)** | `crates/isr-tape` |
 | **Real-Time Speech & Floor** | `crates/isr-audio`, `crates/isr-asr`, `crates/isr-tts`, `crates/isr-floor` |
 | **Mind, State, Memory & Tools** | `crates/isr-mind`, `crates/isr-llm`, `crates/isr-state`, `crates/isr-memory`, `crates/isr-tools` |
