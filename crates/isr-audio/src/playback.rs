@@ -1,4 +1,4 @@
-//! Low-latency streaming PCM16 audio playback (16 kHz v1 / 24 kHz v2) with:
+//! Low-latency streaming PCM16 audio playback (16 kHz v1 / 24 kHz v2 / 48 kHz XSR v5-v6) with:
 //! - Monotonic generation IDs (`gen_id`) eliminating stop/push races on interruption
 //! - Smooth click-free gain ramping for Stage-1 Soft Ducking (15% gain) and fade-out
 //! - Far-end reference RMS envelope (`RefEnergyRing`) & 16 kHz DAC-clock AEC tap
