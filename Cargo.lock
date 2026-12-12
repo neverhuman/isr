@@ -939,7 +939,7 @@ checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
 name = "isr-asr"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "crossbeam-channel",
  "isr-core",
@@ -948,7 +948,7 @@ dependencies = [
 
 [[package]]
 name = "isr-audio"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -962,7 +962,7 @@ dependencies = [
 
 [[package]]
 name = "isr-cli"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "crossterm",
@@ -1000,7 +1000,7 @@ dependencies = [
 
 [[package]]
 name = "isr-config"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "isr-core",
  "serde",
@@ -1010,7 +1010,7 @@ dependencies = [
 
 [[package]]
 name = "isr-core"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "serde",
@@ -1023,7 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "isr-critic"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1034,7 +1034,7 @@ dependencies = [
 
 [[package]]
 name = "isr-daemon"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "isr-config",
  "isr-core",
@@ -1045,7 +1045,7 @@ dependencies = [
 
 [[package]]
 name = "isr-floor"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "isr-asr",
  "isr-core",
@@ -1054,7 +1054,7 @@ dependencies = [
 
 [[package]]
 name = "isr-forge"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "isr-llm"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "futures-util",
@@ -1082,7 +1082,7 @@ dependencies = [
 
 [[package]]
 name = "isr-mcp"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "isr-config",
  "isr-core",
@@ -1096,7 +1096,7 @@ dependencies = [
 
 [[package]]
 name = "isr-memory"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1107,7 +1107,7 @@ dependencies = [
 
 [[package]]
 name = "isr-mind"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "isr-core",
  "isr-tools",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "isr-runtime"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-config",
@@ -1137,7 +1137,7 @@ dependencies = [
 
 [[package]]
 name = "isr-state"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1147,7 +1147,7 @@ dependencies = [
 
 [[package]]
 name = "isr-tape"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1160,7 +1160,7 @@ dependencies = [
 
 [[package]]
 name = "isr-teacher"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1172,7 +1172,7 @@ dependencies = [
 
 [[package]]
 name = "isr-theme"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "serde",
  "serde_json",
@@ -1180,7 +1180,7 @@ dependencies = [
 
 [[package]]
 name = "isr-tools"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "chrono",
  "isr-core",
@@ -1193,7 +1193,7 @@ dependencies = [
 
 [[package]]
 name = "isr-tts"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "crossbeam-channel",
  "isr-audio",
@@ -2669,7 +2669,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 [[package]]
 name = "ultra-core"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2680,7 +2680,7 @@ dependencies = [
 [[package]]
 name = "ultra-engine"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "mach2",
  "nix",
@@ -2698,7 +2698,7 @@ dependencies = [
 [[package]]
 name = "ultra-frontend"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2708,7 +2708,7 @@ dependencies = [
 [[package]]
 name = "ultra-gate"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "libc",
 ]
@@ -2716,7 +2716,7 @@ dependencies = [
 [[package]]
 name = "ultra-gp"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "serde",
  "serde_json",
@@ -2728,7 +2728,7 @@ dependencies = [
 [[package]]
 name = "ultra-kernels"
 version = "0.1.0"
-source = "git+https://github.com/neverhuman/jsr.git?rev=5b69bf1a92507140e4d40baa68c5b431c9d26a1e#5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
+source = "git+https://github.com/neverhuman/jsr.git?rev=00b38c7586f7009557d901fd15795210adf111b7#00b38c7586f7009557d901fd15795210adf111b7"
 dependencies = [
  "thiserror 2.0.21",
  "ultra-core",
@@ -3220,16 +3220,16 @@ checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
 
 [[package]]
 name = "xsr-audio"
-version = "5.0.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=ddc56b92e9aeb4cd26e4d1a34685cb32a355c889#ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+version = "6.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=f2357ba03bb166d762d008482ac500272eb86f9f#f2357ba03bb166d762d008482ac500272eb86f9f"
 dependencies = [
  "xsr-core",
 ]
 
 [[package]]
 name = "xsr-core"
-version = "5.0.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=ddc56b92e9aeb4cd26e4d1a34685cb32a355c889#ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+version = "6.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=f2357ba03bb166d762d008482ac500272eb86f9f#f2357ba03bb166d762d008482ac500272eb86f9f"
 dependencies = [
  "serde",
  "serde_json",
@@ -3239,9 +3239,10 @@ dependencies = [
 
 [[package]]
 name = "xsr-engine"
-version = "5.0.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=ddc56b92e9aeb4cd26e4d1a34685cb32a355c889#ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+version = "6.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=f2357ba03bb166d762d008482ac500272eb86f9f#f2357ba03bb166d762d008482ac500272eb86f9f"
 dependencies = [
+ "serde",
  "serde_json",
  "xsr-audio",
  "xsr-core",
@@ -3251,16 +3252,16 @@ dependencies = [
 
 [[package]]
 name = "xsr-kernels"
-version = "5.0.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=ddc56b92e9aeb4cd26e4d1a34685cb32a355c889#ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+version = "6.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=f2357ba03bb166d762d008482ac500272eb86f9f#f2357ba03bb166d762d008482ac500272eb86f9f"
 dependencies = [
  "xsr-core",
 ]
 
 [[package]]
 name = "xsr-text"
-version = "5.0.0"
-source = "git+https://github.com/neverhuman/xsr.git?rev=ddc56b92e9aeb4cd26e4d1a34685cb32a355c889#ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
+version = "6.1.0"
+source = "git+https://github.com/neverhuman/xsr.git?rev=f2357ba03bb166d762d008482ac500272eb86f9f#f2357ba03bb166d762d008482ac500272eb86f9f"
 dependencies = [
  "xsr-core",
 ]

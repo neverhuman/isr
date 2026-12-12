@@ -99,6 +99,36 @@ pub struct VoiceOrchestrator {
 
 impl VoiceOrchestrator {
     pub fn build(cfg: IsrConfig) -> Result<(Self, AppState), String> {
+        Self::build_inner(cfg, true)
+    }
+
+    /// Build an isolated, zero-audio, zero-network headless orchestrator for automated CI TUI tests.
+    #[cfg(test)]
+    pub fn build_headless_for_test(
+        data_dir: std::path::PathBuf,
+    ) -> Result<(Self, AppState), String> {
+        let cfg = IsrConfig {
+            jsr_model_dir: None,
+            xsr_model_dir: None,
+            data_dir,
+            no_audio: true,
+            wav_input: None,
+            fast_backend: FastBackend::Mock,
+            teacher_provider: isr_core::TeacherProvider::Mock,
+            allow_cloud: false,
+            dump_interrupt_wavs: false,
+            ws_bridge: None,
+            ..Default::default()
+        };
+        Self::build_inner(cfg, false)
+    }
+
+    #[cfg(test)]
+    pub fn runtime_handle(&self) -> Option<&RuntimeHandle> {
+        self.runtime.as_ref()
+    }
+
+    fn build_inner(cfg: IsrConfig, start_external_io: bool) -> Result<(Self, AppState), String> {
         let ref_ring = Arc::new(RefEnergyRing::new());
         let ref_pcm = Arc::new(RefPcmRing::new());
         let capture = AudioCapture::open(
@@ -110,11 +140,16 @@ impl VoiceOrchestrator {
         let barge_in =
             BargeInDetector::new(cfg.barge_in_mode, cfg.soft_duck_ms, cfg.hard_interrupt_ms);
 
+        let mut active_jsr_version: Option<String> = None;
         let asr = match &cfg.jsr_model_dir {
-            Some(dir) => match AsrModelDir::resolve(dir)
-                .and_then(|md| AsrStreamer::load(&md, cfg.asr_threads, cfg.hangover_ms))
-            {
-                Ok(s) => Some(s),
+            Some(dir) => match AsrModelDir::resolve(dir).and_then(|md| {
+                let ver = crate::doctor::detect_active_jsr_version(&md);
+                AsrStreamer::load(&md, cfg.asr_threads, cfg.hangover_ms).map(|s| (s, ver))
+            }) {
+                Ok((s, ver)) => {
+                    active_jsr_version = Some(ver);
+                    Some(s)
+                }
                 Err(e) if cfg.no_audio && cfg.wav_input.is_none() => {
                     eprintln!("[isr] JSR ASR unavailable in headless mode: {e}");
                     None
@@ -130,9 +165,16 @@ impl VoiceOrchestrator {
             }
         };
 
+        let mut active_xsr_version: Option<String> = None;
         let xsr_engine = match &cfg.xsr_model_dir {
             Some(dir) => match TtsWorker::load_engine(dir) {
-                Ok(eng) => Some(eng),
+                Ok(eng) => {
+                    active_xsr_version = Some(crate::doctor::detect_active_xsr_version(
+                        dir,
+                        Some(&eng.model.arch),
+                    ));
+                    Some(eng)
+                }
                 Err(e) if cfg.no_audio => {
                     eprintln!("[isr] XSR TTS unavailable in headless mode: {e}");
                     None
@@ -153,6 +195,9 @@ impl VoiceOrchestrator {
             .unwrap_or(SAMPLE_RATE);
         let xsr_schema = xsr_engine.as_ref().map(|e| e.model.arch.schema.clone());
         let xsr_loaded_sr = xsr_engine.as_ref().map(|e| e.sample_rate());
+        let xsr_vocoder_tag = xsr_engine
+            .as_ref()
+            .and_then(|e| crate::doctor::detect_xsr_vocoder_tag(&e.model.arch));
         let sink = Arc::new(AudioSink::open_with_rate(
             cfg.no_audio,
             tts_sr,
@@ -206,8 +251,15 @@ impl VoiceOrchestrator {
         app.wake_word = cfg.wake_word.clone();
         app.chimes_enabled = cfg.chimes_enabled;
         app.tts_speed = cfg.tts_speed;
+        if let Some(ver) = active_jsr_version {
+            app.jsr_version = ver;
+        }
+        if let Some(ver) = active_xsr_version {
+            app.xsr_version = ver;
+        }
         app.xsr_schema = xsr_schema;
         app.xsr_sample_rate_hz = xsr_loaded_sr;
+        app.xsr_vocoder_tag = xsr_vocoder_tag;
         if sleep_gate.state() == SleepState::Dormant {
             app.state = TurnState::Dormant;
         }
@@ -267,13 +319,16 @@ impl VoiceOrchestrator {
         let runtime = match RuntimeHandle::start(layered_cfg, persona) {
             Ok(rt) => {
                 voice_rx = Some(rt.subscribe_voice());
-                if let Ok(cwd) = std::env::current_dir() {
-                    let mut attached = mcp_hub.attach_builtin_ts_servers(&cwd, &rt);
-                    attached.extend(mcp_hub.attach_configured_servers(&configured_servers, &rt));
-                    if !attached.is_empty() {
-                        let _ = mcp_hub.refresh_world_state(&rt);
+                if start_external_io {
+                    if let Ok(cwd) = std::env::current_dir() {
+                        let mut attached = mcp_hub.attach_builtin_ts_servers(&cwd, &rt);
+                        attached
+                            .extend(mcp_hub.attach_configured_servers(&configured_servers, &rt));
+                        if !attached.is_empty() {
+                            let _ = mcp_hub.refresh_world_state(&rt);
+                        }
+                        app.connected_mcp_servers = attached;
                     }
-                    app.connected_mcp_servers = attached;
                 }
                 if let Ok(solved) = rt.solved_theme() {
                     app.apply_solved_theme(solved);
@@ -285,12 +340,14 @@ impl VoiceOrchestrator {
                     app.private_mode = h.private_mode;
                     app.safety_read_only = h.safety_read_only;
                 }
-                // Expose live MCP HTTP + SSE Tape endpoint on 127.0.0.1:18910 so ISR Studio
-                // shows live voice turns immediately (best-effort if isrd already bound).
-                let rt_http = rt.clone();
-                tokio::spawn(async move {
-                    let _ = isr_mcp::serve_http(rt_http, isr_config::DEFAULT_HTTP_ADDR).await;
-                });
+                if start_external_io {
+                    // Expose live MCP HTTP + SSE Tape endpoint on 127.0.0.1:18910 so ISR Studio
+                    // shows live voice turns immediately (best-effort if isrd already bound).
+                    let rt_http = rt.clone();
+                    tokio::spawn(async move {
+                        let _ = isr_mcp::serve_http(rt_http, isr_config::DEFAULT_HTTP_ADDR).await;
+                    });
+                }
                 Some(rt)
             }
             Err(e) => {
@@ -386,6 +443,7 @@ impl VoiceOrchestrator {
                     if let Some(card) = rec.ui_card {
                         app.push_action_card(card);
                     }
+                    app.state_rev = rec.state_rev;
                     if let Ok(solved) = rt.solved_theme() {
                         app.apply_solved_theme(solved);
                     }
@@ -402,6 +460,7 @@ impl VoiceOrchestrator {
         if let Some(rt) = &self.runtime {
             match rt.redo_last("tui_key") {
                 Ok(rec) => {
+                    app.state_rev = rec.state_rev;
                     if let Ok(solved) = rt.solved_theme() {
                         app.apply_solved_theme(solved);
                     }
@@ -437,6 +496,7 @@ impl VoiceOrchestrator {
                     if let Some(card) = rec.ui_card {
                         app.push_action_card(card);
                     }
+                    app.state_rev = rec.state_rev;
                     if let Ok(solved) = rt.solved_theme() {
                         app.apply_solved_theme(solved);
                     }
@@ -465,6 +525,7 @@ impl VoiceOrchestrator {
                     if let Some(card) = rec.ui_card {
                         app.push_action_card(card);
                     }
+                    app.state_rev = rec.state_rev;
                     if let Ok(solved) = rt.solved_theme() {
                         app.apply_solved_theme(solved);
                     }
@@ -489,6 +550,7 @@ impl VoiceOrchestrator {
                     if let Some(card) = rec.ui_card {
                         app.push_action_card(card);
                     }
+                    app.state_rev = rec.state_rev;
                     app.status_toast = Some(rec.spoken_summary.clone());
                     if !rec.spoken_summary.is_empty() {
                         to_speak = Some(rec.spoken_summary);

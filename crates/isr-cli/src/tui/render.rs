@@ -311,10 +311,12 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     } else {
         "NLMS AEC standby".to_owned()
     };
-    let xsr_rate_tag = app
-        .xsr_sample_rate_hz
-        .map(|sr| format!(" ({}kHz)", sr / 1000))
-        .unwrap_or_default();
+    let xsr_rate_tag = match (app.xsr_sample_rate_hz, app.xsr_vocoder_tag.as_deref()) {
+        (Some(sr), Some(tag)) => format!(" ({}kHz·{tag})", sr / 1000),
+        (Some(sr), None) => format!(" ({}kHz)", sr / 1000),
+        (None, Some(tag)) => format!(" ({tag})"),
+        (None, None) => String::new(),
+    };
     let info_lines = vec![
         Line::from(Span::styled(
             state_caption(app.state),
@@ -735,11 +737,22 @@ fn render_inspector_hub(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palett
     } else {
         app.connected_mcp_servers.join(", ")
     };
-    let xsr_detail = match (&app.xsr_schema, app.xsr_sample_rate_hz) {
-        (Some(schema), Some(sr)) => format!(" ({schema} · {}kHz)", sr / 1000),
-        (Some(schema), None) => format!(" ({schema})"),
-        (None, Some(sr)) => format!(" ({}kHz)", sr / 1000),
-        (None, None) => String::new(),
+    let xsr_detail = {
+        let mut parts = Vec::new();
+        if let Some(schema) = &app.xsr_schema {
+            parts.push(schema.clone());
+        }
+        if let Some(sr) = app.xsr_sample_rate_hz {
+            parts.push(format!("{}kHz", sr / 1000));
+        }
+        if let Some(tag) = &app.xsr_vocoder_tag {
+            parts.push(tag.clone());
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", parts.join(" · "))
+        }
     };
     let mut lines = vec![
         Line::from(Span::styled(

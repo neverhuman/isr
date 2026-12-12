@@ -127,7 +127,7 @@ impl AsrStreamer {
             rms_norm: true,
         };
 
-        let mut sess = CommitPassSession::with_stream_id(live, cfg, "isr", "isr-jsr-v5")
+        let mut sess = CommitPassSession::with_stream_id(live, cfg, "isr", "isr-jsr-v6")
             .map_err(|e| e.to_string())?;
 
         if let Some(final_lm_path) = &model_dir.final_lm {
@@ -138,7 +138,7 @@ impl AsrStreamer {
                     })?;
             sess = sess.with_commit_lm(Some(clm)).map_err(|e| e.to_string())?;
         }
-        // JSR v5.2.0 low-power optimization: live token confidences are unused on the live path
+        // JSR v6.2.0 low-power optimization: live token confidences are unused on the live path
         // (word confidences are computed off-path during the async commit pass).
         sess.set_token_confidence(false);
 

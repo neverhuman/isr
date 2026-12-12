@@ -4,10 +4,10 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-pub const JSR_PIN_VERSION: &str = "v5.2.0";
-pub const JSR_PIN_REV: &str = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e";
-pub const XSR_PIN_VERSION: &str = "v5.0.0";
-pub const XSR_PIN_REV: &str = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889";
+pub const JSR_PIN_VERSION: &str = "v6.2.0";
+pub const JSR_PIN_REV: &str = "00b38c7586f7009557d901fd15795210adf111b7";
+pub const XSR_PIN_VERSION: &str = "v6.1.0";
+pub const XSR_PIN_REV: &str = "f2357ba03bb166d762d008482ac500272eb86f9f";
 
 pub const DEFAULT_FAST_MODEL_35B: &str = "mlx-community/Qwen3.5-35B-A3B-4bit";
 pub const DEFAULT_FAST_MODEL_30B: &str = "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit";

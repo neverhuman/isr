@@ -7,10 +7,13 @@ pub mod fx;
 pub mod render;
 pub mod theme;
 
+#[cfg(test)]
+mod action_tests;
+
 use std::io;
 use std::time::Instant;
 
-use crossterm::event::{self, Event, KeyCode, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
@@ -65,6 +68,246 @@ pub fn run_tui(
     result
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyDispatchOutcome {
+    Continue,
+    Quit,
+}
+
+/// Dispatch a single terminal key event against the live [`VoiceOrchestrator`] and [`AppState`].
+/// Shared 1:1 between the interactive terminal loop and zero-audio automated CI action tests.
+pub fn dispatch_key_event(
+    key: KeyEvent,
+    orch: &mut VoiceOrchestrator,
+    app: &mut AppState,
+) -> KeyDispatchOutcome {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+
+    if ctrl {
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('c') => return KeyDispatchOutcome::Quit,
+            KeyCode::Char('p') => {
+                app.command_palette_open = !app.command_palette_open;
+                app.palette_query.clear();
+                app.palette_cursor = 0;
+                return KeyDispatchOutcome::Continue;
+            }
+            KeyCode::Char('n') => {
+                orch.new_session(app);
+                return KeyDispatchOutcome::Continue;
+            }
+            KeyCode::Char(']') => {
+                orch.adjust_speed(TTS_SPEED_STEP, app);
+                return KeyDispatchOutcome::Continue;
+            }
+            KeyCode::Char('[') => {
+                orch.adjust_speed(-TTS_SPEED_STEP, app);
+                return KeyDispatchOutcome::Continue;
+            }
+            KeyCode::Char('0') => {
+                orch.reset_speed(app);
+                return KeyDispatchOutcome::Continue;
+            }
+            _ => {}
+        }
+    }
+
+    // Command Palette Modal key handling
+    if app.command_palette_open {
+        let filtered = app.filtered_palette_commands();
+        match key.code {
+            KeyCode::Esc => {
+                app.command_palette_open = false;
+                app.palette_query.clear();
+            }
+            KeyCode::Up => {
+                app.palette_cursor = app.palette_cursor.saturating_sub(1);
+            }
+            KeyCode::Down => {
+                if !filtered.is_empty() {
+                    app.palette_cursor = (app.palette_cursor + 1).min(filtered.len() - 1);
+                }
+            }
+            KeyCode::Enter => {
+                let cmd_text = filtered
+                    .get(app.palette_cursor)
+                    .map(|c| c.command.clone())
+                    .unwrap_or_else(|| app.palette_query.trim().to_owned());
+                app.command_palette_open = false;
+                app.palette_query.clear();
+                if !cmd_text.is_empty() {
+                    orch.submit_typed_text(cmd_text, app);
+                }
+            }
+            KeyCode::Backspace => {
+                app.palette_query.pop();
+                app.palette_cursor = 0;
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                app.palette_query.push(c);
+                app.palette_cursor = 0;
+            }
+            _ => {}
+        }
+        return KeyDispatchOutcome::Continue;
+    }
+
+    // XSR-compatible global speed shortcuts (work even while typing in input mode).
+    match key.code {
+        KeyCode::F(10) => {
+            orch.adjust_speed(TTS_SPEED_STEP, app);
+            return KeyDispatchOutcome::Continue;
+        }
+        KeyCode::F(9) => {
+            orch.adjust_speed(-TTS_SPEED_STEP, app);
+            return KeyDispatchOutcome::Continue;
+        }
+        KeyCode::Right if alt => {
+            orch.adjust_speed(TTS_SPEED_STEP, app);
+            return KeyDispatchOutcome::Continue;
+        }
+        KeyCode::Left if alt => {
+            orch.adjust_speed(-TTS_SPEED_STEP, app);
+            return KeyDispatchOutcome::Continue;
+        }
+        _ => {}
+    }
+
+    if app.input_mode {
+        match key.code {
+            KeyCode::Esc => {
+                app.input_mode = false;
+                app.input_buf.clear();
+            }
+            KeyCode::Enter => {
+                let text = std::mem::take(&mut app.input_buf);
+                app.input_mode = false;
+                orch.submit_typed_text(text, app);
+            }
+            KeyCode::Backspace => {
+                app.input_buf.pop();
+            }
+            KeyCode::Char(c) if !ctrl && !alt => {
+                app.input_buf.push(c);
+            }
+            _ => {}
+        }
+        return KeyDispatchOutcome::Continue;
+    }
+
+    match key.code {
+        KeyCode::Char(' ') | KeyCode::Esc => {
+            orch.trigger_manual_interrupt(app);
+        }
+        KeyCode::Char('/') => {
+            app.command_palette_open = true;
+            app.palette_query.clear();
+            app.palette_cursor = 0;
+        }
+        KeyCode::Char('i') => {
+            app.input_mode = true;
+            app.input_buf.clear();
+        }
+        KeyCode::Char('u') => {
+            orch.undo_last(app);
+        }
+        KeyCode::Char('U') => {
+            orch.redo_last(app);
+        }
+        KeyCode::Char('l') => {
+            orch.toggle_light_dark(app);
+        }
+        KeyCode::Char('A') => {
+            orch.resolve_first_approval(true, app);
+        }
+        KeyCode::Char('D') => {
+            orch.resolve_first_approval(false, app);
+        }
+        KeyCode::Char(d @ '1'..='5') => {
+            if let Some(tab) = InspectorTab::from_digit(d) {
+                app.inspector_tab = tab;
+                app.show_inspector = true;
+                app.zen_mode = false;
+            }
+        }
+        KeyCode::Char('z') => {
+            app.zen_mode = !app.zen_mode;
+            app.status_toast = Some(
+                if app.zen_mode {
+                    "JARVIS Zen layout"
+                } else {
+                    "Studio Inspector layout"
+                }
+                .into(),
+            );
+        }
+        KeyCode::Char('s') => {
+            orch.toggle_sleep_gate(app);
+        }
+        KeyCode::Char('w') => {
+            orch.toggle_wake_word(app);
+        }
+        KeyCode::Char('c') => {
+            orch.toggle_chimes(app);
+        }
+        KeyCode::Char('a') => {
+            orch.toggle_abliterated(app);
+        }
+        KeyCode::Char('[') => {
+            orch.adjust_speed(-TTS_SPEED_STEP, app);
+        }
+        KeyCode::Char(']') => {
+            orch.adjust_speed(TTS_SPEED_STEP, app);
+        }
+        KeyCode::Char('0') => {
+            orch.reset_speed(app);
+        }
+        KeyCode::Char('m') => {
+            orch.toggle_mute(app);
+        }
+        KeyCode::Char('e') => {
+            orch.cycle_barge_in(app);
+        }
+        KeyCode::Char('p') => {
+            orch.toggle_private_mode(app);
+        }
+        KeyCode::Char('t') => {
+            app.show_inspector = !app.show_inspector;
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.select_next_turn();
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.select_prev_turn();
+        }
+        KeyCode::Home | KeyCode::End | KeyCode::Char('g') => {
+            app.selected_turn = None;
+        }
+        KeyCode::Char('y') => {
+            orch.set_selected_turn_override(true, app);
+        }
+        KeyCode::Char('n') => {
+            orch.set_selected_turn_override(false, app);
+        }
+        KeyCode::Char('x') => {
+            orch.export_dataset_now(app);
+        }
+        KeyCode::Tab => {
+            orch.cycle_speaker(app, 1);
+        }
+        KeyCode::BackTab => {
+            orch.cycle_speaker(app, -1);
+        }
+        KeyCode::F(2) => {
+            let next = app.theme.cycle();
+            orch.apply_theme_preset(next.id(), app);
+        }
+        _ => {}
+    }
+    KeyDispatchOutcome::Continue
+}
+
 fn run_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     orch: &mut VoiceOrchestrator,
@@ -90,230 +333,8 @@ fn run_loop(
         let poll_dur = draw_interval.min(std::time::Duration::from_millis(20));
         if event::poll(poll_dur).map_err(|e| e.to_string())? {
             if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-                let alt = key.modifiers.contains(KeyModifiers::ALT);
-
-                if ctrl {
-                    match key.code {
-                        KeyCode::Char('q') | KeyCode::Char('c') => break,
-                        KeyCode::Char('p') => {
-                            app.command_palette_open = !app.command_palette_open;
-                            app.palette_query.clear();
-                            app.palette_cursor = 0;
-                            continue;
-                        }
-                        KeyCode::Char('n') => {
-                            orch.new_session(app);
-                            continue;
-                        }
-                        KeyCode::Char(']') => {
-                            orch.adjust_speed(TTS_SPEED_STEP, app);
-                            continue;
-                        }
-                        KeyCode::Char('[') => {
-                            orch.adjust_speed(-TTS_SPEED_STEP, app);
-                            continue;
-                        }
-                        KeyCode::Char('0') => {
-                            orch.reset_speed(app);
-                            continue;
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Command Palette Modal key handling
-                if app.command_palette_open {
-                    let filtered = app.filtered_palette_commands();
-                    match key.code {
-                        KeyCode::Esc => {
-                            app.command_palette_open = false;
-                            app.palette_query.clear();
-                        }
-                        KeyCode::Up => {
-                            app.palette_cursor = app.palette_cursor.saturating_sub(1);
-                        }
-                        KeyCode::Down => {
-                            if !filtered.is_empty() {
-                                app.palette_cursor =
-                                    (app.palette_cursor + 1).min(filtered.len() - 1);
-                            }
-                        }
-                        KeyCode::Enter => {
-                            let cmd_text = filtered
-                                .get(app.palette_cursor)
-                                .map(|c| c.command.clone())
-                                .unwrap_or_else(|| app.palette_query.trim().to_owned());
-                            app.command_palette_open = false;
-                            app.palette_query.clear();
-                            if !cmd_text.is_empty() {
-                                orch.submit_typed_text(cmd_text, app);
-                            }
-                        }
-                        KeyCode::Backspace => {
-                            app.palette_query.pop();
-                            app.palette_cursor = 0;
-                        }
-                        KeyCode::Char(c) if !ctrl && !alt => {
-                            app.palette_query.push(c);
-                            app.palette_cursor = 0;
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                // XSR-compatible global speed shortcuts (work even while typing in input mode).
-                match key.code {
-                    KeyCode::F(10) => {
-                        orch.adjust_speed(TTS_SPEED_STEP, app);
-                        continue;
-                    }
-                    KeyCode::F(9) => {
-                        orch.adjust_speed(-TTS_SPEED_STEP, app);
-                        continue;
-                    }
-                    KeyCode::Right if alt => {
-                        orch.adjust_speed(TTS_SPEED_STEP, app);
-                        continue;
-                    }
-                    KeyCode::Left if alt => {
-                        orch.adjust_speed(-TTS_SPEED_STEP, app);
-                        continue;
-                    }
-                    _ => {}
-                }
-
-                if app.input_mode {
-                    match key.code {
-                        KeyCode::Esc => {
-                            app.input_mode = false;
-                            app.input_buf.clear();
-                        }
-                        KeyCode::Enter => {
-                            let text = std::mem::take(&mut app.input_buf);
-                            app.input_mode = false;
-                            orch.submit_typed_text(text, app);
-                        }
-                        KeyCode::Backspace => {
-                            app.input_buf.pop();
-                        }
-                        KeyCode::Char(c) if !ctrl && !alt => {
-                            app.input_buf.push(c);
-                        }
-                        _ => {}
-                    }
-                    continue;
-                }
-
-                match key.code {
-                    KeyCode::Char(' ') | KeyCode::Esc => {
-                        orch.trigger_manual_interrupt(app);
-                    }
-                    KeyCode::Char('/') => {
-                        app.command_palette_open = true;
-                        app.palette_query.clear();
-                        app.palette_cursor = 0;
-                    }
-                    KeyCode::Char('i') => {
-                        app.input_mode = true;
-                        app.input_buf.clear();
-                    }
-                    KeyCode::Char('u') => {
-                        orch.undo_last(app);
-                    }
-                    KeyCode::Char('U') => {
-                        orch.redo_last(app);
-                    }
-                    KeyCode::Char('l') => {
-                        orch.toggle_light_dark(app);
-                    }
-                    KeyCode::Char('A') => {
-                        orch.resolve_first_approval(true, app);
-                    }
-                    KeyCode::Char('D') => {
-                        orch.resolve_first_approval(false, app);
-                    }
-                    KeyCode::Char(d @ '1'..='5') => {
-                        if let Some(tab) = InspectorTab::from_digit(d) {
-                            app.inspector_tab = tab;
-                            app.show_inspector = true;
-                            app.zen_mode = false;
-                        }
-                    }
-                    KeyCode::Char('z') => {
-                        app.zen_mode = !app.zen_mode;
-                        app.status_toast = Some(
-                            if app.zen_mode {
-                                "JARVIS Zen layout"
-                            } else {
-                                "Studio Inspector layout"
-                            }
-                            .into(),
-                        );
-                    }
-                    KeyCode::Char('s') => {
-                        orch.toggle_sleep_gate(app);
-                    }
-                    KeyCode::Char('w') => {
-                        orch.toggle_wake_word(app);
-                    }
-                    KeyCode::Char('c') => {
-                        orch.toggle_chimes(app);
-                    }
-                    KeyCode::Char('a') => {
-                        orch.toggle_abliterated(app);
-                    }
-                    KeyCode::Char('[') => {
-                        orch.adjust_speed(-TTS_SPEED_STEP, app);
-                    }
-                    KeyCode::Char(']') => {
-                        orch.adjust_speed(TTS_SPEED_STEP, app);
-                    }
-                    KeyCode::Char('0') => {
-                        orch.reset_speed(app);
-                    }
-                    KeyCode::Char('m') => {
-                        orch.toggle_mute(app);
-                    }
-                    KeyCode::Char('e') => {
-                        orch.cycle_barge_in(app);
-                    }
-                    KeyCode::Char('p') => {
-                        orch.toggle_private_mode(app);
-                    }
-                    KeyCode::Char('t') => {
-                        app.show_inspector = !app.show_inspector;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        app.select_next_turn();
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        app.select_prev_turn();
-                    }
-                    KeyCode::Home | KeyCode::End | KeyCode::Char('g') => {
-                        app.selected_turn = None;
-                    }
-                    KeyCode::Char('y') => {
-                        orch.set_selected_turn_override(true, app);
-                    }
-                    KeyCode::Char('n') => {
-                        orch.set_selected_turn_override(false, app);
-                    }
-                    KeyCode::Char('x') => {
-                        orch.export_dataset_now(app);
-                    }
-                    KeyCode::Tab => {
-                        orch.cycle_speaker(app, 1);
-                    }
-                    KeyCode::BackTab => {
-                        orch.cycle_speaker(app, -1);
-                    }
-                    KeyCode::F(2) => {
-                        let next = app.theme.cycle();
-                        orch.apply_theme_preset(next.id(), app);
-                    }
-                    _ => {}
+                if dispatch_key_event(key, orch, app) == KeyDispatchOutcome::Quit {
+                    break;
                 }
             }
         }

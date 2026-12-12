@@ -7,6 +7,8 @@ pub struct AsrModelDir {
     pub root: PathBuf,
     pub live_lm: Option<PathBuf>,
     pub final_lm: Option<PathBuf>,
+    pub live_content_fit: Option<PathBuf>,
+    pub manifest: Option<PathBuf>,
 }
 
 impl AsrModelDir {
@@ -32,20 +34,29 @@ impl AsrModelDir {
 
         let live_lm = live_candidates.into_iter().find(|p| p.is_file());
         let final_lm = final_candidates.into_iter().find(|p| p.is_file());
+        let live_content_fit = Some(root.join("lm/live-content-fit.json")).filter(|p| p.is_file());
+        let manifest = Some(root.join("MANIFEST")).filter(|p| p.is_file());
 
         Ok(Self {
             root: root.to_path_buf(),
             live_lm,
             final_lm,
+            live_content_fit,
+            manifest,
         })
+    }
+
+    pub fn has_v62_live_fit(&self) -> bool {
+        self.live_content_fit.is_some()
     }
 
     pub fn summary(&self) -> String {
         format!(
-            "{} (live_lm={}, final_lm={})",
+            "{} (live_lm={}, final_lm={}, v6.2_live_fit={})",
             self.root.display(),
             self.live_lm.is_some(),
-            self.final_lm.is_some()
+            self.final_lm.is_some(),
+            self.live_content_fit.is_some()
         )
     }
 }

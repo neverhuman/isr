@@ -2,6 +2,16 @@
 
 All notable changes to ISR are documented in this file.
 
+## [1.0.2] - 2026-12-12
+
+### Changed
+- **JSR `v6.2.0` Pin:** Upgraded pinned `neverhuman/jsr` crates (`ultra-engine`, `ultra-frontend`, `ultra-gate`) from `v5.2.0` (`5b69bf1a`) to signed release tag `v6.2.0` (`00b38c7586f7009557d901fd15795210adf111b7`), updated `ops/install-models.sh` to invoke `install.sh --version v6.2.0` with `--force` support and stale-bundle warnings, and added `lm/live-content-fit.json` detection in `AsrModelDir`, `verify-pins`, and `doctor`.
+- **XSR `v6.2.0`-Ready (`main@f2357ba0`) + `v6.1.0` "Kestrel" Pin:** Upgraded pinned `neverhuman/xsr` crates (`xsr-engine`, `xsr-audio`, `xsr-core`, `xsr-text`) from `ddc56b92` to `main@f2357ba03bb166d762d008482ac500272eb86f9f` (supporting both `v6.1.0` Kestrel and `v6.2.0` `KESTREL_W480/W720/W960/W1440` sub-hop bundles) paired with the published `v6.1.0` 48 kHz bundle (`xsr-v6.1.0-jenny-48k.tar.gz`) and fail-closed `SHA256SUMS.txt` verification in `ops/install-models.sh`.
+
+### Added
+- **Active JSR & XSR Version Readouts in TUI:** Added runtime active-bundle version detection (`detect_active_jsr_version`, `detect_active_xsr_version`, `detect_xsr_vocoder_tag`) so the Header HUD, Zen Presence panel, and Studio `5:Hub` tab display the actual loaded JSR and XSR versions (including `W1440` geometry for `v6.2.0` bundles).
+- **Zero-Audio Automated TUI Action & Hook CI Suite (`tui::action_tests`):** Extracted production `dispatch_key_event` from the terminal loop and added 9 deterministic headless integration tests exercising every TUI hotkey, Command Palette modal, Input mode + Tier-0 reflexes + Mock LLM turn, Universal Undo/Redo, Second-Channel Policy Gate approvals (`Shift+A`/`Shift+D`), Turn Curation/Export, and all 10 `LiveVoiceCommand` hub bus hooks, enforced in `ops/ci/rust-check.sh` and GitHub Actions.
+
 ## [1.0.1] - 2026-12-10
 
 ### Changed

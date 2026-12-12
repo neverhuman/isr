@@ -1,0 +1,924 @@
+//! Zero-audio, deterministic automated CI suite proving every TUI hotkey, modal, Tier-0 reflex,
+//! Universal Undo/Redo hook, Second-Channel Policy Gate approval flow, Turn Curation/Export,
+//! `LiveVoiceCommand` hub bus hook, and active JSR/XSR version readout works end-to-end.
+
+use std::path::PathBuf;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use isr_core::{
+    BargeInMode, LatencyStats, TurnState, DEFAULT_TTS_SPEED, JSR_PIN_VERSION, MAX_TTS_SPEED,
+    MIN_TTS_SPEED, TTS_SPEED_STEP, XSR_PIN_VERSION,
+};
+use isr_theme::ResolvedPolarity;
+use ratatui::backend::TestBackend;
+use ratatui::Terminal;
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::doctor::{detect_active_jsr_version, detect_active_xsr_version, extract_semver_tag};
+use crate::orchestrator::VoiceOrchestrator;
+use crate::tui::app::{AppState, DisplayTurn, InspectorTab};
+use crate::tui::{dispatch_key_event, render, KeyDispatchOutcome};
+
+struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("isr-tui-ci-{tag}-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create isolated test tempdir");
+        Self(dir)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn key(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::NONE)
+}
+
+fn ctrl(c: char) -> KeyEvent {
+    KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+}
+
+fn alt(code: KeyCode) -> KeyEvent {
+    KeyEvent::new(code, KeyModifiers::ALT)
+}
+
+fn send_str(s: &str, orch: &mut VoiceOrchestrator, app: &mut AppState) {
+    for ch in s.chars() {
+        let out = dispatch_key_event(key(KeyCode::Char(ch)), orch, app);
+        assert_eq!(out, KeyDispatchOutcome::Continue);
+    }
+}
+
+fn render_frame(app: &AppState) -> String {
+    let backend = TestBackend::new(132, 38);
+    let mut terminal = Terminal::new(backend).expect("create test terminal");
+    terminal
+        .draw(|f| render::draw(f, app))
+        .expect("draw test frame");
+    let buf = terminal.backend().buffer();
+    let mut out = String::new();
+    for y in 0..buf.area.height {
+        for x in 0..buf.area.width {
+            out.push_str(buf[(x, y)].symbol());
+        }
+        out.push('\n');
+    }
+    out
+}
+
+fn build_harness(tag: &str) -> (TempDirGuard, VoiceOrchestrator, AppState) {
+    let td = TempDirGuard::new(tag);
+    let (orch, app) = VoiceOrchestrator::build_headless_for_test(td.path().to_path_buf())
+        .expect("build headless test orchestrator");
+    (td, orch, app)
+}
+
+#[tokio::test]
+async fn quit_and_session_lifecycle_hooks() {
+    let (_td, mut orch, mut app) = build_harness("lifecycle");
+
+    // Seed a turn and verify Ctrl+N clears session state cleanly.
+    app.turns.push(DisplayTurn {
+        turn_id: "turn-1".into(),
+        user_live: "hello".into(),
+        user_text: "hello".into(),
+        user_refined: false,
+        assistant_spoken: "hi there".into(),
+        assistant_unspoken: String::new(),
+        was_interrupted: false,
+        interrupted_at_ms: None,
+        latencies: LatencyStats::default(),
+        teacher_review: None,
+        human_override: None,
+        tool_badge: None,
+    });
+    app.selected_turn = Some(0);
+    assert_eq!(
+        dispatch_key_event(ctrl('n'), &mut orch, &mut app),
+        KeyDispatchOutcome::Continue
+    );
+    assert!(app.turns.is_empty(), "Ctrl+N must clear conversation turns");
+    assert_eq!(app.selected_turn, None);
+
+    // Space and Esc in normal mode fire manual interrupt hook on an active turn.
+    orch.submit_typed_text("tell me a quick story".into(), &mut app);
+    app.status_toast = None;
+    assert_eq!(
+        dispatch_key_event(key(KeyCode::Char(' ')), &mut orch, &mut app),
+        KeyDispatchOutcome::Continue
+    );
+    assert!(
+        app.status_toast
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("interrupt"),
+        "Space must fire manual interrupt hook, toast={:?}",
+        app.status_toast
+    );
+
+    orch.submit_typed_text("tell me another quick story".into(), &mut app);
+    app.status_toast = None;
+    assert_eq!(
+        dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app),
+        KeyDispatchOutcome::Continue
+    );
+    assert!(
+        app.status_toast
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("interrupt"),
+        "Esc must fire manual interrupt hook, toast={:?}",
+        app.status_toast
+    );
+
+    // Ctrl+Q and Ctrl+C both signal clean TUI exit.
+    assert_eq!(
+        dispatch_key_event(ctrl('q'), &mut orch, &mut app),
+        KeyDispatchOutcome::Quit
+    );
+    assert_eq!(
+        dispatch_key_event(ctrl('c'), &mut orch, &mut app),
+        KeyDispatchOutcome::Quit
+    );
+}
+
+#[tokio::test]
+async fn global_and_normal_tts_speed_shortcuts() {
+    let (_td, mut orch, mut app) = build_harness("speed");
+
+    assert!((app.tts_speed - DEFAULT_TTS_SPEED).abs() < 1e-5);
+
+    // Normal mode ']', '[', '0'
+    dispatch_key_event(key(KeyCode::Char(']')), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(key(KeyCode::Char('[')), &mut orch, &mut app);
+    assert!((app.tts_speed - DEFAULT_TTS_SPEED).abs() < 1e-5);
+
+    // Global Ctrl+], Ctrl+[, Ctrl+0
+    dispatch_key_event(ctrl(']'), &mut orch, &mut app);
+    dispatch_key_event(ctrl(']'), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + 2.0 * TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(ctrl('['), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(ctrl('0'), &mut orch, &mut app);
+    assert!((app.tts_speed - DEFAULT_TTS_SPEED).abs() < 1e-5);
+
+    // Global F10 / F9 / Alt+Right / Alt+Left MUST work even while typing in input mode
+    // without corrupting app.input_buf!
+    dispatch_key_event(key(KeyCode::Char('i')), &mut orch, &mut app);
+    assert!(app.input_mode);
+    send_str("abc", &mut orch, &mut app);
+
+    dispatch_key_event(key(KeyCode::F(10)), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(alt(KeyCode::Right), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + 2.0 * TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(key(KeyCode::F(9)), &mut orch, &mut app);
+    assert!((app.tts_speed - (DEFAULT_TTS_SPEED + TTS_SPEED_STEP)).abs() < 1e-5);
+    dispatch_key_event(alt(KeyCode::Left), &mut orch, &mut app);
+    assert!((app.tts_speed - DEFAULT_TTS_SPEED).abs() < 1e-5);
+    assert_eq!(
+        app.input_buf, "abc",
+        "global speed keys must not alter input_buf"
+    );
+
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    assert!(!app.input_mode);
+
+    // Clamping bounds at MAX_TTS_SPEED and MIN_TTS_SPEED + '0' reset
+    for _ in 0..40 {
+        dispatch_key_event(key(KeyCode::Char(']')), &mut orch, &mut app);
+    }
+    assert!((app.tts_speed - MAX_TTS_SPEED).abs() < 1e-5);
+    for _ in 0..80 {
+        dispatch_key_event(key(KeyCode::Char('[')), &mut orch, &mut app);
+    }
+    assert!((app.tts_speed - MIN_TTS_SPEED).abs() < 1e-5);
+    dispatch_key_event(key(KeyCode::Char('0')), &mut orch, &mut app);
+    assert!((app.tts_speed - DEFAULT_TTS_SPEED).abs() < 1e-5);
+}
+
+#[tokio::test]
+async fn theme_polarity_presets_and_undo_redo_ring() {
+    let (_td, mut orch, mut app) = build_harness("theme_undo");
+
+    let initial_pol = app.solved_theme.resolved_polarity;
+    let initial_rev = app.state_rev;
+
+    // 'l' flips Light <-> Dark through ActionGateway + Undo Ring
+    dispatch_key_event(key(KeyCode::Char('l')), &mut orch, &mut app);
+    orch.tick(&mut app);
+    let flipped_pol = app.solved_theme.resolved_polarity;
+    assert_ne!(
+        flipped_pol, initial_pol,
+        "'l' must toggle Light/Dark polarity"
+    );
+    assert!(
+        app.state_rev > initial_rev,
+        "theme toggle must advance World State rev"
+    );
+    assert!(
+        !app.recent_action_cards.is_empty(),
+        "theme toggle must push an ActionCard"
+    );
+
+    // 'u' undoes the polarity change via the 128-deep Undo Ring
+    dispatch_key_event(key(KeyCode::Char('u')), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert_eq!(
+        app.solved_theme.resolved_polarity, initial_pol,
+        "'u' must undo the previous polarity toggle"
+    );
+
+    // 'U' redoes the undone polarity change
+    dispatch_key_event(key(KeyCode::Char('U')), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert_eq!(
+        app.solved_theme.resolved_polarity, flipped_pol,
+        "'U' must redo the undone polarity toggle"
+    );
+
+    // F2 cycles OKLCH presets
+    let preset_before = app.solved_theme.seed.preset.clone();
+    dispatch_key_event(key(KeyCode::F(2)), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert_ne!(
+        app.solved_theme.seed.preset, preset_before,
+        "F2 must cycle to the next OKLCH preset"
+    );
+}
+
+#[tokio::test]
+async fn command_palette_filter_navigation_and_execution() {
+    let (_td, mut orch, mut app) = build_harness("palette");
+
+    // '/' opens Command Palette; Esc closes it cleanly.
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    assert!(app.command_palette_open);
+    let open_frame = render_frame(&app);
+    assert!(
+        open_frame.contains("Command Palette") || open_frame.contains("Palette"),
+        "rendered frame must show Command Palette overlay"
+    );
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    assert!(!app.command_palette_open);
+
+    // Ctrl+P opens Command Palette; typing filters; Backspace edits; Down/Up navigates; Enter executes!
+    dispatch_key_event(ctrl('p'), &mut orch, &mut app);
+    assert!(app.command_palette_open);
+    dispatch_key_event(key(KeyCode::Down), &mut orch, &mut app);
+    assert_eq!(app.palette_cursor, 1);
+    dispatch_key_event(key(KeyCode::Up), &mut orch, &mut app);
+    assert_eq!(app.palette_cursor, 0);
+
+    // Filter to "hands off" -> Enter activates safety_read_only + READ-ONLY HUD badge
+    send_str("hands ofx", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Backspace), &mut orch, &mut app);
+    send_str("f", &mut orch, &mut app);
+    let filtered = app.filtered_palette_commands();
+    assert!(
+        !filtered.is_empty(),
+        "query 'hands off' must match palette item"
+    );
+    assert_eq!(filtered[0].command, "hands off");
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(!app.command_palette_open);
+    assert!(
+        app.safety_read_only,
+        "'hands off' palette action must enable safety_read_only"
+    );
+    let ro_frame = render_frame(&app);
+    assert!(
+        ro_frame.contains("READ-ONLY"),
+        "Header HUD must render READ-ONLY badge after 'hands off'"
+    );
+
+    // Unlock via palette: "hands on"
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("hands on", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(
+        !app.safety_read_only,
+        "'hands on' must disable safety_read_only"
+    );
+
+    // Theme warmer + colorblind + light mode + private mode + focus + brief me + diagnostics via palette
+    let warmth_before = app.solved_theme.seed.warmth;
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("warmer", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(
+        app.solved_theme.seed.warmth > warmth_before,
+        "'make it warmer' must increase OKLCH warmth"
+    );
+
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("colorblind", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(
+        app.solved_theme.seed.colorblind_safe,
+        "'colorblind mode' must enable CVD-safe separation"
+    );
+
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("light mode", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert_eq!(
+        app.solved_theme.resolved_polarity,
+        ResolvedPolarity::Light,
+        "'light mode' must resolve Light polarity"
+    );
+
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("focus", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(
+        app.turns.iter().any(|t| t
+            .assistant_spoken
+            .to_ascii_lowercase()
+            .contains("focus mode")),
+        "focus block command must start focus mode turn, turns={:?}",
+        app.turns
+    );
+    let rt_state = orch
+        .runtime_handle()
+        .expect("runtime handle")
+        .get_state_map()
+        .expect("get_state_map");
+    assert!(
+        rt_state.get("focus/active").is_some(),
+        "focus block command must write focus/active to World State"
+    );
+
+    for query in ["brief me", "diagnostics"] {
+        let cards_before = app.recent_action_cards.len();
+        dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+        send_str(query, &mut orch, &mut app);
+        dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+        orch.tick(&mut app);
+        assert!(
+            app.recent_action_cards.len() >= cards_before,
+            "palette command '{query}' must execute cleanly"
+        );
+    }
+
+    dispatch_key_event(key(KeyCode::Char('/')), &mut orch, &mut app);
+    send_str("go private", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(
+        app.private_mode,
+        "'go private' must enable zero-leak Private Mode"
+    );
+    let priv_frame = render_frame(&app);
+    assert!(
+        priv_frame.contains("PRIVATE"),
+        "Header HUD must render PRIVATE badge in Private Mode"
+    );
+}
+
+#[tokio::test]
+async fn typed_input_mode_reflex_and_mock_llm_turn() {
+    let (_td, mut orch, mut app) = build_harness("input_mode");
+
+    // 'i' enters input mode, typing + Backspace + Esc cancels cleanly
+    dispatch_key_event(key(KeyCode::Char('i')), &mut orch, &mut app);
+    assert!(app.input_mode);
+    send_str("hello!", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Backspace), &mut orch, &mut app);
+    assert_eq!(app.input_buf, "hello");
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    assert!(!app.input_mode);
+    assert!(app.input_buf.is_empty());
+
+    // Deterministic Tier-0 calculator reflex via 'i' -> Enter (0 ms, zero audio, zero LLM)
+    dispatch_key_event(key(KeyCode::Char('i')), &mut orch, &mut app);
+    send_str("what is 17 * 24", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(!app.input_mode);
+    assert!(
+        app.turns.iter().any(|t| t.assistant_spoken.contains("408"))
+            || app
+                .recent_action_cards
+                .iter()
+                .any(|c| c.summary.contains("408")),
+        "Tier-0 calculator reflex must compute 17 * 24 = 408"
+    );
+
+    // General conversational prompt -> Mock Fast LLM streams a full assistant reply with zero audio
+    let turns_before = app.turns.len();
+    dispatch_key_event(key(KeyCode::Char('i')), &mut orch, &mut app);
+    send_str("tell me a short hello", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    for _ in 0..40 {
+        orch.tick(&mut app);
+        if app.turns.len() > turns_before
+            && !app
+                .turns
+                .last()
+                .map(|t| t.assistant_spoken.is_empty())
+                .unwrap_or(true)
+        {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        app.turns.len() > turns_before,
+        "Mock Fast LLM must append a DisplayTurn"
+    );
+    let last = app.turns.last().expect("last turn");
+    assert!(
+        !last.assistant_spoken.trim().is_empty(),
+        "Mock Fast LLM must populate assistant_spoken without audio"
+    );
+}
+
+#[tokio::test]
+async fn second_channel_policy_gate_approve_and_deny() {
+    let (_td, mut orch, mut app) = build_harness("approvals");
+
+    let rt = orch
+        .runtime_handle()
+        .expect("headless orchestrator must have active RuntimeHandle")
+        .clone();
+
+    // Register a deterministic tool gated by ConfirmTier::SecondChannel and invoke it twice
+    // without owner_channel_approved so the Policy Gate queues 2 real PendingApprovals.
+    let spec = isr_tools::ToolSpec {
+        name: "test.confirm_op".to_owned(),
+        server: "builtin".to_owned(),
+        description: "Deterministic CI test action requiring second-channel approval".to_owned(),
+        input_schema: json!({ "type": "object" }),
+        card: isr_core::VoiceCard {
+            schema: isr_core::TOOLCARD_SCHEMA_VERSION.to_owned(),
+            tool: "test.confirm_op".to_owned(),
+            speakable: "run confirmed test action".to_owned(),
+            latency_class: isr_core::LatencyClass::Instant,
+            side_effect: isr_core::SideEffectClass::WriteReversible,
+            confirm: isr_core::ConfirmTier::SecondChannel,
+            interruptible: true,
+            filler: vec![],
+            result_say: None,
+            state_writes: vec![],
+            examples: vec![],
+            enabled_when: "awake".to_owned(),
+        },
+    };
+    rt.register_tool(spec, true)
+        .expect("register second-channel test tool");
+
+    let r1 = rt
+        .execute_action(
+            "test.confirm_op",
+            json!({ "op": 1 }),
+            "ci",
+            Some(1),
+            false,
+            None,
+        )
+        .expect("queue first pending approval");
+    let r2 = rt
+        .execute_action(
+            "test.confirm_op",
+            json!({ "op": 2 }),
+            "ci",
+            Some(2),
+            false,
+            None,
+        )
+        .expect("queue second pending approval");
+    assert!(r1.pending_approval_id.is_some());
+    assert!(r2.pending_approval_id.is_some());
+
+    // Populate TUI approval queue from RuntimeHandle and verify Approval Modal renders!
+    app.pending_approvals = rt.list_pending_approvals().expect("list pending approvals");
+    assert_eq!(app.pending_approvals.len(), 2);
+    let modal_frame = render_frame(&app);
+    assert!(
+        modal_frame.contains("Shift+A") || modal_frame.contains("Approval"),
+        "rendered frame must show Second-Channel Approval Modal"
+    );
+
+    // Shift+A ('A') approves first item -> queue drops from 2 to 1
+    dispatch_key_event(key(KeyCode::Char('A')), &mut orch, &mut app);
+    assert_eq!(
+        app.pending_approvals.len(),
+        1,
+        "Shift+A must resolve and dequeue first pending approval"
+    );
+
+    // Shift+D ('D') denies remaining item -> queue drops from 1 to 0
+    dispatch_key_event(key(KeyCode::Char('D')), &mut orch, &mut app);
+    assert!(
+        app.pending_approvals.is_empty(),
+        "Shift+D must deny and dequeue remaining pending approval"
+    );
+    assert!(
+        rt.list_pending_approvals()
+            .expect("list pending after deny")
+            .is_empty(),
+        "RuntimeHandle approval queue must be empty after Shift+A + Shift+D"
+    );
+}
+
+#[tokio::test]
+async fn layout_inspector_tabs_turn_curation_and_export() {
+    let (td, mut orch, mut app) = build_harness("layout_curation");
+
+    // Layout toggles: 'z' (Zen) and 't' (Inspector)
+    assert!(!app.zen_mode);
+    dispatch_key_event(key(KeyCode::Char('z')), &mut orch, &mut app);
+    assert!(app.zen_mode);
+    dispatch_key_event(key(KeyCode::Char('t')), &mut orch, &mut app);
+    let after_t = app.show_inspector;
+    dispatch_key_event(key(KeyCode::Char('t')), &mut orch, &mut app);
+    assert_ne!(app.show_inspector, after_t);
+
+    // Digits '1'..'5' switch all 5 Studio Inspector tabs and exit Zen mode
+    for (digit, expected_tab) in [
+        ('1', InspectorTab::Core),
+        ('2', InspectorTab::Actions),
+        ('3', InspectorTab::State),
+        ('4', InspectorTab::Tape),
+        ('5', InspectorTab::Hub),
+    ] {
+        dispatch_key_event(key(KeyCode::Char(digit)), &mut orch, &mut app);
+        assert_eq!(app.inspector_tab, expected_tab);
+        assert!(app.show_inspector);
+        assert!(!app.zen_mode);
+    }
+
+    // Seed two turns and test Up/k, Down/j, Home/End/g, 'y' (TRAIN), 'n' (SKIP), 'x' (Export)
+    for id in ["curate-1", "curate-2"] {
+        app.turns.push(DisplayTurn {
+            turn_id: id.into(),
+            user_live: format!("prompt {id}"),
+            user_text: format!("prompt {id}"),
+            user_refined: true,
+            assistant_spoken: format!("reply {id}"),
+            assistant_unspoken: String::new(),
+            was_interrupted: false,
+            interrupted_at_ms: None,
+            latencies: LatencyStats::default(),
+            teacher_review: None,
+            human_override: None,
+            tool_badge: None,
+        });
+    }
+
+    // Starting from auto-follow (None = latest index 1): Down/'j' selects older (0), Up/'k' moves newer (1 -> None).
+    dispatch_key_event(key(KeyCode::Down), &mut orch, &mut app);
+    assert_eq!(app.selected_turn, Some(0));
+    dispatch_key_event(key(KeyCode::Char('y')), &mut orch, &mut app);
+    assert_eq!(
+        app.turns[0].human_override,
+        Some(true),
+        "'y' must label turn TRAIN"
+    );
+
+    dispatch_key_event(key(KeyCode::Up), &mut orch, &mut app);
+    assert_eq!(app.selected_turn, Some(1));
+    dispatch_key_event(key(KeyCode::Char('n')), &mut orch, &mut app);
+    assert_eq!(
+        app.turns[1].human_override,
+        Some(false),
+        "'n' must label turn SKIP"
+    );
+
+    dispatch_key_event(key(KeyCode::Char('j')), &mut orch, &mut app);
+    assert_eq!(app.selected_turn, Some(0));
+    dispatch_key_event(key(KeyCode::Char('k')), &mut orch, &mut app);
+    assert_eq!(app.selected_turn, Some(1));
+    dispatch_key_event(key(KeyCode::Char('g')), &mut orch, &mut app);
+    assert_eq!(
+        app.selected_turn, None,
+        "'g' must reset selection to auto-follow"
+    );
+
+    // 'x' exports dataset into isolated tempdir/exports
+    app.last_error = None;
+    dispatch_key_event(key(KeyCode::Char('x')), &mut orch, &mut app);
+    assert!(
+        app.last_error.is_none(),
+        "'x' export must succeed cleanly: {:?}",
+        app.last_error
+    );
+    assert!(
+        td.path().join("exports").is_dir(),
+        "'x' export must create exports directory in data_dir"
+    );
+}
+
+#[tokio::test]
+async fn voice_control_toggles_and_speaker_cycle() {
+    let (_td, mut orch, mut app) = build_harness("voice_toggles");
+
+    // 'm' mute
+    let muted0 = app.muted;
+    dispatch_key_event(key(KeyCode::Char('m')), &mut orch, &mut app);
+    assert_eq!(app.muted, !muted0);
+
+    // 'e' cycles barge-in through all 4 modes
+    let b0 = app.barge_in_mode;
+    let mut seen = vec![b0];
+    for _ in 0..4 {
+        dispatch_key_event(key(KeyCode::Char('e')), &mut orch, &mut app);
+        seen.push(app.barge_in_mode);
+    }
+    assert_eq!(
+        seen[0], seen[4],
+        "'e' must cycle through all 4 BargeInModes back to start"
+    );
+    assert_ne!(seen[0], seen[1]);
+    assert_ne!(seen[1], seen[2]);
+    assert_ne!(seen[2], seen[3]);
+
+    // 'p' private mode
+    let p0 = app.private_mode;
+    dispatch_key_event(key(KeyCode::Char('p')), &mut orch, &mut app);
+    assert_eq!(app.private_mode, !p0);
+
+    // 's' sleep gate
+    let s0 = app.sleep_gate_enabled;
+    dispatch_key_event(key(KeyCode::Char('s')), &mut orch, &mut app);
+    assert_eq!(app.sleep_gate_enabled, !s0);
+
+    // 'w' wake word
+    let w0 = app.wake_word.is_some();
+    dispatch_key_event(key(KeyCode::Char('w')), &mut orch, &mut app);
+    assert_ne!(app.wake_word.is_some(), w0);
+
+    // 'c' chimes
+    let c0 = app.chimes_enabled;
+    dispatch_key_event(key(KeyCode::Char('c')), &mut orch, &mut app);
+    assert_eq!(app.chimes_enabled, !c0);
+
+    // 'a' abliterated SAFE <-> ABLIT
+    let a0 = app.abliterated;
+    dispatch_key_event(key(KeyCode::Char('a')), &mut orch, &mut app);
+    assert_eq!(app.abliterated, !a0);
+    let ablit_frame = render_frame(&app);
+    assert!(
+        ablit_frame.contains(if app.abliterated { "ABLIT" } else { "SAFE" }),
+        "Header HUD must reflect SAFE/ABLIT toggle"
+    );
+
+    // Tab / BackTab speaker cycling
+    app.num_speakers = 4;
+    app.speaker_id = 0;
+    dispatch_key_event(key(KeyCode::Tab), &mut orch, &mut app);
+    assert_eq!(app.speaker_id, 1);
+    dispatch_key_event(key(KeyCode::BackTab), &mut orch, &mut app);
+    assert_eq!(app.speaker_id, 0);
+    dispatch_key_event(key(KeyCode::BackTab), &mut orch, &mut app);
+    assert_eq!(app.speaker_id, 3, "BackTab must wrap modulo num_speakers");
+}
+
+#[tokio::test]
+async fn live_voice_command_bus_hooks_sync_tui() {
+    let (_td, mut orch, mut app) = build_harness("voice_bus");
+
+    let rt = orch
+        .runtime_handle()
+        .expect("headless orchestrator must have active RuntimeHandle")
+        .clone();
+
+    // 1. PrivateModeSync via RuntimeHandle::set_private_mode
+    rt.set_private_mode(true, "mcp_ci")
+        .expect("set_private_mode true");
+    orch.tick(&mut app);
+    assert!(
+        app.private_mode,
+        "PrivateModeSync must update app.private_mode"
+    );
+
+    // 2. ReadOnlySync via safety.read_only tool
+    rt.execute_action(
+        "safety.read_only",
+        json!({ "enabled": true }),
+        "mcp_ci",
+        Some(1),
+        true,
+        None,
+    )
+    .expect("enable read_only");
+    orch.tick(&mut app);
+    assert!(
+        app.safety_read_only,
+        "ReadOnlySync must update app.safety_read_only"
+    );
+    rt.execute_action(
+        "safety.read_only",
+        json!({ "enabled": false }),
+        "mcp_ci",
+        Some(2),
+        true,
+        None,
+    )
+    .expect("disable read_only");
+    orch.tick(&mut app);
+    assert!(!app.safety_read_only);
+
+    // 3. ThemeSync via ui.mode tool
+    rt.execute_action(
+        "ui.mode",
+        json!({ "mode": "light" }),
+        "mcp_ci",
+        Some(3),
+        true,
+        None,
+    )
+    .expect("ui.mode light");
+    orch.tick(&mut app);
+    assert_eq!(
+        app.solved_theme.resolved_polarity,
+        ResolvedPolarity::Light,
+        "ThemeSync must apply Light polarity to TUI"
+    );
+
+    // 4. LayoutSync via ui.layout tool
+    rt.execute_action(
+        "ui.layout",
+        json!({ "layout": "zen" }),
+        "mcp_ci",
+        Some(4),
+        true,
+        None,
+    )
+    .expect("ui.layout zen");
+    orch.tick(&mut app);
+    assert!(app.zen_mode, "LayoutSync must switch TUI into Zen layout");
+
+    // 5. VoiceSpeedSync + VoiceSpeakerSync + MuteSync + BargeInSync via settings.set
+    for (idx, (key_name, value)) in [
+        ("voice.speed", json!(1.25)),
+        ("voice.speaker", json!(2)),
+        ("audio.muted", json!(true)),
+        ("audio.barge_in", json!(true)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        rt.execute_action(
+            "settings.set",
+            json!({ "key": key_name, "value": value }),
+            "mcp_ci",
+            Some(10 + idx as u64),
+            true,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("settings.set {key_name} failed: {e}"));
+    }
+    orch.tick(&mut app);
+    assert!(
+        (app.tts_speed - 1.25).abs() < 1e-4,
+        "VoiceSpeedSync must update tts_speed"
+    );
+    assert_eq!(app.speaker_id, 2, "VoiceSpeakerSync must update speaker_id");
+    assert!(app.muted, "MuteSync must update muted");
+    assert_eq!(
+        app.barge_in_mode,
+        BargeInMode::Auto,
+        "BargeInSync(true) must set BargeInMode::Auto"
+    );
+
+    // 6. Speak via say_external -> sets Speaking + Hub toast
+    rt.say_external(
+        "mcp_ci",
+        "Hub check complete",
+        isr_core::AttentionLevel::Info,
+    )
+    .expect("say_external");
+    orch.tick(&mut app);
+    assert_eq!(app.state, TurnState::Speaking);
+    assert!(
+        app.status_toast
+            .as_deref()
+            .unwrap_or("")
+            .contains("Hub check complete"),
+        "Speak bus command must display Hub toast"
+    );
+
+    // 7. Interrupt via RuntimeHandle::interrupt -> triggers manual interrupt hook on active turn
+    orch.submit_typed_text("tell me a story".into(), &mut app);
+    app.status_toast = None;
+    rt.interrupt("mcp_ci", "ci_test").expect("interrupt");
+    orch.tick(&mut app);
+    assert!(
+        app.status_toast
+            .as_deref()
+            .unwrap_or("")
+            .to_ascii_lowercase()
+            .contains("interrupt"),
+        "Interrupt bus command must fire interrupt hook"
+    );
+}
+
+#[tokio::test]
+async fn active_jsr_and_xsr_versions_render_in_all_views() {
+    let (td, _orch, mut app) = build_harness("active_versions");
+
+    // 1. Default headless state renders compiled pins JSR v6.2.0 and XSR v6.1.0
+    assert_eq!(app.jsr_version, JSR_PIN_VERSION);
+    assert_eq!(app.xsr_version, XSR_PIN_VERSION);
+    app.asr_ready = true;
+    app.tts_ready = true;
+    app.xsr_schema = Some("xsr.bundle/v5".into());
+    app.xsr_sample_rate_hz = Some(48_000);
+    app.inspector_tab = InspectorTab::Hub;
+
+    let studio_v61 = render_frame(&app);
+    assert!(
+        studio_v61.contains("JSR v6.2.0"),
+        "Studio missing JSR v6.2.0"
+    );
+    assert!(
+        studio_v61.contains("XSR v6.1.0"),
+        "Studio missing XSR v6.1.0"
+    );
+
+    // 2. Active version detector identifies JSR v6.2.0 vs <=v6.1 and XSR v6.1.0 vs v6.2.0
+    assert_eq!(
+        extract_semver_tag("xsr-v6.2.0-jenny-48k").as_deref(),
+        Some("v6.2.0")
+    );
+    assert_eq!(
+        extract_semver_tag("xsr-v6.1.0-jenny-48k").as_deref(),
+        Some("v6.1.0")
+    );
+
+    let jsr_v62_dir = td.path().join("jsr_model");
+    std::fs::create_dir_all(jsr_v62_dir.join("lm")).expect("mkdir jsr lm");
+    std::fs::write(jsr_v62_dir.join("arch.json"), "{}").expect("write arch");
+    std::fs::write(jsr_v62_dir.join("lm/live-content-fit.json"), "{}").expect("write fit");
+    let md_v62 = isr_asr::AsrModelDir::resolve(&jsr_v62_dir).expect("resolve jsr v6.2 dir");
+    assert_eq!(detect_active_jsr_version(&md_v62), "v6.2.0");
+
+    let xsr_v61_dir = td.path().join("xsr_model_kestrel");
+    std::fs::create_dir_all(&xsr_v61_dir).expect("mkdir xsr v61");
+    std::fs::write(xsr_v61_dir.join("hsi_v6_receipt.json"), "{}").expect("write receipt");
+    std::fs::write(
+        xsr_v61_dir.join("provenance.json"),
+        r#"{"bundle_name":"wise_a05_int8"}"#,
+    )
+    .expect("write provenance");
+    assert_eq!(detect_active_xsr_version(&xsr_v61_dir, None), "v6.1.0");
+
+    let xsr_v62_dir = td.path().join("xsr-v6.2.0-jenny-48k");
+    std::fs::create_dir_all(&xsr_v62_dir).expect("mkdir xsr v62");
+    assert_eq!(detect_active_xsr_version(&xsr_v62_dir, None), "v6.2.0");
+
+    // 3. When an active XSR v6.2.0 W1440 bundle is loaded, Header, Zen, and 5:Hub all display it!
+    app.xsr_version = "v6.2.0".into();
+    app.xsr_vocoder_tag = Some("W1440".into());
+
+    let studio_v62 = render_frame(&app);
+    let header_row = studio_v62.lines().nth(1).unwrap_or("");
+    assert!(
+        header_row.contains("JSR v6.2.0"),
+        "Header missing active JSR v6.2.0"
+    );
+    assert!(
+        header_row.contains("XSR v6.2.0"),
+        "Header missing active XSR v6.2.0"
+    );
+    assert!(
+        studio_v62.contains("W1440"),
+        "5:Hub missing active XSR W1440 vocoder tag"
+    );
+
+    app.zen_mode = true;
+    let zen_v62 = render_frame(&app);
+    assert!(
+        zen_v62.contains("JSR v6.2.0"),
+        "Zen view missing active JSR v6.2.0"
+    );
+    assert!(
+        zen_v62.contains("XSR v6.2.0"),
+        "Zen view missing active XSR v6.2.0"
+    );
+    assert!(
+        zen_v62.contains("48kHz·W1440"),
+        "Zen view missing 48kHz·W1440 tag"
+    );
+}

@@ -11,6 +11,9 @@ cargo clippy --workspace --all-targets -- -D warnings
 echo "[ci:rust] running workspace tests..."
 cargo test --workspace
 
+echo "[ci:rust] running zero-audio automated TUI action & hook proof..."
+cargo test -p isr-cli tui::action_tests -- --nocapture
+
 echo "[ci:rust] verifying pins & headless smoke render..."
 cargo run -p isr-cli -- verify-pins
 cargo run -p isr-cli -- tui --no-audio --fast-backend mock --teacher-provider mock --smoke-render

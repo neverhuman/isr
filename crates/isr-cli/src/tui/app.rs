@@ -213,6 +213,7 @@ pub struct AppState {
     pub xsr_version: String,
     pub xsr_schema: Option<String>,
     pub xsr_sample_rate_hz: Option<u32>,
+    pub xsr_vocoder_tag: Option<String>,
 
     pub live_partial: String,
     pub turns: Vec<DisplayTurn>,
@@ -309,6 +310,7 @@ impl AppState {
             xsr_version: XSR_PIN_VERSION.to_owned(),
             xsr_schema: None,
             xsr_sample_rate_hz: None,
+            xsr_vocoder_tag: None,
             live_partial: String::new(),
             turns: Vec::new(),
             selected_turn: None,

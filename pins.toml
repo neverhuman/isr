@@ -6,17 +6,20 @@ version = "isr.pins/v1"
 
 [jsr]
 repo = "https://github.com/neverhuman/jsr"
-git_rev = "5b69bf1a92507140e4d40baa68c5b431c9d26a1e"
-model_release_tag = "v5.2.0"
+git_rev = "00b38c7586f7009557d901fd15795210adf111b7"
+model_release_tag = "v6.2.0"
+bundle_asset = "isosyll-v6.2.0-model.tar.gz"
+bundle_sha256 = "b3e830c73116fa6c365ae54676e8b9811bc534e417e4bf5d12dc29c6f45bb2b9"
 default_model_dir = "~/.local/share/isosyll/model"
 
 [xsr]
-# Engine rev pins neverhuman/xsr main@ddc56b92 (supports both xsr.bundle/v5 and xsr.bundle/v6);
-# bump model_release_tag + bundle_asset once v6.0.0 is published on neverhuman/xsr.
+# Engine rev pins neverhuman/xsr main@f2357ba0 (supports v6.1.0 + v6.2.0 KESTREL_W480/W720/W960/W1440);
+# bump model_release_tag + bundle_asset once v6.2.0 is published on neverhuman/xsr.
 repo = "https://github.com/neverhuman/xsr"
-git_rev = "ddc56b92e9aeb4cd26e4d1a34685cb32a355c889"
-model_release_tag = "v5.0.0"
-bundle_asset = "xsr-v5.0.0-jenny-48k.tar.gz"
+git_rev = "f2357ba03bb166d762d008482ac500272eb86f9f"
+model_release_tag = "v6.1.0"
+bundle_asset = "xsr-v6.1.0-jenny-48k.tar.gz"
+bundle_sha256 = "aefa5af53d734e6fb611c8b16e2966d2a83bf8d7b99cf2d4a1ca2eea71d7ca71"
 default_model_dir = "~/.local/share/xsr/model"
 
 [fast_llm]
