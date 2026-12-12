@@ -15,11 +15,15 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: '2'
+  RUST_TEST_THREADS: '2'
 
 jobs:
   security:
     name: Security & Supply-Chain Gate
-    runs-on: ubuntu-latest
+    runs-on:
+      group: neverhuman-lan
+      labels: [self-hosted, Linux, X64, lan-ci, ubuntu24]
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -37,12 +41,19 @@ jobs:
 
   verify:
     name: Local-Parity Verification (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    runs-on:
+      group: neverhuman-lan
+      labels: ${{ fromJSON(matrix.runner_labels) }}
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        include:
+          - os: ubuntu-latest
+            runner_labels: '["self-hosted","Linux","X64","lan-ci","ubuntu24"]'
+          # Native macOS requires an owned macOS runner; there is no hosted fallback.
+          - os: macos-15
+            runner_labels: '["self-hosted","macOS","ARM64","lan-ci"]'
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -68,7 +79,9 @@ jobs:
 
   jankurai:
     name: Jankurai Repository Quality Audit
-    runs-on: ubuntu-latest
+    runs-on:
+      group: neverhuman-lan
+      labels: [self-hosted, Linux, X64, lan-ci, ubuntu24]
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
