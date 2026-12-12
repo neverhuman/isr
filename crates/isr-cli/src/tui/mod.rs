@@ -133,11 +133,8 @@ fn run_loop(
                         KeyCode::Up => {
                             app.palette_cursor = app.palette_cursor.saturating_sub(1);
                         }
-                        KeyCode::Down => {
-                            if !filtered.is_empty() {
-                                app.palette_cursor =
-                                    (app.palette_cursor + 1).min(filtered.len() - 1);
-                            }
+                        KeyCode::Down if !filtered.is_empty() => {
+                            app.palette_cursor = (app.palette_cursor + 1).min(filtered.len() - 1);
                         }
                         KeyCode::Enter => {
                             let cmd_text = filtered
