@@ -13,8 +13,9 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use isr_core::{
-    AdmissionDecision, AggregateVerdict, AutoMetrics, PairwiseJudgment, PersonaConfig,
-    SpeakabilityCheck, TurnOutcome, TurnView,
+    AdmissionDecision, AggregateVerdict, AutoMetrics, DeliveryAlignment, DeliveryEvidenceGrade,
+    PairwiseJudgment, PersonaConfig, SpeakabilityCheck, TapeEvent, TapePayload, TurnOutcome,
+    TurnView,
 };
 use serde::{Deserialize, Serialize};
 
@@ -105,18 +106,35 @@ pub fn detect_signals(
     persona: &PersonaConfig,
     recent_openers: &[String],
 ) -> (Vec<String>, AutoMetrics) {
+    detect_signals_with_events(turn, next_user_utterance, persona, recent_openers, &[])
+}
+
+const PLAYBACK_HZ: u64 = 16_000;
+
+/// Use normalized, presentation-backed playback counts. Rendered or queued PCM,
+/// headless transcripts and missing delivery evidence cannot establish duration.
+pub fn detect_signals_with_events(
+    turn: &TurnView,
+    next_user_utterance: Option<&str>,
+    persona: &PersonaConfig,
+    recent_openers: &[String],
+    events: &[TapeEvent],
+) -> (Vec<String>, AutoMetrics) {
     let mut signals = Vec::new();
     let spoken = turn.spoken_text.trim();
-    let words: Vec<&str> = spoken.split_whitespace().collect();
+    let speech_seconds = matches!(
+        turn.evidence_grade,
+        Some(
+            DeliveryEvidenceGrade::EstimatedDevicePresentation
+                | DeliveryEvidenceGrade::ObservedLoopback
+        )
+    )
+    .then_some(turn.played_samples as f32 / PLAYBACK_HZ as f32);
 
-    // Estimate speech seconds (~3.0 words/sec at 1.0x, scaled by persona speed).
-    let wps = 3.0 * persona.voice.speed.clamp(0.5, 2.0);
-    let speech_seconds = (words.len() as f32) / wps.max(0.5);
-
-    if turn.outcome == Some(TurnOutcome::Interrupted) && turn.played_samples < 24_000 {
+    if turn.outcome == Some(TurnOutcome::Interrupted) && speech_seconds.is_some_and(|s| s < 1.5) {
         signals.push("early_barge_in".to_owned());
     }
-    if speech_seconds > persona.brevity.max_seconds {
+    if speech_seconds.is_some_and(|s| s > persona.brevity.max_seconds) {
         signals.push("over_long".to_owned());
     }
 
@@ -187,13 +205,97 @@ pub fn detect_signals(
 
     let metrics = AutoMetrics {
         speech_seconds,
-        first_content_word_ms: if words.is_empty() { 0 } else { 250 },
-        repeat_of_heard: 0.0,
+        first_content_word_ms: speech_seconds.and_then(|_| first_content_ms(turn, persona, events)),
+        // A digest preview is incomplete. Without served facts and versioned heard
+        // history, neither an empty defect list nor a zero repeat rate is justified.
+        repeat_of_heard: None,
         opener_repeat,
-        ungrounded: Vec::new(),
+        ungrounded: None,
         hygiene_leak,
     };
     (signals, metrics)
+}
+
+// Only the first segment has an unambiguous byte origin in the projected
+// transcript. Reject gaps, invalid UTF-8 boundaries and marks beyond playback.
+fn first_content_ms(turn: &TurnView, persona: &PersonaConfig, events: &[TapeEvent]) -> Option<u32> {
+    if turn.alignment != Some(DeliveryAlignment::Marks) {
+        return None;
+    }
+    let spoken = &turn.spoken_text;
+    let mut last_byte = 0;
+    let mut last_sample = 0;
+    let mut skip = 0;
+    let normalize = |s: &str| {
+        s.trim_matches(|c: char| !c.is_alphanumeric())
+            .to_lowercase()
+    };
+    for event in events {
+        if event.turn_id.as_deref() != Some(turn.turn_id.as_str())
+            || event.session_id != turn.session_id
+            || event.conversation_id != turn.conversation_id
+            || event.seq < turn.opened_seq
+            || turn.closed_seq.is_some_and(|seq| event.seq > seq)
+        {
+            continue;
+        }
+        let TapePayload::TtsMark {
+            segment_index,
+            byte_start,
+            byte_end,
+            spk_sample_start,
+            spk_sample_end,
+        } = event.payload
+        else {
+            continue;
+        };
+        if segment_index != 0
+            || spk_sample_start < last_sample
+            || spk_sample_end <= spk_sample_start
+            || spk_sample_end > turn.played_samples
+            || spoken
+                .get(last_byte..byte_start)?
+                .contains(char::is_alphanumeric)
+        {
+            return None;
+        }
+        let text = spoken.get(byte_start..byte_end)?;
+        let word = normalize(text);
+        if word.is_empty()
+            || text.split_whitespace().count() != 1
+            || spoken.get(byte_end..)?.starts_with(char::is_alphanumeric)
+        {
+            return None;
+        }
+        last_byte = byte_end;
+        last_sample = spk_sample_end;
+        if skip == 0 {
+            skip = persona
+                .acks
+                .iter()
+                .chain(&persona.fillers)
+                .filter_map(|phrase| {
+                    let count = phrase.split_whitespace().count();
+                    spoken[byte_start..]
+                        .split_whitespace()
+                        .take(count)
+                        .map(normalize)
+                        .eq(phrase.split_whitespace().map(normalize))
+                        .then_some(count)
+                })
+                .max()
+                .unwrap_or(0);
+        }
+        if skip > 0 {
+            skip -= 1;
+        } else if !matches!(
+            word.as_str(),
+            "a" | "an" | "the" | "is" | "it" | "and" | "to" | "of"
+        ) {
+            return u32::try_from(spk_sample_start / (PLAYBACK_HZ / 1000)).ok();
+        }
+    }
+    None
 }
 
 /// Reversible local PII redactor for opted-in cloud critic egress (§13.6).
@@ -343,19 +445,34 @@ pub fn check_speakability(
     persona: &PersonaConfig,
     recent_openers: &[String],
 ) -> SpeakabilityCheck {
-    let mut reasons = Vec::new();
-    let words = text.split_whitespace().count();
-    let wps = 3.0 * persona.voice.speed.clamp(0.5, 2.0);
-    let speech_seconds = (words as f32) / wps.max(0.5);
+    check_speakability_with_audio(text, round_trip_wer, persona, recent_openers, None)
+}
 
-    if round_trip_wer > 0.15 {
+/// Grade a candidate using its full synthesized duration, including any unplayed tail.
+/// The sample rate belongs to the synthesizer and can differ from the Tape clock.
+pub fn check_speakability_with_audio(
+    text: &str,
+    round_trip_wer: f32,
+    persona: &PersonaConfig,
+    recent_openers: &[String],
+    audio: Option<(u64, u32)>,
+) -> SpeakabilityCheck {
+    let mut reasons = Vec::new();
+    let speech_seconds = audio
+        .filter(|(samples, hz)| *samples > 0 && *hz > 0)
+        .map(|(samples, hz)| samples as f32 / hz as f32);
+    if !round_trip_wer.is_finite() || round_trip_wer < 0.0 {
+        reasons.push("invalid_round_trip_wer".to_owned());
+    } else if round_trip_wer > 0.15 {
         reasons.push(format!("round_trip_wer {:.2} > 0.15", round_trip_wer));
     }
-    if speech_seconds > persona.brevity.max_seconds {
-        reasons.push(format!(
+    match speech_seconds {
+        Some(seconds) if seconds > persona.brevity.max_seconds => reasons.push(format!(
             "speech_seconds {:.1}s > max {:.1}s",
-            speech_seconds, persona.brevity.max_seconds
-        ));
+            seconds, persona.brevity.max_seconds
+        )),
+        None => reasons.push("missing_synthesized_audio".to_owned()),
+        _ => {}
     }
     if text.contains("```") || text.contains("**") || text.contains("http://") {
         reasons.push("speech_hygiene_leak".to_owned());
@@ -572,6 +689,105 @@ mod tests {
         assert!(!clean_metrics.hygiene_leak);
         assert!(clean_sigs.contains(&"positive_ack".to_owned()));
         assert!(!clean_sigs.contains(&"hygiene_leak".to_owned()));
+    }
+
+    #[test]
+    fn played_duration_requires_presentation_and_unknowns_survive_json() {
+        let persona = PersonaConfig::default();
+        let mut tv = sample_turn("Brief.", TurnOutcome::Interrupted, 16_000 * 13);
+        for grade in [
+            None,
+            Some(DeliveryEvidenceGrade::HeadlessSilent),
+            Some(DeliveryEvidenceGrade::PipeBuffered),
+            Some(DeliveryEvidenceGrade::RenderedPcm),
+        ] {
+            tv.evidence_grade = grade;
+            let (signals, metrics) = detect_signals(&tv, None, &persona, &[]);
+            assert!(!signals
+                .iter()
+                .any(|s| s == "over_long" || s == "early_barge_in"));
+            let json = serde_json::to_value(&metrics).unwrap();
+            for name in [
+                "speech_seconds",
+                "first_content_word_ms",
+                "repeat_of_heard",
+                "ungrounded",
+            ] {
+                assert!(json.get(name).is_some_and(serde_json::Value::is_null));
+            }
+            assert_eq!(
+                serde_json::from_value::<AutoMetrics>(json).unwrap(),
+                metrics
+            );
+        }
+        tv.evidence_grade = Some(DeliveryEvidenceGrade::ObservedLoopback);
+        let (signals, metrics) = detect_signals(&tv, None, &persona, &[]);
+        assert_eq!(metrics.speech_seconds, Some(13.0));
+        assert!(signals.iter().any(|s| s == "over_long"));
+        tv.played_samples = 16_000;
+        tv.evidence_grade = Some(DeliveryEvidenceGrade::EstimatedDevicePresentation);
+        let (signals, metrics) = detect_signals(&tv, None, &persona, &[]);
+        assert_eq!(metrics.speech_seconds, Some(1.0));
+        assert!(signals.iter().any(|s| s == "early_barge_in"));
+    }
+
+    #[test]
+    fn speakability_needs_real_audio_in_its_native_clock() {
+        let persona = PersonaConfig::default();
+        let missing = check_speakability("Ready.", 0.0, &persona, &[]);
+        assert!(!missing.ok);
+        assert_eq!(missing.speech_seconds, None);
+        let measured =
+            check_speakability_with_audio("Ready.", 0.0, &persona, &[], Some((12_000, 24_000)));
+        assert!(measured.ok);
+        assert_eq!(measured.speech_seconds, Some(0.5));
+    }
+
+    #[test]
+    fn content_onset_needs_played_contiguous_marks_for_this_turn() {
+        let persona = PersonaConfig::default();
+        let mut tv = sample_turn("One moment. The café", TurnOutcome::Completed, 16_000);
+        tv.evidence_grade = Some(DeliveryEvidenceGrade::ObservedLoopback);
+        tv.alignment = Some(DeliveryAlignment::Marks);
+        let marks: Vec<_> = [(0, 3), (4, 10), (12, 15), (16, 21)]
+            .into_iter()
+            .enumerate()
+            .map(|(i, (byte_start, byte_end))| {
+                let sample = i as u64 * 3200;
+                TapeEvent::seal(
+                    i as u64 + 1,
+                    String::new(),
+                    0,
+                    tv.opened_at,
+                    tv.session_id.clone(),
+                    tv.conversation_id.clone(),
+                    Some(tv.turn_id.clone()),
+                    1,
+                    "tr".into(),
+                    "playout".into(),
+                    TapePayload::TtsMark {
+                        segment_index: 0,
+                        byte_start,
+                        byte_end,
+                        spk_sample_start: sample,
+                        spk_sample_end: sample + 3200,
+                    },
+                )
+                .unwrap()
+            })
+            .collect();
+        let measure = |turn: &TurnView, marks: &[TapeEvent]| {
+            detect_signals_with_events(turn, None, &persona, &[], marks)
+                .1
+                .first_content_word_ms
+        };
+        assert_eq!(measure(&tv, &marks), Some(600));
+        assert_eq!(measure(&tv, &marks[1..]), None);
+        tv.played_samples = 10_000;
+        assert_eq!(measure(&tv, &marks), None);
+        tv.played_samples = 16_000;
+        tv.session_id = "another".into();
+        assert_eq!(measure(&tv, &marks), None);
     }
 
     #[test]

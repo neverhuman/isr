@@ -181,11 +181,13 @@ impl Default for PersonaConfig {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutoMetrics {
-    pub speech_seconds: f32,
-    pub first_content_word_ms: u32,
-    pub repeat_of_heard: f32,
+    /// Unknown measurements serialize as null. Legacy measured values still decode.
+    pub speech_seconds: Option<f32>,
+    /// Onset relative to playback start, when word marks cover the played prefix.
+    pub first_content_word_ms: Option<u32>,
+    pub repeat_of_heard: Option<f32>,
     pub opener_repeat: bool,
-    pub ungrounded: Vec<String>,
+    pub ungrounded: Option<Vec<String>>,
     pub hygiene_leak: bool,
 }
 
@@ -229,7 +231,7 @@ pub struct AggregateVerdict {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SpeakabilityCheck {
     pub round_trip_wer: f32,
-    pub speech_seconds: f32,
+    pub speech_seconds: Option<f32>,
     pub ok: bool,
     pub reasons: Vec<String>,
 }
