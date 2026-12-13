@@ -263,12 +263,18 @@ impl PromotionMemory {
             .filter(|(_, e)| {
                 e.kind == MemoryKind::Fact && e.state == MemoryPromotionState::Promoted
             })
-            .map(|(idx, e)| {
+            .filter_map(|(idx, e)| {
                 let low = e.text.to_ascii_lowercase();
-                let overlap = q_terms.iter().filter(|t| low.contains(t.as_str())).count() as f32;
+                let overlap = low
+                    .split(|c: char| !c.is_alphanumeric())
+                    .filter(|t| q_terms.iter().any(|s| s == t))
+                    .count() as f32;
+                if overlap == 0. {
+                    return None;
+                }
                 let pin_bonus = if e.pinned { 10.0 } else { 0.0 };
                 let hit_bonus = (e.hits as f32).min(5.0) * 0.2;
-                (idx, pin_bonus + overlap * 2.0 + hit_bonus + 0.1)
+                Some((idx, pin_bonus + overlap * 2.0 + hit_bonus))
             })
             .collect();
 
@@ -335,6 +341,9 @@ mod tests {
         assert_eq!(found.len(), 1);
         assert!(found[0].pinned);
 
+        let before = mem.all()[0].hits;
+        assert!(mem.retrieve_facts("nit checkout", 4).is_empty());
+        assert_eq!(mem.all()[0].hits, before);
         mem.forget("mem_abc").expect("forget");
         assert!(mem.retrieve_facts("units", 4).is_empty());
     }

@@ -43,6 +43,7 @@ pub fn build_snapshot(
     snapshot_id: &str,
     dest_dir: &Path,
 ) -> Result<SnapshotManifest, String> {
+    let head_seq = tape.head_seq()?;
     if dest_dir.exists() {
         return Err(format!(
             "snapshot destination {} already exists (snapshots are immutable)",
@@ -84,7 +85,13 @@ pub fn build_snapshot(
     let mut excluded = 0usize;
 
     for tv in turns {
-        if tv.outcome == Some(TurnOutcome::Private) || tape.is_tombstoned(&tv.turn_id)? {
+        if tv.outcome == Some(TurnOutcome::Private)
+            || tape.is_tombstoned(&tv.turn_id)?
+            || tv
+                .tool_calls
+                .iter()
+                .any(|tc| tc.ok != Some(true) || tc.outcome_unknown)
+        {
             excluded += 1;
             continue;
         }
@@ -99,7 +106,6 @@ pub fn build_snapshot(
         let mut live_trace: Vec<TraceStep> = tv
             .tool_calls
             .iter()
-            .filter(|tc| tc.ok != Some(false))
             .map(|tc| TraceStep::Call {
                 name: tc.tool_name.clone(),
                 args: tc.args.clone(),
@@ -111,18 +117,12 @@ pub fn build_snapshot(
 
         let (chosen, rejected, margin, agreement) =
             if let Some(edited) = human_edits.get(&tv.turn_id) {
-                let mut edited_trace: Vec<TraceStep> = tv
-                    .tool_calls
-                    .iter()
-                    .filter(|tc| tc.ok != Some(false))
-                    .map(|tc| TraceStep::Call {
-                        name: tc.tool_name.clone(),
-                        args: tc.args.clone(),
-                    })
-                    .collect();
+                // A wording edit supplies speech supervision only.
+                let mut edited_trace = Vec::new();
                 edited_trace.push(TraceStep::Say {
                     text: edited.clone(),
                 });
+                live_trace.retain(|step| matches!(step, TraceStep::Say { .. }));
                 (edited_trace, Some(live_trace), 0.9, 1.0)
             } else {
                 (
@@ -181,7 +181,7 @@ pub fn build_snapshot(
                         _ => {}
                     }
                 }
-                if let Some(ref rej) = rejected {
+                if let Some(ref rej) = rejected.as_ref().filter(|_| split != "confirm") {
                     let rej_str = render_trace_as_assistant_text(rej);
                     if let Ok(dpo_line) = serde_json::to_string(&serde_json::json!({
                         "prompt": context_msgs,
@@ -203,6 +203,9 @@ pub fn build_snapshot(
         }
     }
 
+    if tape.head_seq()? != head_seq {
+        return Err("Tape changed during export; retry at a stable cut".into());
+    }
     let mut hashes = BTreeMap::new();
     for (fname, rows) in [
         ("train.jsonl", &train_rows),
@@ -237,7 +240,7 @@ pub fn build_snapshot(
         schema: "isr.dataset-manifest/v1".to_owned(),
         snapshot_id: snapshot_id.to_owned(),
         created_at: Utc::now(),
-        head_seq: tape.head_seq()?,
+        head_seq,
         train_rows: train_rows.len(),
         dev_rows: dev_rows.len(),
         confirm_rows: confirm_rows.len(),
@@ -460,7 +463,7 @@ mod tests {
     }
 
     #[test]
-    fn hydrated_snapshot_emits_mlx_sft_with_tool_calls_and_dpo_pairs() {
+    fn speech_edits_cannot_authorize_unresolved_calls() {
         let dir = std::env::temp_dir().join(format!("isr-forge-snap-{}", uuid::Uuid::new_v4()));
         let tape = TapeStore::open(&dir).expect("open tape");
         let msgs = vec![
@@ -494,7 +497,7 @@ mod tests {
                 model_id: "4b".into(),
                 adapter_gen: None,
                 prompt_format_id: "isr-pc-v2:route_json".into(),
-                prompt_blob_sha256: blob,
+                prompt_blob_sha256: blob.clone(),
                 catalog_sha256: "c".into(),
                 digest_sha256: "d".into(),
                 state_digest_preview: "".into(),
@@ -574,14 +577,33 @@ mod tests {
 
         let snap_dir = dir.join("snap-1");
         let manifest = build_snapshot(&tape, "snap-1", &snap_dir).expect("snapshot");
+        assert_eq!(manifest.dpo_pairs, 0);
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "tool",
+            TapePayload::ToolResult {
+                call_id: "call_1".into(),
+                operation_id: "op_1".into(),
+                ok: true,
+                outcome_unknown: false,
+                result_blob_sha256: blob,
+                preview: "ok".into(),
+                latency_ms: 1.,
+                state_writes: vec![],
+            },
+        )
+        .expect("receipt");
+        let snap_dir = dir.join("snap-2");
+        let manifest = build_snapshot(&tape, "snap-2", &snap_dir).expect("snapshot");
         assert_eq!(manifest.dpo_pairs, 1);
         let dpo_raw = fs::read_to_string(snap_dir.join("dpo_preferences.jsonl")).expect("dpo");
         let dpo_json: serde_json::Value =
             serde_json::from_str(dpo_raw.trim()).expect("valid dpo json");
-        assert_eq!(
-            dpo_json["chosen"],
-            "[[ui.mode {\"mode\":\"light\"}]] Light mode on."
-        );
+        assert_eq!(dpo_json["chosen"], "Light mode on.");
         assert!(dpo_json["rejected"]
             .as_str()
             .unwrap_or("")

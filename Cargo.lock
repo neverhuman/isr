@@ -1048,7 +1048,6 @@ dependencies = [
 name = "isr-floor"
 version = "2.0.0"
 dependencies = [
- "isr-asr",
  "isr-core",
  "serde",
 ]

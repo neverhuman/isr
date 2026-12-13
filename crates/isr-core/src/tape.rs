@@ -279,6 +279,14 @@ pub enum TapePayload {
         scorer_version: String,
         reason: String,
     },
+    ReflexHit {
+        reflex_id: String,
+        score: f32,
+        margin: f32,
+        state_rev: u64,
+        paths: Vec<String>,
+        cited_utterance_seq: Option<u64>,
+    },
     RouteDecision {
         reason: String,
         target_role: String,
@@ -491,6 +499,7 @@ impl TapePayload {
             | Self::MemoryContext { .. }
             | Self::StateDigest { .. } => TapeLane::Known,
             Self::EotDecision { .. }
+            | Self::ReflexHit { .. }
             | Self::RouteDecision { .. }
             | Self::TurnMerge { .. }
             | Self::LlmRequest { .. }
@@ -559,6 +568,7 @@ impl TapePayload {
             Self::MemoryContext { .. } => "memory.context",
             Self::StateDigest { .. } => "state.digest",
             Self::EotDecision { .. } => "eot.decision",
+            Self::ReflexHit { .. } => "reflex.hit",
             Self::RouteDecision { .. } => "route.decision",
             Self::TurnMerge { .. } => "turn.merge",
             Self::LlmRequest { .. } => "llm.request",

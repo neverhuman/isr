@@ -7,7 +7,6 @@ repository.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-isr-asr.workspace = true
 isr-core.workspace = true
 serde.workspace = true
 

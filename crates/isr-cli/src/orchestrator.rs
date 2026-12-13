@@ -97,6 +97,8 @@ pub struct VoiceOrchestrator {
     pending_mcp_tx: tokio::sync::mpsc::UnboundedSender<PendingMcpResult>,
     pending_mcp_rx: tokio::sync::mpsc::UnboundedReceiver<PendingMcpResult>,
     last_hub_sync: Instant,
+    last_power_publish: Instant,
+    edit_gate: isr_runtime::Finality,
     private_mode: bool,
     last_dropped_chunks: u64,
 }
@@ -432,6 +434,8 @@ impl VoiceOrchestrator {
             pending_mcp_tx,
             pending_mcp_rx,
             last_hub_sync: Instant::now(),
+            last_power_publish: Instant::now(),
+            edit_gate: Default::default(),
             private_mode: false,
             last_dropped_chunks: 0,
         };
@@ -637,6 +641,7 @@ impl VoiceOrchestrator {
         }
         let gen = self.sink.begin_turn();
         if let Some(tts) = &self.tts {
+            self.recent_ai_spoken = Some((Instant::now(), clean.to_owned()));
             tts.start_turn(
                 format!("direct_{gen}"),
                 gen,
@@ -794,6 +799,10 @@ impl VoiceOrchestrator {
 
     pub fn new_session(&mut self, app: &mut AppState) {
         self.trigger_manual_interrupt(app);
+        self.edit_gate.clear();
+        if let Some(rt) = &self.runtime {
+            rt.suspend_editor();
+        }
         self.history.clear();
         self.session_id = Uuid::new_v4().to_string();
         if let Some(log) = self.interrupt_log.as_mut() {
@@ -862,9 +871,34 @@ impl VoiceOrchestrator {
         // 4. Poll XSR TTS events & check natural end-of-playback completion
         self.poll_tts_and_completion(app);
 
+        if self.edit_gate.expired() {
+            app.status_toast = Some("Dictation expired. Please repeat or type.".into());
+        }
         // 5. Poll async JSR commit refinements
         if let Some(asr) = &self.asr {
             while let Some(refinement) = asr.poll_commit_refinement() {
+                if let Some(ok) = self.edit_gate.resolve(
+                    &self.session_id,
+                    &refinement.turn_id,
+                    self.sink.current_gen(),
+                    &refinement.commit_text,
+                ) {
+                    if ok {
+                        if let Some(rt) = &self.runtime {
+                            app.status_toast = rt
+                                .confirmed_dictation(&refinement.commit_text)
+                                .unwrap_or_else(Some);
+                            app.editor = rt.editor_view();
+                        }
+                    } else {
+                        app.status_toast = Some("Dictation changed. Please repeat or type.".into())
+                    }
+                    continue;
+                }
+                // Wake-rejected and playback-only candidates never entered a real turn.
+                if !app.turns.iter().any(|t| t.turn_id == refinement.turn_id) {
+                    continue;
+                }
                 if let Some(rt) = &self.runtime {
                     let words: Vec<TapeWordConfidence> = refinement
                         .words
@@ -903,20 +937,11 @@ impl VoiceOrchestrator {
         while let Some(ev) = self.teacher_worker.poll_event() {
             match ev {
                 TeacherWorkerEvent::Reviewed(rev) => {
-                    if self.cfg.auto_memory_update {
-                        let mut changed = false;
-                        for fact in &rev.memory_updates {
-                            if self.memory.add_fact(fact, "teacher") {
-                                changed = true;
+                    if self.cfg.auto_memory_update && !self.private_mode {
+                        if let Some(rt) = &self.runtime {
+                            for fact in &rev.memory_updates {
+                                let _ = rt.propose_memory(fact, "teacher", &rev.turn_id, false);
                             }
-                        }
-                        if changed {
-                            app.memory_facts = self
-                                .memory
-                                .all_facts()
-                                .iter()
-                                .map(|f| f.fact.clone())
-                                .collect();
                         }
                     }
                     app.attach_teacher_review(*rev);
@@ -941,6 +966,13 @@ impl VoiceOrchestrator {
             fps,
             self.sleep_gate.wake_count(),
         );
+        if self.last_power_publish.elapsed() >= Duration::from_millis(500) {
+            if let Some(rt) = &self.runtime {
+                let p = app.power;
+                let _ = rt.publish_power(p.cpu_pct, p.rss_mb, p.sleep_duty_pct, p.wake_count);
+            }
+            self.last_power_publish = Instant::now();
+        }
     }
 
     fn poll_audio_and_asr(&mut self, app: &mut AppState) {
@@ -984,14 +1016,8 @@ impl VoiceOrchestrator {
                         .map(|a| a.tts_synth_done)
                         .unwrap_or(true);
                     let turn_active = self.active.is_some();
-                    // Only arm barge-in once TTS audio has actually begun playing — never during
-                    // `Thinking` (0 ms played), which caused false self-cancellations on room noise.
-                    let barge_in_armed = turn_active
-                        && (sink_playing
-                            || self
-                                .active
-                                .as_ref()
-                                .is_some_and(|a| a.speaking_started_at.is_some()));
+                    // Playback is independent of inference, including direct replies and chimes.
+                    let barge_in_armed = sink_playing && self.sink.turn_samples_played() > 0;
 
                     // Run pure-Rust NLMS AEC against playback-clock far-end PCM when on speakers.
                     let open_speaker_mode = matches!(
@@ -1108,7 +1134,7 @@ impl VoiceOrchestrator {
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
 
                     // Only feed JSR live ASR when idle (not thinking/speaking), not muted, and clear of echo tail.
-                    if !turn_active && !in_echo_tail && !self.capture.is_muted() {
+                    if !turn_active && !sink_playing && !in_echo_tail && !self.capture.is_muted() {
                         let hold_awake = self.active.is_some()
                             || !app.live_partial.is_empty()
                             || self.wake_window_until.is_some_and(|u| u > Instant::now());
@@ -1321,7 +1347,13 @@ impl VoiceOrchestrator {
                         live_text
                     };
                     let samples = (evidence.start, evidence.end);
-                    self.record_acoustics(&turn_id, evidence);
+                    if !self
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.is_editor_input(&query))
+                    {
+                        self.record_acoustics(&turn_id, evidence);
+                    }
                     if let Some(rt) = &self.runtime {
                         let e = score_end_of_turn(&query, 160, 900);
                         let _ = rt.tape().append(
@@ -1391,7 +1423,17 @@ impl VoiceOrchestrator {
         }
         for cmd in cmds {
             match cmd {
-                WsCommand::Prompt(text) => self.submit_typed_text(text, app),
+                WsCommand::Prompt(text) => {
+                    if self
+                        .runtime
+                        .as_ref()
+                        .is_some_and(|rt| rt.is_editor_input(&text))
+                    {
+                        app.status_toast = Some("Profile edits require the local console.".into());
+                    } else {
+                        self.submit_typed_text(text, app)
+                    }
+                }
                 WsCommand::ToggleAbliterated => self.toggle_abliterated(app),
                 WsCommand::SetAbliterated(en) => self.set_abliterated(en, app),
                 WsCommand::Interrupt => self.trigger_manual_interrupt(app),
@@ -1537,6 +1579,63 @@ impl VoiceOrchestrator {
         app.last_error = None;
         app.state = TurnState::Thinking;
 
+        self.edit_gate.clear();
+        if let Some(rt) = &self.runtime {
+            if rt.is_editor_input(&user_text) {
+                let editing = rt.editor_view().is_some();
+                let control = matches!(
+                    user_text
+                        .trim()
+                        .trim_end_matches(['.', '?', '!'])
+                        .to_lowercase()
+                        .as_str(),
+                    "stop"
+                        | "quiet"
+                        | "hold on"
+                        | "mute"
+                        | "private mode"
+                        | "hands off"
+                        | "cancel"
+                        | "save"
+                        | "save changes"
+                        | "review changes"
+                        | "finish editing"
+                        | "differences"
+                        | "read changes"
+                        | "try it"
+                        | "discard"
+                        | "keep editing"
+                        | "undo edit"
+                        | "undo sentence"
+                );
+                if editing && samples.is_some() && !control {
+                    self.edit_gate.stage(
+                        &self.session_id,
+                        &turn_id,
+                        self.sink.current_gen(),
+                        &user_text,
+                    );
+                    app.status_toast = Some("Waiting for final dictation.".into());
+                    app.state = TurnState::Listening;
+                    return;
+                }
+                let response = rt
+                    .owner_edit(&user_text, samples.is_none())
+                    .unwrap_or_else(Some);
+                app.editor = rt.editor_view();
+                if let Some(response) = response {
+                    app.status_toast = Some(response.clone());
+                    app.input_mode = app.editor.is_some();
+                    if self.tts.is_some() {
+                        self.speak_direct(&response, app)
+                    } else {
+                        app.state = TurnState::Listening
+                    }
+                    return;
+                }
+            }
+        }
+
         // A reflex must cite the actual input, even when it never reaches a model.
         let heard_seq = self.runtime.as_ref().and_then(|rt| {
             let payload = if let Some((mic_sample_start, mic_sample_end)) = samples {
@@ -1595,7 +1694,7 @@ impl VoiceOrchestrator {
                 self.speak_direct(&reason, app);
                 return;
             }
-            if let Ok(Some(receipt)) = rt.try_reflex(
+            let command = rt.try_reflex(
                 &user_text,
                 if samples.is_some() {
                     "user_voice"
@@ -1604,7 +1703,13 @@ impl VoiceOrchestrator {
                 },
                 heard_seq,
                 Some(&turn_id),
-            ) {
+            );
+            if let Err(reason) = &command {
+                app.status_toast = Some(reason.clone());
+                app.state = TurnState::Listening;
+                return;
+            }
+            if let Ok(Some(receipt)) = command {
                 if let Some(card) = receipt.ui_card {
                     app.push_action_card(card);
                 }

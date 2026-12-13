@@ -46,3 +46,36 @@ pub enum IsrError {
     #[error("engine error: {0}")]
     Engine(String),
 }
+
+mod reflex_schema;
+
+/// Checks if a short candidate transcript captured during `SoftDuck` or right after playback
+/// is mostly echo from the assistant's currently spoken window.
+pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
+    let norm = |s: &str| -> Vec<String> {
+        s.split(|c: char| !c.is_alphanumeric() && c != '\'')
+            .map(|w| w.trim_matches('\'').to_ascii_lowercase())
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
+    let cand = norm(candidate);
+    if cand.is_empty() {
+        return true;
+    }
+    let ref_words = norm(spoken_window);
+    if ref_words.is_empty() {
+        return false;
+    }
+    let matched = cand
+        .iter()
+        .filter(|w| {
+            ref_words.iter().any(|r| {
+                r == *w
+                    || (w.len() >= 3
+                        && r.len() >= 3
+                        && (r.starts_with(w.as_str()) || w.starts_with(r.as_str())))
+            })
+        })
+        .count();
+    (matched as f32 / cand.len() as f32) >= 0.65
+}

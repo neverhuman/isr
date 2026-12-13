@@ -6,7 +6,7 @@
 //! - F4 Continuous overlap classification (`echo | backchannel | floor_take | side_speech`)
 //! - Initiative Gate (§10.4) governing proactive speech vs waiting vs earcon vs queue vs drop.
 
-use isr_asr::is_echo_overlap;
+use isr_core::is_echo_overlap;
 use isr_core::{AttentionLevel, InitiativeDisposition, OverlapClass, TurnState};
 use serde::{Deserialize, Serialize};
 

@@ -84,6 +84,21 @@ pub fn dispatch_key_event(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+    if ctrl && app.editor.is_some() && !app.command_palette_open {
+        let action = match key.code {
+            KeyCode::Char('s') => Some("save"),
+            KeyCode::Char('z') => Some("undo edit"),
+            _ => None,
+        };
+        if let Some(action) = action {
+            if app.input_buf.is_empty() {
+                orch.submit_typed_text(action.into(), app)
+            } else {
+                app.status_toast = Some("Finish this line first.".into());
+            }
+            return KeyDispatchOutcome::Continue;
+        }
+    }
     if ctrl {
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('c') => return KeyDispatchOutcome::Quit,

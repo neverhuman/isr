@@ -381,6 +381,10 @@ impl Hub {
                 .insert(id, paths.iter().map(|l| l.path.clone()).collect());
         }
     }
+    pub(super) fn exact_project(&self, name: &str) -> Option<String> {
+        let ids = self.aliases.get(&normalize(name))?;
+        (ids.len() == 1).then(|| ids.first().cloned()).flatten()
+    }
     pub(super) fn focus_paths(&self) -> Vec<String> {
         self.focus
             .as_ref()

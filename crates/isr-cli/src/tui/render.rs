@@ -49,6 +49,51 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
         render_conversation(f, root[1], app, p);
     }
 
+    if let Some(view) = app.editor.as_ref().filter(|_| !app.private_mode) {
+        let region = root[1];
+        f.render_widget(Clear, region);
+        let panes = Layout::default()
+            .direction(if region.width >= 100 {
+                Direction::Horizontal
+            } else {
+                Direction::Vertical
+            })
+            .constraints([Constraint::Percentage(40), Constraint::Percentage(60)])
+            .split(region);
+        for (index, title, body) in [
+            (
+                0,
+                format!(" {} · {} ", view.document, view.revision),
+                view.current.as_str(),
+            ),
+            (
+                1,
+                format!(
+                    " + {} · Ctrl+S save · Ctrl+Z undo ",
+                    if view.review { "Review" } else { "Draft" }
+                ),
+                view.additions.as_str(),
+            ),
+        ] {
+            let lines: Vec<_> = body
+                .lines()
+                .map(|s| {
+                    Line::from(if index == 1 {
+                        format!("+ {s}")
+                    } else {
+                        s.to_owned()
+                    })
+                })
+                .collect();
+            f.render_widget(
+                Paragraph::new(lines)
+                    .style(Style::default().fg(p.fg))
+                    .wrap(Wrap { trim: false })
+                    .block(Block::default().borders(Borders::ALL).title(title)),
+                panes[index],
+            );
+        }
+    }
     render_footer(f, root[2], app, p);
 
     // Protected Second-Channel Approval Card Modal (if an approval awaits owner confirmation)

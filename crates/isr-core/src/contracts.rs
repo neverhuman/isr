@@ -394,7 +394,13 @@ pub fn canonical_json_schemas() -> Vec<(&'static str, serde_json::Value)> {
             }),
         ),
     ];
-    let mut v2 = schemas[1].1.clone();
+    let mut v2 = schemas
+        .iter()
+        .find(|(name, _)| *name == "isr.tape.v1.schema.json")
+        .expect("Tape v1")
+        .1
+        .clone();
+    schemas.push(("isr.reflex.v1.schema.json", crate::reflex_schema::schema()));
     v2["$id"] = serde_json::json!("https://neverhuman.dev/schemas/isr.tape.v2.schema.json");
     v2["properties"]["schema"]["const"] = serde_json::json!(crate::TAPE_SCHEMA_VERSION);
     schemas.push(("isr.tape.v2.schema.json", v2));

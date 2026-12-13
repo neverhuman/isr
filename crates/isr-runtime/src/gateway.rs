@@ -18,6 +18,13 @@ impl Dispatch {
     }
     pub fn recovery_request(&self, rt: &RuntimeHandle) -> Result<Dispatch, String> {
         let source = self.tool.split_once('.').ok_or("missing namespace")?.0;
+        if source == "admiralty" && self.args["command_id"] == self.operation {
+            return rt.request_plugin(
+                "admiralty.command_lookup",
+                json!({"command_id":self.operation}),
+                &self.turn,
+            );
+        }
         if self.args.get("operation_id").is_none() || self.operation.len() != 64 {
             return Err("no mutation".into());
         }

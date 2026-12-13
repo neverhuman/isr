@@ -6,8 +6,13 @@
 //! (`isr-floor`), and KV-Stable PromptCompiler / ToolCallCodec (`isr-mind`).
 
 pub mod actions;
+mod editor;
+pub use editor::EditorView;
+mod finality;
+pub use finality::Finality;
 mod gateway;
 mod hub;
+mod shortcuts;
 pub use gateway::Dispatch;
 mod link;
 pub use link::local_endpoint;
@@ -182,6 +187,9 @@ pub struct VoiceMacro {
 }
 
 struct RuntimeState {
+    cards: isr_tools::cards::Catalog,
+    assist: Option<(String, Vec<String>)>,
+    profile_rules: Vec<String>,
     hub: hub::Hub,
     dispatched: std::collections::BTreeSet<String>,
     cfg: LayeredConfig,
@@ -215,6 +223,7 @@ struct RuntimeState {
 /// Shared handle to the headless ISR conversation runtime.
 #[derive(Clone)]
 pub struct RuntimeHandle {
+    editor: Arc<Mutex<editor::Editor>>,
     feed_writer: Arc<Mutex<()>>,
     feeds: Option<tokio::sync::watch::Sender<()>>,
     tape: TapeStore,
@@ -385,7 +394,11 @@ impl RuntimeHandle {
 
         let entries = cfg.feed.clone();
         let hub = hub::Hub::hydrate(&tape, &mut world, &data_dir)?;
+        let editor = editor::Editor::load(&data_dir)?;
         let state = RuntimeState {
+            cards: isr_tools::cards::Catalog::load(&data_dir.join("reflexes.d"))?,
+            assist: None,
+            profile_rules: editor.rules(),
             hub,
             dispatched: tape.dispatched_plugins()?,
             cfg,
@@ -417,6 +430,7 @@ impl RuntimeHandle {
         };
 
         let mut runtime = Self {
+            editor: Arc::new(Mutex::new(editor)),
             feed_writer: Arc::default(),
             feeds: None,
             tape,
@@ -594,9 +608,19 @@ impl RuntimeHandle {
         priority: AttentionLevel,
         ttl_ms: Option<u64>,
     ) -> Result<TapeEvent, String> {
-        if ["proj/", "forge/", "attn/", "link/", "universe/"]
-            .iter()
-            .any(|prefix| path.starts_with(prefix))
+        if [
+            "proj/",
+            "forge/",
+            "attn/",
+            "link/",
+            "universe/",
+            "host/power/",
+            "fleet/hosts/",
+            "fleet/pools/",
+            "fleet/harness/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
             || source.starts_with("feed:")
         {
             return Err("reserved hub path or source".into());
@@ -736,6 +760,11 @@ impl RuntimeHandle {
             .map_err(|_| "runtime mutex poisoned".to_owned())?;
         let mut pins = guard.cfg.state.pins.clone();
         pins.extend(guard.hub.focus_paths());
+        if let Some((q, paths)) = guard.assist.take() {
+            if q == utterance {
+                pins.extend(paths)
+            }
+        }
         let digest = guard.world.compile_filtered_digest(
             utterance,
             Utc::now(),
@@ -765,8 +794,10 @@ impl RuntimeHandle {
             .tools
             .retrieve_for_utterance(utterance, guard.cfg.tools.retrieved_slots);
         let catalog_sha = guard.tools.catalog_sha256();
+        let mut persona = guard.persona.clone();
+        persona.rules.extend(guard.profile_rules.iter().cloned());
         let compiled = compile_prompt(&PromptInput {
-            persona: &guard.persona,
+            persona: &persona,
             tools: &always_on,
             retrieved_tools: &retrieved,
             promoted_lessons: &lessons,
@@ -793,7 +824,7 @@ impl RuntimeHandle {
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
         let Some(action) = match_reflex(utterance) else {
-            let Some(answer) = self.recall(utterance) else {
+            let Some(answer) = self.local_answer(utterance, turn_id, cited_seq)? else {
                 return Ok(None);
             };
             let (sid, cid, generation) = self.current_ids()?;
