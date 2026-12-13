@@ -194,3 +194,66 @@ test("Studio /ui/events route proxies loopback SSE stream cleanly", async (t) =>
   const body = await resp.text();
   assert.ok(body.includes('"event":"panel_close"'));
 });
+
+test("Studio serves the live status module and validates updates before display", async (t) => {
+  const studio = createStudioServer();
+  await new Promise<void>(resolve => studio.listen(0, "127.0.0.1", resolve));
+  t.after(() => { studio.close(); });
+  const base = "http://127.0.0.1:" + (studio.address() as AddressInfo).port;
+  const html = await (await fetch(base)).text();
+  assert.match(html, /import \{ mountHubStatus \} from "\/ui\/stream.js"/);
+  assert.match(html, /mountHubStatus\(container\)/);
+  const module = await fetch(base + "/ui/stream.js");
+  assert.match(module.headers.get("content-type") ?? "", /javascript/);
+  assert.match(await module.text(), /export function mountHubStatus/);
+
+  const { mountHubStatus } = await import("./stream.js");
+  let receive: (frame: string) => void = () => assert.fail("no stream");
+  let disconnect: () => void = () => assert.fail("no disconnect handler");
+  let closed = false;
+  class FakeSource {
+    onerror?: () => void;
+    onmessage?: (msg: { data: string }) => void;
+    constructor(url: string) {
+      assert.equal(url, "/ui/events");
+      receive = data => this.onmessage?.({ data });
+      disconnect = () => this.onerror?.();
+    }
+    close() { closed = true; }
+  }
+  const original = Object.getOwnPropertyDescriptor(globalThis, "EventSource");
+  Object.defineProperty(globalThis, "EventSource", { configurable: true, value: FakeSource });
+  t.after(() => {
+    if (original) Object.defineProperty(globalThis, "EventSource", original);
+    else Reflect.deleteProperty(globalThis, "EventSource");
+  });
+  const element = { textContent: "", hidden: true };
+  const stop = mountHubStatus(element);
+  const panel = { schema: "isr.surface/v1", panel_id: "hub_status", kind: "status", title: "ISR HUB",
+    phase: "READY", revision: "1", badges: [], token_delta: 0, checks_status: "passed", actions: [], regions: [] };
+  const patch = { event: "panel_patch", panel_id: panel.panel_id, revision: "2",
+    panel: { ...panel, revision: "2", phase: "UPDATED", badges: ["ui.change"] } };
+  receive(JSON.stringify({ event: "panel_open", panel }));
+  assert.equal(element.hidden, false);
+  assert.equal(element.textContent, "ISR HUB · READY");
+  receive("{");
+  receive(JSON.stringify({ event: "panel_open", panel: { panel_id: "hub_status" } }));
+  receive(JSON.stringify({ ...patch, panel_id: "other" }));
+  receive(JSON.stringify({ ...patch, revision: "3" }));
+  receive(JSON.stringify({ ...patch, panel: { ...patch.panel, token_delta: "invalid" } }));
+  assert.equal(element.textContent, "ISR HUB · READY");
+  receive(JSON.stringify(patch));
+  assert.equal(element.textContent, "ISR HUB · UPDATED · ui.change");
+  receive(JSON.stringify({ event: "panel_close", panel_id: panel.panel_id }));
+  receive(JSON.stringify(patch));
+  assert.equal(element.hidden, true);
+  assert.equal(element.textContent, "");
+  receive(JSON.stringify({ event: "panel_open", panel }));
+  disconnect();
+  assert.equal(element.hidden, true);
+  receive(JSON.stringify({ event: "panel_open", panel }));
+  assert.equal(element.hidden, false);
+  stop();
+  assert.equal(element.hidden, true);
+  assert.equal(closed, true);
+});
