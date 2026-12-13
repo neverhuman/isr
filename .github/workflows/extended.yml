@@ -1,0 +1,52 @@
+name: Extended qualification
+on:
+  schedule:
+    - cron: '17 4 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: extended-${{ github.ref }}
+  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  replay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/check
+        with:
+          lane: verify
+      - name: Replay and measure synthetic inputs
+        run: bash ops/ci/replay.sh 2>&1 | tee replay.log
+        shell: bash
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: replay
+          path: replay.log
+          if-no-files-found: error
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Jankurai audit
+        id: audit
+        uses: neverhuman/jankurai-action@768c93397906210e89029398ef93d41fb810df01
+        with:
+          mode: standard
+          fail-under: '85'
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && steps.audit.outputs.report-directory != ''
+        with:
+          name: full-audit
+          path: ${{ steps.audit.outputs.report-directory }}
+          if-no-files-found: error

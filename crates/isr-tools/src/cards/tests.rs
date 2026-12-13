@@ -332,3 +332,57 @@ fn disk_reload_is_atomic_and_does_not_follow_links() {
     fs::remove_file(path).expect("remove fixture");
     fs::remove_dir(dir).expect("remove own fixture directory");
 }
+
+#[test]
+fn instant_tables_share_namespaces_and_reload_atomically() {
+    let source = r#"
+schema="isr.instant/v1"
+[[command]]
+id="time.now"
+phrases=["clock reading"]
+origin="user"
+scope=["global"]
+fire="endpoint"
+state="active"
+action={tool="time.now"}
+[[answer]]
+id="user.memory"
+phrases=["resident usage"]
+not=["resident usage yesterday"]
+reads=[{as="rss",path="host/power/rss_mb",max_age_ms=500}]
+say.m="Currently {rss} megabytes."
+origin="user"
+state="active"
+[[answer.tests]]
+state={"host/power/rss_mb"=12}
+expect={m="Currently 12 megabytes."}
+"#;
+    let mut c = Catalog::default();
+    for bad in [
+        source.replace("time.now", "act.undo"),
+        source.replace("clock reading", "stop"),
+        source.replace("resident usage", "clock reading"),
+        source.replace("Currently 12", "Currently 13"),
+        source.replace("resident usage yesterday", "resident usage"),
+        source.replace("endpoint", "early"),
+    ] {
+        assert!(c.add_toml(&bad).is_err());
+        assert!(c.command("clock reading").is_none());
+    }
+    c.add_toml(source).expect("instant table");
+    assert_eq!(
+        c.command("Clock reading?").expect("cached").tool_name,
+        "time.now"
+    );
+    assert!(
+        matches!(run(&mut c,"resident usage"),Decision::Hit{text,..} if text=="Currently 512 megabytes.")
+    );
+    assert!(!matches!(
+        run(&mut c, "resident usage yesterday"),
+        Decision::Hit { .. }
+    ));
+    assert!(!matches!(
+        c.route("resident usage", |_| None, |_| Some((json!(5), 501))),
+        Decision::Hit { .. }
+    ));
+}

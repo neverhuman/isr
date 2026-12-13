@@ -253,3 +253,33 @@ fn speech_needs_matching_refinement_and_rejection_retracts_evidence() {
     rows.push(discard);
     assert!(mine_reflexes(&rows).is_empty());
 }
+
+#[test]
+fn mined_answers_require_independent_comparisons_and_explicit_review() {
+    let candidate = mine_reflexes(&repeated()).remove(0);
+    let id = &candidate.id;
+    let mut c = Catalog::default();
+    assert!(c
+        .add_toml(&candidate.toml.replace("candidate", "active"))
+        .is_err());
+    c.add_toml(&candidate.toml).expect("proposal");
+    for i in 0..20 {
+        let v = json!(20 + i % 3);
+        c.route(QUESTION, |_| None, |_| Some((v.clone(), 0)));
+        assert!(c.approve_mined(id).is_err());
+        assert!(c.compare_shadow(id, QUESTION, &v, i != 0));
+        assert!(!c.compare_shadow(id, QUESTION, &v, true));
+    }
+    assert_eq!(c.status(id), Some(Status::Shadow));
+    let mut failed = c.clone();
+    failed.route(QUESTION, |_| None, |_| Some((json!(9), 0)));
+    assert!(failed.compare_shadow(id, QUESTION, &json!(9), false));
+    assert!(failed.approve_mined(id).is_err());
+    failed.route(QUESTION, |_| None, |_| Some((json!(9), 0)));
+    assert!(!failed.compare_shadow(id, QUESTION, &json!(8), true));
+    assert_eq!(failed.status(id), Some(Status::Quarantined));
+    c.approve_mined(id).expect("95 percent and three values");
+    assert!(
+        matches!(c.route(QUESTION,|_|None,|_|Some((json!(27),0))),Decision::Hit{text,..} if text.contains("27"))
+    );
+}

@@ -355,10 +355,35 @@ fn proposal(path: &str, phrase: &str, turns: &[&str]) -> Option<ReflexCandidate>
         &sha256_hex(format!("{path}\n{phrase}").as_bytes())[..24]
     );
     let field = format!("{{{{{key}}}}}");
+    let probes: Vec<String> = [
+        "why did {} change",
+        "what was {} yesterday",
+        "compare {} with last week",
+        "change {} now",
+        "reduce {}",
+        "increase {}",
+        "explain {}",
+        "what will {} be tomorrow",
+        "what was {} before restart",
+        "what was {} after restart",
+        "average {}",
+        "what was {} an hour ago",
+        "what is the history of {}",
+        "disable {}",
+        "enable {}",
+        "how high was {}",
+        "why is {} low",
+        "what if {} doubles",
+        "do not show {}",
+        "why did {} spike",
+    ]
+    .iter()
+    .map(|s| s.replace("{}", &label))
+    .collect();
     let document = json!({
         "schema":"isr.reflex/v1","id":id,"tier":"read_only","status":"candidate",
         "match":{"exact":[phrase],"slot_patterns":[],"semantic_exemplars":[],
-            "hard_negatives":[format!("why did {label} change"),format!("what was {label} yesterday"),format!("compare {label} with last week"),format!("change {label} now")],
+            "hard_negatives":probes,
             "min_score":0.95,"min_margin":0.15},
         "state":{"reads":[path],"max_staleness_ms":2000},
         "escape_to_llm":{"when_any":["any_leaf_missing"]},

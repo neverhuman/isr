@@ -1,6 +1,8 @@
 //! Read-only, state-bound FAQ routing. Build a replacement catalog off the
 //! speech thread, then swap only a successful load. No response is cached.
+mod instant;
 mod program;
+mod review;
 mod router;
 #[cfg(test)]
 mod tests;
@@ -41,6 +43,7 @@ pub struct Catalog {
     programs: Vec<Program>,
     ids: HashMap<String, usize>,
     index: Index,
+    commands: HashMap<String, crate::ReflexAction>,
 }
 
 impl Default for Catalog {
@@ -59,6 +62,7 @@ impl Catalog {
             programs: Vec::new(),
             ids: HashMap::new(),
             index: Index::default(),
+            commands: HashMap::new(),
         }
     }
 
@@ -84,9 +88,20 @@ impl Catalog {
         files.sort();
         for file in files {
             let text = fs::read_to_string(&file).map_err(|e| e.to_string())?;
-            catalog
-                .add_toml(&text)
-                .map_err(|e| format!("{}: {e}", file.display()))?;
+            catalog.add_toml(&text).map_err(|reason| {
+                isr_core::IsrDiagnosticError::new(
+                    "INVALID_INSTANT_TABLE",
+                    "Load read-only shortcuts",
+                    reason,
+                    vec![
+                        "Remove ambiguous phrases".into(),
+                        "Verify the recorded example".into(),
+                    ],
+                    "docs/testing.md#instant-tables",
+                    format!("Check {} before reload", file.display()),
+                )
+                .to_string()
+            })?;
         }
         if !catalog.ids.contains_key("faq.system.power_draw") {
             catalog.add_toml(POWER)?;
@@ -95,13 +110,41 @@ impl Catalog {
     }
 
     pub fn add_toml(&mut self, text: &str) -> Result<(), String> {
+        if text.len() > 65536 {
+            return Err("instant file too large".into());
+        }
+        if toml::from_str::<toml::Table>(text)
+            .map_err(|e| e.message().to_owned())?
+            .get("schema")
+            .and_then(toml::Value::as_str)
+            == Some("isr.instant/v1")
+        {
+            return self.add_instant(text);
+        }
         self.insert(Program::compile(text)?)
     }
 
     fn insert(&mut self, program: Program) -> Result<(), String> {
         let n = self.programs.len();
-        if n >= 16384 || self.ids.contains_key(&program.id) {
+        if n >= 16384
+            || self.commands.values().any(|a| a.tool_name == program.id)
+            || self.ids.contains_key(&program.id)
+        {
             return Err(format!("duplicate or excessive reflex: {}", program.id));
+        }
+        if program
+            .exact
+            .iter()
+            .chain(&program.examples)
+            .chain(&program.negatives)
+            .any(|p| self.commands.contains_key(p))
+            || program.slots.iter().any(|prefix| {
+                self.commands
+                    .keys()
+                    .any(|phrase| phrase == prefix || phrase.starts_with(&format!("{prefix} ")))
+            })
+        {
+            return Err("answer collides with command".into());
         }
         self.index.insert(&self.programs, &program, n)?;
         self.ids.insert(program.id.clone(), n);
@@ -144,6 +187,7 @@ impl Catalog {
                 card.readings.push(reading);
             }
         } else {
+            card.comparisons = Default::default();
             card.clean = 0;
             card.readings.clear();
             card.negatives.push(input);
@@ -198,6 +242,7 @@ impl Catalog {
             card.misses = card.misses.saturating_add(1);
             if card.misses >= 3 {
                 card.status = Status::Shadow;
+                card.comparisons = Default::default();
                 card.clean = 0;
                 card.readings.clear();
             }

@@ -3,6 +3,8 @@
   "workspace": "isr",
   "default_owner": "@neverhuman/isr-core",
   "owners": {
+    ".jankurai/": "@neverhuman/isr-ci",
+    ".gitignore": "@neverhuman/isr-ci",
     "AGENTS.md": "@neverhuman/isr-ci",
     "Cargo.toml": "@neverhuman/isr-core",
     "Cargo.lock": "@neverhuman/isr-ci",

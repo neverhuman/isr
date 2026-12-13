@@ -51,3 +51,8 @@ doctor:
 
 export-dataset out="./exports":
     cargo run --release -p isr-cli -- export-dataset --out "{{out}}"
+
+# Keep a full, reproducible release-floor report independent of the PR summary.
+audit:
+    mkdir -p target/audit
+    jankurai audit . --full --mode standard --fail-under 85 --json target/audit/repo-score.json --md target/audit/repo-score.md

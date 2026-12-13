@@ -23,21 +23,11 @@ impl Http {
             session: None,
         })
     }
-    pub fn rpc(&mut self, req: &Value) -> Result<Value, String> {
-        std::thread::scope(|scope| {
-            scope
-                .spawn(|| {
-                    tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(|e| e.to_string())?
-                        .block_on(self.post(req))
-                })
-                .join()
-                .map_err(|_| "MCP transport stopped")?
-        })
-    }
-    async fn post(&mut self, req: &Value) -> Result<Value, String> {
+    pub(super) async fn rpc(
+        &mut self,
+        req: &Value,
+        deadline: std::time::Instant,
+    ) -> Result<Value, String> {
         let token = isr_config::resolve_secret_ref(&self.secret)?;
         if token.trim().is_empty() {
             return Err("empty MCP token".into());
@@ -56,6 +46,9 @@ impl Http {
             .json(req);
         if let Some(id) = &self.session {
             q = q.header("Mcp-Session-Id", id);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err("expired MCP request".into());
         }
         let mut r = q.send().await.map_err(|e| e.to_string())?;
         if !r.status().is_success() {

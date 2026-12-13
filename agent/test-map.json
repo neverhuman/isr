@@ -1,6 +1,14 @@
 {
   "workspace": "isr",
   "tests": {
+    ".jankurai/": {
+      "command": "just audit",
+      "purpose": "Regenerate the local audit and review the score history"
+    },
+    ".gitignore": {
+      "command": "bash ops/ci/hygiene.sh",
+      "purpose": "Check repository hygiene and generated artifact boundaries"
+    },
     ".": {
       "command": "bash scripts/ci-local.sh required",
       "purpose": "required local proof lane matching CI"

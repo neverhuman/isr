@@ -625,6 +625,49 @@ impl TapeStore {
         Ok(())
     }
 
+    /// Replay only the gateway journal. An uncertain result never retires an intent.
+    /// A redacted request keeps its deduplication ID but cannot authorize a lookup.
+    pub fn unresolved_plugin_calls(&self) -> Result<Vec<TapeEvent>, String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        let mut query = guard
+            .conn
+            .prepare(
+                "SELECT raw_json FROM events WHERE src = 'isr-gateway'
+             AND kind IN ('tool.call', 'tool.result') ORDER BY seq",
+            )
+            .map_err(|err| err.to_string())?;
+        let rows = query
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        let mut pending = BTreeMap::new();
+        for row in rows {
+            let event: TapeEvent = serde_json::from_str(&row.map_err(|e| e.to_string())?)
+                .map_err(|e| e.to_string())?;
+            match &event.payload {
+                TapePayload::ToolCall {
+                    operation_id,
+                    codec,
+                    args,
+                    ..
+                } if codec == "mcp"
+                    && operation_id.len() == 64
+                    && args.get("redacted").is_none() =>
+                {
+                    pending.insert(operation_id.clone(), event);
+                }
+                TapePayload::ToolResult {
+                    operation_id,
+                    outcome_unknown: false,
+                    ..
+                } => {
+                    pending.remove(operation_id);
+                }
+                _ => {}
+            }
+        }
+        Ok(pending.into_values().collect())
+    }
+
     pub fn dispatched_plugins(&self) -> Result<std::collections::BTreeSet<String>, String> {
         Ok(self
             .query_by_kind("tool.call", i64::MAX as usize, true)?
@@ -658,17 +701,20 @@ impl TapeStore {
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        let order = if ascending { "ASC" } else { "DESC" };
-        let sql =
-            format!("SELECT raw_json FROM events WHERE kind = ?1 ORDER BY seq {order} LIMIT ?2");
+        let sql = if ascending {
+            "SELECT raw_json FROM events WHERE kind = ?1 ORDER BY seq ASC LIMIT ?2"
+        } else {
+            "SELECT raw_json FROM events WHERE kind = ?1 ORDER BY seq DESC LIMIT ?2"
+        };
         let mut stmt = guard
             .conn
-            .prepare(&sql)
+            .prepare(sql)
             .map_err(|e| format!("prepare kind query: {e}"))?;
         let rows = stmt
-            .query_map(params![kind, limit.max(1) as i64], |r| {
-                r.get::<_, String>(0)
-            })
+            .query_map(
+                params![kind, i64::try_from(limit.max(1)).unwrap_or(i64::MAX)],
+                |r| r.get::<_, String>(0),
+            )
             .map_err(|e| format!("exec kind query: {e}"))?;
         let mut out = Vec::new();
         for row in rows {
@@ -983,6 +1029,7 @@ fn append_locked(
         ev.payload,
         TapePayload::TurnClose { .. }
             | TapePayload::ToolCall { .. }
+            | TapePayload::ToolResult { .. }
             | TapePayload::Consent { .. }
             | TapePayload::StateSnapshot { .. }
     );

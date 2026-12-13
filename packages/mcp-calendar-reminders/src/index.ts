@@ -23,19 +23,41 @@ interface CalendarStoreData {
   readonly reminders: ReminderItem[];
 }
 
+function isRow(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isEvent(row: unknown): row is CalendarEvent {
+  return isRow(row) && typeof row["id"] === "string" && row["id"].length > 0 &&
+    typeof row["title"] === "string" && typeof row["start"] === "string" &&
+    (row["notes"] === undefined || typeof row["notes"] === "string") &&
+    (row["duration_min"] === undefined ||
+      (typeof row["duration_min"] === "number" && Number.isSafeInteger(row["duration_min"]) && row["duration_min"] > 0));
+}
+
+function isReminder(row: unknown): row is ReminderItem {
+  return isRow(row) && typeof row["id"] === "string" && row["id"].length > 0 &&
+    typeof row["text"] === "string" && typeof row["done"] === "boolean" &&
+    (row["due"] === undefined || typeof row["due"] === "string");
+}
+
 function loadStore(storePath: string | undefined): CalendarStoreData {
   if (storePath === undefined || !fs.existsSync(storePath)) {
     return { events: [], reminders: [] };
   }
-  try {
-    const parsed = JSON.parse(fs.readFileSync(storePath, "utf8")) as Partial<CalendarStoreData>;
-    return {
-      events: Array.isArray(parsed.events) ? [...parsed.events] : [],
-      reminders: Array.isArray(parsed.reminders) ? [...parsed.reminders] : []
-    };
-  } catch {
-    return { events: [], reminders: [] };
+  // Reject a damaged store before any tool can persist over it.
+  const parsed: unknown = JSON.parse(fs.readFileSync(storePath, "utf8"));
+  if (isRow(parsed)) {
+    const events = parsed["events"];
+    const reminders = parsed["reminders"];
+    if (Array.isArray(events) && events.every(isEvent) &&
+        Array.isArray(reminders) && reminders.every(isReminder) &&
+        new Set(events.map(e => e.id)).size === events.length &&
+        new Set(reminders.map(r => r.id)).size === reminders.length) {
+      return { events, reminders };
+    }
   }
+  throw new Error("Invalid or ambiguous calendar store");
 }
 
 function saveStore(storePath: string | undefined, data: CalendarStoreData): void {

@@ -17,6 +17,16 @@ impl RuntimeHandle {
     }
 
     pub fn publish_power(&self, cpu: f32, rss: f32, sleep: f32, wakes: u64) -> Result<(), String> {
+        self.publish_process_sample(Some(cpu), Some(rss), sleep, wakes)
+    }
+
+    pub fn publish_process_sample(
+        &self,
+        cpu: Option<f32>,
+        rss: Option<f32>,
+        sleep: f32,
+        wakes: u64,
+    ) -> Result<(), String> {
         let mut g = self.state.lock().map_err(|_| "runtime lock")?;
         // Per-process attribution is unavailable on this path. Never label machine power as process power.
         let sample = [
@@ -56,11 +66,7 @@ impl RuntimeHandle {
                         .source
                         .strip_prefix("feed:")
                         .is_some_and(|src| hub.status(src) != "live")
-                    || leaf
-                        .value
-                        .get("score_freshness")
-                        .and_then(Value::as_str)
-                        .is_some_and(|s| !matches!(s, "fresh" | "current"))
+                    || hub::stale_audit(&leaf.value)
                 {
                     return None;
                 }

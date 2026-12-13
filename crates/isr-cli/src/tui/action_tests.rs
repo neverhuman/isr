@@ -944,3 +944,33 @@ async fn owner_draft_never_becomes_a_prompt_after_remote_discard() {
         .as_deref()
         .is_some_and(|s| s.contains("conflict")));
 }
+
+#[tokio::test]
+async fn plugin_review_requires_visible_complete_subject() {
+    let (_td, mut orch, mut app) = build_harness("owner-visibility");
+    let sha = "a".repeat(40);
+    app.pending_approvals.push(isr_runtime::PendingApproval {
+        id: "plugin_example".into(),
+        tool_name: "jeryu.pr_review".into(),
+        speakable: "Review".into(),
+        args: json!({"head_sha":sha,"repo":"demo","number":7}),
+        reason: "Owner review".into(),
+        requires_second_channel: true,
+        created_at: chrono::Utc::now(),
+        turn_id: None,
+    });
+    let full = ratatui::layout::Rect::new(0, 0, 132, 38);
+    assert!(render_frame(&app).contains(&sha));
+    assert_eq!(
+        render::displayed_plugin(full, &app).as_deref(),
+        Some("plugin_example")
+    );
+    assert!(render::displayed_plugin(ratatui::layout::Rect::new(0, 0, 40, 6), &app).is_none());
+    app.command_palette_open = true;
+    assert!(render::displayed_plugin(full, &app).is_none());
+    app.command_palette_open = false;
+    orch.resolve_first_approval(true, &mut app);
+    assert_eq!(app.pending_approvals.len(), 1);
+    app.pending_approvals[0].args = json!({"body":"x".repeat(5000)});
+    assert!(render::displayed_plugin(full, &app).is_none());
+}

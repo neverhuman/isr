@@ -31,7 +31,7 @@ isr-teacher.workspace = true
 isr-theme.workspace = true
 isr-tools.workspace = true
 isr-tts.workspace = true
-libc.workspace = true
+nix = { version = "0.29", features = ["resource"] }
 ratatui.workspace = true
 serde.workspace = true
 serde_json.workspace = true
