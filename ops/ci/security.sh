@@ -24,9 +24,9 @@ if grep -rnE '(sk-[A-Za-z0-9]{20,}|ghp_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16})' crate
   exit 1
 fi
 
-if [ -f package-lock.json ] && command -v npm >/dev/null 2>&1; then
+if [ -f package-lock.json ]; then
   echo "[ci:security] checking npm production advisory posture..."
-  npm audit --omit=dev --audit-level=high || true
+  npm audit --omit=dev --audit-level=high
 fi
 
 echo "[ci:security] security & supply-chain checks passed"

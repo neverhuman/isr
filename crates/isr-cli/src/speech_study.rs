@@ -25,7 +25,7 @@ fn histogram(s: &str) -> [f64; 32] {
 
 fn envelope(pcm: &[u8]) -> [f64; 32] {
     let mut h = [0.; 32];
-    for (i, pair) in pcm.chunks_exact(2).enumerate() {
+    for (i, pair) in pcm.as_chunks::<2>().0.iter().enumerate() {
         h[i * 32 / (pcm.len() / 2)] += f64::from(i16::from_le_bytes([pair[0], pair[1]])).abs();
     }
     let sum = h.iter().sum::<f64>().max(1.);

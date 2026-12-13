@@ -644,7 +644,9 @@ fn linux_pipe_loop(
                     mixed.clear();
                     mixed.extend(
                         bytes
-                            .chunks_exact(2)
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
                             .map(|v| i16::from_le_bytes([v[0], v[1]])),
                     );
                     state.record_block(key, &mixed, 1., false);
