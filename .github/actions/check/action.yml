@@ -24,7 +24,7 @@ runs:
         fi
 
     - name: Install Rust toolchain
-      if: inputs.lane == 'verify'
+      if: inputs.lane == 'verify' || inputs.lane == 'reflex'
       uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
       with:
         components: rustfmt, clippy
@@ -61,10 +61,21 @@ runs:
 
     - uses: neverhuman/jankurai-action@768c93397906210e89029398ef93d41fb810df01
       id: quality
+      # The existing PR lane is advisory. A missing report must still fail CI.
+      continue-on-error: true
       if: inputs.lane == 'jankurai'
       with:
         mode: advisory
         fail-under: '0'
+
+    - name: Check audit evidence and report release blockers
+      if: always() && inputs.lane == 'jankurai'
+      shell: bash
+      env:
+        REPORT_JSON: ${{ steps.quality.outputs.report-json }}
+        REPORT_MD: ${{ steps.quality.outputs.report-md }}
+        AUDIT_OUTCOME: ${{ steps.quality.outcome }}
+      run: bash ops/ci/audit-evidence.sh
 
     - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
       if: always() && inputs.lane == 'jankurai' && steps.quality.outputs.report-directory != ''
