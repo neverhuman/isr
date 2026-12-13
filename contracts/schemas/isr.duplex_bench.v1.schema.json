@@ -1,0 +1,42 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.duplex_bench.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "echo_only_writes": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "p99_hop_us": {
+      "type": "number"
+    },
+    "passed": {
+      "type": "boolean"
+    },
+    "scenarios": {
+      "minimum": 1,
+      "type": "integer"
+    },
+    "schema": {
+      "const": "isr.duplex_bench/v1"
+    },
+    "self_stops": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "total_hops": {
+      "minimum": 1,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema",
+    "scenarios",
+    "total_hops",
+    "p99_hop_us",
+    "self_stops",
+    "echo_only_writes",
+    "passed"
+  ],
+  "title": "DuplexBenchV1",
+  "type": "object"
+}

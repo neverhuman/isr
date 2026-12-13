@@ -2,6 +2,7 @@
 //! `neverhuman/xsr` (TTS), with ultra-fast local reasoning and async Teacher dataset curation.
 
 mod bench;
+mod bench_duplex;
 mod bench_e2e;
 mod bench_interrupt;
 mod doctor;
@@ -274,6 +275,7 @@ async fn run() -> Result<(), String> {
         "do" => run_do_cmd(rest, &cfg.data_dir),
         "theme" => run_theme_cmd(rest, &cfg.data_dir),
         "memory" => run_memory_cmd(rest, &cfg.data_dir),
+        "answer" => run_answer_cmd(rest, &cfg.data_dir),
         "persona" => run_persona_cmd(rest),
         "doctor" => doctor::run_doctor(&cfg).await,
         "verify-pins" => {
@@ -303,6 +305,17 @@ async fn run() -> Result<(), String> {
             let out_wav = get_opt("--out-wav").map(PathBuf::from);
             let export_dir = get_opt("--export-dir").map(PathBuf::from);
             bench::run_bench(cfg, &wav, out_wav.as_deref(), export_dir.as_deref()).await
+        }
+        "bench-duplex" => {
+            let report = bench_duplex::run_bench_duplex()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+            );
+            if !report.passed {
+                return Err("duplex benchmark gate failed".into());
+            }
+            Ok(())
         }
         "bench-e2e" => {
             let mut wav_files = Vec::new();
@@ -870,8 +883,74 @@ fn run_memory_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
             println!("OK: Quarantined memory {id}");
             Ok(())
         }
+        "reindex" => {
+            let count = rt.tape().rebuild_index()?;
+            let fts5 = rt.tape().has_fts5()?;
+            println!("OK: Rebuilt Tape secondary indexes ({count} events, fts5={fts5})");
+            Ok(())
+        }
         other => Err(format!(
-            "unknown `isr memory` subcommand '{other}' (expected list|promote|quarantine)"
+            "unknown `isr memory` subcommand '{other}' (expected list|promote|quarantine|reindex)"
+        )),
+    }
+}
+
+fn run_answer_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String> {
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let reflex_dir = data_dir.join("reflexes.d");
+    let ledger_path = data_dir.join("answers").join("review-state.json");
+    let mut catalog = isr_tools::cards::Catalog::load(&reflex_dir)?;
+    let mut ledger = isr_tools::cards::ReviewLedger::load(&ledger_path)?;
+    match sub {
+        "list" | "review" => {
+            for rec in catalog.review_summary() {
+                let stored = ledger.records.get(&rec.id);
+                let rate = stored
+                    .map(isr_tools::cards::ReviewRecord::canary_audit_rate)
+                    .unwrap_or(0.05);
+                println!(
+                    "  - {} [{}] shadow={} distinct={} canary_rate={:.0}%",
+                    rec.id,
+                    rec.status,
+                    rec.shadow_comparisons,
+                    rec.distinct_values,
+                    rate * 100.0
+                );
+            }
+            Ok(())
+        }
+        "approve" => {
+            let id = rest.get(1).ok_or("usage: isr answer approve <ID>")?;
+            catalog.approve_mined(id)?;
+            let entry = ledger.records.entry(id.to_owned()).or_insert_with(|| {
+                isr_tools::cards::ReviewRecord {
+                    id: id.to_owned(),
+                    ..Default::default()
+                }
+            });
+            entry.status = "active".into();
+            entry.approved_by_owner = true;
+            ledger.save_atomic(&ledger_path)?;
+            println!("OK: Approved answer program {id}");
+            Ok(())
+        }
+        "demote" => {
+            let id = rest.get(1).ok_or("usage: isr answer demote <ID>")?;
+            catalog.demote_program(id)?;
+            let entry = ledger.records.entry(id.to_owned()).or_insert_with(|| {
+                isr_tools::cards::ReviewRecord {
+                    id: id.to_owned(),
+                    ..Default::default()
+                }
+            });
+            entry.status = "quarantined".into();
+            entry.approved_by_owner = false;
+            ledger.save_atomic(&ledger_path)?;
+            println!("OK: Demoted answer program {id}");
+            Ok(())
+        }
+        other => Err(format!(
+            "unknown `isr answer` subcommand '{other}' (expected list|review|approve|demote)"
         )),
     }
 }

@@ -141,3 +141,32 @@ test("another surface cannot re-arm Save or move an unsent idea into another dra
   assert.equal(element("editor-session").hidden, true);
   for (const id of ["current", "additions", "unsent"]) assert.equal(element(id).textContent, "");
 });
+
+test("Studio renders shared isr.surface/v1 fixtures with full action and SSE patch parity (U5-a/b)", async () => {
+  const { readFileSync } = await import("node:fs");
+  const { resolve, dirname } = await import("node:path");
+  const { fileURLToPath } = await import("node:url");
+  const { renderSurfacePanelHtml } = await import("./panels.js");
+  const { SurfacePanelStore } = await import("./stream.js");
+
+  const here = dirname(fileURLToPath(import.meta.url));
+  const fixtureDir = resolve(here, "../../../fixtures/surface");
+  const store = new SurfacePanelStore();
+
+  for (const file of ["doc_edit_persona.json", "doc_edit_mission.json"]) {
+    const panel = JSON.parse(readFileSync(resolve(fixtureDir, file), "utf8"));
+    store.apply({ event: "panel_open", panel });
+    const rendered = renderSurfacePanelHtml(store.get(panel.panel_id)!);
+    assert.ok(rendered.includes(panel.title), `${file}: missing title`);
+    for (const action of panel.actions) {
+      assert.ok(rendered.includes(`data-surface-action="${action.id}"`), `${file}: missing action ${action.id}`);
+      assert.ok(rendered.includes(`data-tool="${action.tool}"`), `${file}: missing tool ${action.tool}`);
+      if (action.key) assert.ok(rendered.includes(`data-key="${action.key}"`), `${file}: missing key`);
+      if (action.say) assert.ok(rendered.includes(`data-say="${action.say}"`), `${file}: missing say`);
+    }
+  }
+
+  store.apply({ event: "panel_close", panel_id: "doc_edit_mission" });
+  assert.equal(store.get("doc_edit_mission"), undefined);
+  assert.equal(store.list().length, 1);
+});

@@ -867,6 +867,14 @@ impl VoiceOrchestrator {
         if self.cfg.chimes_enabled && !self.cfg.no_audio && !self.sink.is_playing() {
             let sr = self.sink.input_sample_rate();
             self.sink.push_chime(synthesize_chime_at_rate(kind, sr));
+            if let Some(rt) = &self.runtime {
+                let label = match kind {
+                    ChimeKind::Wake => "wake",
+                    ChimeKind::Interrupt => "interrupt",
+                    ChimeKind::Escalate => "escalate",
+                };
+                let _ = rt.record_earcon(self.active.as_ref().map(|a| a.turn_id.as_str()), label);
+            }
         }
     }
 
@@ -1164,6 +1172,13 @@ impl VoiceOrchestrator {
                             // Drop speaker by -20 dB (10% gain) to physically separate external
                             // human speech from room echo during the Duck-and-Verify probe.
                             self.sink.set_gain(0.10);
+                            if let Some(rt) = &self.runtime {
+                                let _ = rt.record_tts_duck(
+                                    self.active.as_ref().map(|a| a.turn_id.as_str()),
+                                    0.10,
+                                    "soft_duck",
+                                );
+                            }
                             app.state = TurnState::SoftDucking;
                         }
                         BargeInSignal::FalseAlarmResume => {
@@ -1178,6 +1193,13 @@ impl VoiceOrchestrator {
                                 None,
                             );
                             self.sink.set_gain(1.0);
+                            if let Some(rt) = &self.runtime {
+                                let _ = rt.record_tts_duck(
+                                    self.active.as_ref().map(|a| a.turn_id.as_str()),
+                                    1.0,
+                                    "false_alarm_resume",
+                                );
+                            }
                             if self.active.is_some() {
                                 app.state = TurnState::Speaking;
                             }
@@ -1369,6 +1391,15 @@ impl VoiceOrchestrator {
                     let eot = score_end_of_turn(&text, 160, 900);
                     if let Some(asr) = self.asr.as_mut() {
                         asr.set_hangover_ms(eot.hangover_ms);
+                    }
+                    if let Some(rt) = &self.runtime {
+                        if text != app.live_partial && !text.trim().is_empty() {
+                            let _ = rt.record_asr_partial(
+                                self.active.as_ref().map(|a| a.turn_id.as_str()),
+                                &text,
+                                self.capture.sample_cursor(),
+                            );
+                        }
                     }
                     app.live_partial = text;
                     app.last_latencies.asr_live_ms = live_ms;

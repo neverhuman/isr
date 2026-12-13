@@ -1,0 +1,26 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.instant.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "answer": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "command": {
+      "items": {
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "schema": {
+      "const": "isr.instant/v1"
+    }
+  },
+  "required": [
+    "schema"
+  ],
+  "title": "InstantTableV1",
+  "type": "object"
+}

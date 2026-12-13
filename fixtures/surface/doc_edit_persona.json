@@ -1,0 +1,99 @@
+{
+  "schema": "isr.surface/v1",
+  "panel_id": "doc_edit_persona",
+  "kind": "doc_edit",
+  "title": "EDITING PERSONALITY",
+  "revision": "rev_0001_persona",
+  "phase": "REVIEWING",
+  "badges": ["+24 tokens", "REVIEWING"],
+  "token_delta": 24,
+  "checks_status": "passed",
+  "regions": [
+    {
+      "kind": "ideas",
+      "title": "IDEAS",
+      "listening": false,
+      "items": [
+        { "id": "i1", "text": "Lead with the blocker", "state": "applied" },
+        { "id": "i2", "text": "Don't joke during incidents", "state": "applied" }
+      ]
+    },
+    {
+      "kind": "diff",
+      "title": "PERSONALITY",
+      "rows": [
+        { "kind": "add", "text": "+ rules: Lead with the most consequential blocker." },
+        { "kind": "add", "text": "+ rules: Omit humor during incidents." }
+      ]
+    },
+    {
+      "kind": "impact",
+      "token_delta": 24,
+      "checks_status": "passed",
+      "notes": ["2 changes. Hear the differences?"]
+    },
+    {
+      "kind": "audio_ab",
+      "title": "AUDITION (FROZEN STATE)",
+      "rows": [
+        {
+          "prompt": "Status on blockers?",
+          "before": "CI passed. Review 42 holds three orders.",
+          "after": "Review 42 holds three orders. CI passed."
+        }
+      ]
+    }
+  ],
+  "actions": [
+    {
+      "id": "save",
+      "label": "Save",
+      "key": "S",
+      "say": "save",
+      "tool": "doc.edit.command",
+      "args": { "command": "save", "revision": "rev_0001_persona" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "hear",
+      "label": "Hear differences",
+      "key": "H",
+      "say": "differences",
+      "tool": "doc.edit.command",
+      "args": { "command": "review changes", "revision": "rev_0001_persona" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "try",
+      "label": "Try it",
+      "key": "T",
+      "say": "try it",
+      "tool": "doc.edit.command",
+      "args": { "command": "try it", "revision": "rev_0001_persona" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "add",
+      "label": "Keep editing",
+      "key": "A",
+      "say": "keep editing",
+      "tool": "doc.edit.command",
+      "args": { "command": "keep editing", "revision": "rev_0001_persona" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "discard",
+      "label": "Discard",
+      "key": "D",
+      "say": "discard",
+      "tool": "doc.edit.command",
+      "args": { "command": "discard", "revision": "rev_0001_persona" },
+      "enabled": true,
+      "destructive": true
+    }
+  ]
+}

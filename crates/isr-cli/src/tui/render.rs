@@ -49,7 +49,11 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
         render_conversation(f, root[1], app, p);
     }
 
-    if let Some(view) = app.editor.as_ref().filter(|_| !app.private_mode) {
+    if let Some(panel) = app.surface_panel.as_ref().filter(|_| !app.private_mode) {
+        let region = root[1];
+        f.render_widget(Clear, region);
+        crate::tui::panels::render_surface_panel(f, region, panel, &app.solved_theme);
+    } else if let Some(view) = app.editor.as_ref().filter(|_| !app.private_mode) {
         let region = root[1];
         f.render_widget(Clear, region);
         let panes = Layout::default()

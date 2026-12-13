@@ -13,6 +13,7 @@ pub use finality::Finality;
 mod gateway;
 mod hub;
 mod memory;
+mod selfstate;
 mod shortcuts;
 pub use gateway::{Dispatch, PendingReceipt};
 mod link;
@@ -189,6 +190,8 @@ pub struct VoiceMacro {
 
 struct RuntimeState {
     cards: isr_tools::cards::Catalog,
+    self_state: selfstate::SelfStateTracker,
+    route_counts: BTreeMap<String, u64>,
     assist: Option<(String, Vec<String>)>,
     profile_rules: Vec<String>,
     hub: hub::Hub,
@@ -479,6 +482,8 @@ impl RuntimeHandle {
         let entries = cfg.feed.clone();
         let hub = hub::Hub::hydrate(&tape, &mut world, &data_dir)?;
         let editor = editor::Editor::load(&data_dir)?;
+        let cards = isr_tools::cards::Catalog::load(&data_dir.join("reflexes.d"))?;
+        let cards_digest = cards.digest_sha256();
         tape.append(
             session_id.clone(),
             conversation_id.clone(),
@@ -486,10 +491,12 @@ impl RuntimeHandle {
             0,
             new_trace_id(),
             "isr-runtime",
-            editor.binding(&persona)?,
+            editor.binding(&persona, Some(cards_digest))?,
         )?;
         let state = RuntimeState {
-            cards: isr_tools::cards::Catalog::load(&data_dir.join("reflexes.d"))?,
+            cards,
+            self_state: selfstate::SelfStateTracker::default(),
+            route_counts: BTreeMap::new(),
             assist: None,
             profile_rules: editor.rules(),
             hub,
@@ -924,7 +931,7 @@ impl RuntimeHandle {
         .map_err(|error| error.to_string())?;
         // A prompt is not evidence of delivery.
         Ok(ServedPrompt {
-            binding: editor.binding(&guard.persona)?,
+            binding: editor.binding(&guard.persona, Some(guard.cards.digest_sha256()))?,
             compiled,
             catalog_sha,
             digest,
@@ -941,8 +948,31 @@ impl RuntimeHandle {
         cited_seq: Option<u64>,
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
-        let action =
-            match_reflex(utterance).or_else(|| self.state.lock().ok()?.cards.command(utterance));
+        let (action, fired_meta) = if let Some(kernel) = match_reflex(utterance) {
+            (Some(kernel), None)
+        } else {
+            let scoped = self.state.lock().ok().and_then(|mut g| {
+                let RuntimeState { hub, cards, .. } = &mut *g;
+                cards.match_command_scoped(
+                    utterance,
+                    &isr_tools::cards::MatchContext::default(),
+                    &|kind, text| {
+                        if kind == "project" || kind == "repo" {
+                            hub.exact_project(text)
+                        } else {
+                            None
+                        }
+                    },
+                )
+            });
+            match scoped {
+                Some(m) if !m.shadow_only => (
+                    Some(m.action),
+                    Some((m.command_id, m.matched_by, m.phase, m.scope)),
+                ),
+                _ => (None, None),
+            }
+        };
         let Some(action) = action else {
             let Some(answer) = self.local_answer(utterance, turn_id, cited_seq)? else {
                 return Ok(None);
@@ -980,6 +1010,26 @@ impl RuntimeHandle {
             false,
             turn_id,
         )?;
+        if let Some((command_id, matched_by, phase, scope)) = fired_meta {
+            let (sid, cid, gen) = self.current_ids()?;
+            self.tape.append(
+                sid,
+                cid,
+                turn_id.map(str::to_owned),
+                gen,
+                new_trace_id(),
+                "isr-instant",
+                TapePayload::CommandFired {
+                    command_id,
+                    matched_by: matched_by.into(),
+                    phase: phase.into(),
+                    scope,
+                    asr_conf: Some(action.confidence),
+                    owner_prob: None,
+                    reverted: false,
+                },
+            )?;
+        }
         Ok(Some(receipt))
     }
 

@@ -8,7 +8,10 @@
 
 use isr_core::{has_floor_take_cue, is_echo_overlap, PlayedWindow};
 mod duplex;
-pub use duplex::{DuplexFrame, DuplexGate, DuplexVerdict};
+pub use duplex::{
+    DuplexAction, DuplexFrame, DuplexGate, DuplexVerdict, KeywordSpotter, LEAN_GAIN_LINEAR,
+    MAX_KWS_KEYWORDS,
+};
 
 use isr_core::{AttentionLevel, InitiativeDisposition, OverlapClass, TurnState};
 use serde::{Deserialize, Serialize};

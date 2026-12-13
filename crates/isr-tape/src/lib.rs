@@ -6,7 +6,9 @@
 //! in the entire workspace.
 
 mod history;
+mod index;
 pub use history::HistoricalFact;
+pub use index::{verify_card_evidence, HeardFactRow, MemoryCardRecord};
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
@@ -224,6 +226,8 @@ impl TapeStore {
             .map_err(|e| format!("set busy_timeout: {e}"))?;
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|e| format!("init tape sqlite schema: {e}"))?;
+        conn.execute_batch(index::INDEX_SCHEMA)
+            .map_err(|e| format!("init tape secondary index schema: {e}"))?;
         conn.execute(
             "INSERT OR IGNORE INTO schema_migrations(version, applied_at_ms) VALUES (?1, ?2)",
             params![1_i64, Utc::now().timestamp_millis()],
@@ -577,6 +581,9 @@ impl TapeStore {
                 TapePayload::StateDelta { path, value, .. } => {
                     state.insert(path, value);
                 }
+                TapePayload::StateRemove { path, .. } => {
+                    state.remove(&path);
+                }
                 TapePayload::SettingChange { key, new_value, .. } => {
                     state.insert(format!("settings/{key}"), new_value);
                 }
@@ -864,6 +871,7 @@ impl TapeStore {
                 params![turn_id, reason, Utc::now().to_rfc3339()],
             )
             .map_err(|e| format!("record tombstone: {e}"))?;
+        index::cascade_redaction(&guard.conn, turn_id)?;
 
         let mut deleted = 0usize;
         for digest in blobs_to_delete {
@@ -1143,6 +1151,7 @@ fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
         "DELETE FROM events; DELETE FROM history_observation; DELETE FROM history_batch;",
     )
     .map_err(|e| e.to_string())?;
+    index::clear_secondary(&tx)?;
     tx.execute(
         "INSERT OR REPLACE INTO schema_migrations(version, applied_at_ms) VALUES (2,?1)",
         [Utc::now().timestamp_millis()],
@@ -1318,6 +1327,19 @@ fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
             tainted,
             cited_utterance_seq,
         },
+        TapePayload::ProgramTransition {
+            program_id,
+            from,
+            to,
+            reason,
+            ..
+        } => TapePayload::ProgramTransition {
+            program_id,
+            from,
+            to,
+            reason,
+            evidence: serde_json::json!({"redacted": marker}),
+        },
         TapePayload::ToolResult {
             call_id,
             operation_id,
@@ -1418,6 +1440,7 @@ fn index_event(conn: &Connection, ev: &TapeEvent, raw_json: &str) -> Result<(), 
         ],
     )
     .map_err(|e| format!("index tape event seq {}: {e}", ev.seq))?;
+    index::project_event(conn, ev)?;
     Ok(())
 }
 

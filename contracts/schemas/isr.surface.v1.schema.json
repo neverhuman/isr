@@ -1,0 +1,44 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.surface.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "actions": {
+      "type": "array"
+    },
+    "kind": {
+      "type": "string"
+    },
+    "panel_id": {
+      "type": "string"
+    },
+    "phase": {
+      "type": "string"
+    },
+    "regions": {
+      "type": "array"
+    },
+    "revision": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "isr.surface/v1"
+    },
+    "title": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "schema",
+    "panel_id",
+    "kind",
+    "title",
+    "revision",
+    "phase",
+    "token_delta",
+    "checks_status",
+    "regions",
+    "actions"
+  ],
+  "title": "SurfacePanelV1",
+  "type": "object"
+}

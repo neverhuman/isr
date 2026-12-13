@@ -83,6 +83,7 @@ pub fn build_snapshot(
                 TapePayload::ProfileBound {
                     persona_sha256,
                     mission_sha256,
+                    ..
                 } => {
                     // Session defaults may have changed before the turn. Only use
                     // an explicit, same-session turn binding within the turn cut.
@@ -567,6 +568,7 @@ mod tests {
             TapePayload::ProfileBound {
                 persona_sha256: sha256_hex(b"old style"),
                 mission_sha256: sha256_hex(b"old mission"),
+                instant_table_sha256: None,
             },
         )
         .expect("session profile");
@@ -580,6 +582,7 @@ mod tests {
             TapePayload::ProfileBound {
                 persona_sha256: persona.clone(),
                 mission_sha256: mission.clone(),
+                instant_table_sha256: None,
             },
         )
         .expect("turn profile");
@@ -758,6 +761,7 @@ mod tests {
         let binding = |name: &str| TapePayload::ProfileBound {
             persona_sha256: sha256_hex(name.as_bytes()),
             mission_sha256: sha256_hex(b"mission"),
+            instant_table_sha256: None,
         };
         push(None, binding("session-start"));
         push(

@@ -241,6 +241,7 @@ pub struct AppState {
     // Hub v1.0 telemetry (Actions, State, Approvals, MCP servers)
     pub recent_action_cards: VecDeque<ActionCard>,
     pub editor: Option<isr_runtime::EditorView>,
+    pub surface_panel: Option<isr_core::SurfacePanel>,
     pub pending_approvals: Vec<PendingApproval>,
     pub displayed_plugin: Option<String>,
     pub state_snapshot_lines: Vec<(String, String)>,
@@ -332,6 +333,7 @@ impl AppState {
             tts_trail: WaveTrail::default(),
             recent_action_cards: VecDeque::with_capacity(16),
             editor: None,
+            surface_panel: None,
             pending_approvals: Vec::new(),
             displayed_plugin: None,
             state_snapshot_lines: Vec::new(),

@@ -2,6 +2,12 @@
 //! (`shadow -> proposed -> promoted | expired | quarantined`, Master Spec §11)
 //! plus deterministic Tape hydration, pinning, forgetting, and explainability.
 
+pub mod planner;
+pub use planner::{
+    assemble_entity_context_pack, format_unknown_history, plan_temporal_query, TemporalQueryPlan,
+    MAX_ENTITY_CONTEXT_PACK_TOKENS,
+};
+
 use chrono::{DateTime, Utc};
 use isr_core::MemoryPromotionState;
 use serde::{Deserialize, Serialize};

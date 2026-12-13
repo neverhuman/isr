@@ -1,0 +1,41 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.doc_patch.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "base_revision": {
+      "type": "string"
+    },
+    "doc_kind": {
+      "enum": [
+        "personality",
+        "mission"
+      ]
+    },
+    "ideas": {
+      "type": "array"
+    },
+    "ops": {
+      "type": "array"
+    },
+    "schema": {
+      "const": "isr.doc_patch/v1"
+    },
+    "spoken_summary": {
+      "type": "string"
+    },
+    "token_delta": {
+      "type": "integer"
+    }
+  },
+  "required": [
+    "schema",
+    "doc_kind",
+    "base_revision",
+    "ideas",
+    "ops",
+    "token_delta",
+    "spoken_summary"
+  ],
+  "title": "DocPatchV1",
+  "type": "object"
+}

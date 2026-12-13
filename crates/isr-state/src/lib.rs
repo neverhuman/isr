@@ -24,6 +24,18 @@ pub enum LeafTrust {
     External,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeafPersistence {
+    #[default]
+    Persistent,
+    Ephemeral,
+    Coalesced {
+        min_interval_ms: u64,
+        deadband: f64,
+    },
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StateLeaf {
     pub path: String,
@@ -35,6 +47,8 @@ pub struct StateLeaf {
     pub say_template: Option<String>,
     #[serde(default)]
     pub trust: LeafTrust,
+    #[serde(default)]
+    pub persistence: LeafPersistence,
     #[serde(default)]
     pub ver: u64,
     #[serde(default)]
@@ -70,6 +84,7 @@ impl StateLeaf {
             priority,
             say_template: None,
             trust,
+            persistence: LeafPersistence::Persistent,
             ver: 0,
             told_ver: 0,
             pinned: false,
@@ -221,6 +236,42 @@ impl WorldStateTree {
             self.recency_ring.pop_back();
         }
         prev
+    }
+
+    /// Put a leaf and report whether the update should be persisted to Tape
+    /// according to its `LeafPersistence` policy (ephemeral vs coalesced ceiling/deadband).
+    pub fn put_with_persistence(
+        &mut self,
+        leaf: StateLeaf,
+        last_persisted: Option<(DateTime<Utc>, &serde_json::Value)>,
+    ) -> (Option<StateLeaf>, bool) {
+        let should_persist = match leaf.persistence {
+            LeafPersistence::Persistent => true,
+            LeafPersistence::Ephemeral => false,
+            LeafPersistence::Coalesced {
+                min_interval_ms,
+                deadband,
+            } => match last_persisted {
+                None => true,
+                Some((prev_ts, prev_val)) => {
+                    let elapsed = leaf
+                        .updated_at
+                        .signed_duration_since(prev_ts)
+                        .num_milliseconds()
+                        .max(0) as u64;
+                    if elapsed >= min_interval_ms {
+                        true
+                    } else {
+                        match (value_as_f64(prev_val), value_as_f64(&leaf.value)) {
+                            (Some(a), Some(b)) => (a - b).abs() >= deadband,
+                            _ => prev_val != &leaf.value,
+                        }
+                    }
+                }
+            },
+        };
+        let prev = self.put(leaf);
+        (prev, should_persist)
     }
 
     pub fn remove(&mut self, path: &str) -> Option<StateLeaf> {
@@ -479,6 +530,9 @@ impl WorldStateTree {
                 );
                 leaf.updated_at = ev.t_wall;
                 self.put(leaf);
+            }
+            TapePayload::StateRemove { path, .. } => {
+                self.remove(path);
             }
             TapePayload::SettingChange { key, new_value, .. } => {
                 let mut leaf = StateLeaf::new(

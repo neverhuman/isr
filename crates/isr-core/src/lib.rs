@@ -3,9 +3,11 @@
 pub mod config;
 pub mod contracts;
 pub mod dataset;
+pub mod docs;
 pub mod error;
 pub mod events;
 pub mod feed;
+pub mod surface;
 pub mod tape;
 
 pub use config::{
@@ -20,19 +22,28 @@ pub use contracts::{
     AggregateVerdict, AutoMetrics, BrevityBudget, ConfirmTier, CriticCandidate, CriticReviewV2,
     ForgeExample, LatencyClass, PairwiseJudgment, PersonaConfig, PersonaInitiative,
     PersonaSampling, PersonaVoice, SideEffectClass, SpeakabilityCheck, ToolExample, TraceStep,
-    VoiceCard, EXAMPLE_SCHEMA_VERSION, PERSONA_SCHEMA_VERSION, REVIEW_V2_SCHEMA_VERSION,
+    VoiceCard, DUPLEX_BENCH_SCHEMA_VERSION, EXAMPLE_SCHEMA_VERSION, INSTANT_SCHEMA_VERSION,
+    INTERRUPT_V2_SCHEMA_VERSION, PERSONA_SCHEMA_VERSION, REVIEW_V2_SCHEMA_VERSION,
     TOOLCARD_SCHEMA_VERSION,
 };
 pub use dataset::{
     DatasetEntry, RoutedTool, TeacherReview, TeacherScores, TurnRecord, TURN_SCHEMA_VERSION,
 };
+pub use docs::{
+    check_charter, compile_doc_patch, DocKind, DocPatch, DocPatchOp, IdeaStatus, IdeaTrace,
+    MissionDoc, DOC_PATCH_SCHEMA_VERSION, MAX_MISSION_CARD_TOKENS, MISSION_SCHEMA_VERSION,
+};
 pub use error::IsrDiagnosticError;
 pub use events::{AsrWordInfo, ChatMessage, ChatRole, LatencyStats, TurnState};
+pub use surface::{
+    AudioAbRow, DiffRow, IdeaRow, ListRow, SurfaceAction, SurfacePanel, SurfaceRegion, UiEvent,
+    SURFACE_SCHEMA_VERSION,
+};
 pub use tape::{
     sha256_hex, AttentionLevel, ConsentScope, DeliveryAlignment, DeliveryEvidenceGrade,
-    InitiativeDisposition, InputEvidenceLevel, MemoryPromotionState, OverlapClass, TapeEvent,
-    TapeLane, TapePayload, TapeWordConfidence, ToolCallSummary, TurnOutcome, TurnView,
-    VoiceRiskLevel, TAPE_SCHEMA_VERSION, TURN_V2_SCHEMA_VERSION,
+    InitiativeDisposition, InputEvidenceLevel, MemoryPromotionState, OverlapClass,
+    ProgramReadSample, TapeEvent, TapeLane, TapePayload, TapeWordConfidence, ToolCallSummary,
+    TurnOutcome, TurnView, VoiceRiskLevel, TAPE_SCHEMA_VERSION, TURN_V2_SCHEMA_VERSION,
 };
 
 #[derive(Debug, thiserror::Error)]
