@@ -9,6 +9,7 @@
 //! - ~42 real built-in tools covering UI/Theme, Settings, Undo/Redo, State, Watches, Briefings,
 //!   Conversation/Floor, Time/Timers/Focus/Calc, Memory/Lessons, Macros, Privacy/Safety, and Hub.
 
+pub mod cards;
 pub mod reflex;
 pub mod settings;
 
