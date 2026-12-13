@@ -64,7 +64,7 @@ fn reference_and_learned_cross_on_different_packets() {
     let mut scorer = SecondSpeaker::default();
     let mut learned = None;
     let mut reference = None;
-    for (i, packet) in wave.chunks_exact(PACKET_SAMPLES).enumerate() {
+    for (i, packet) in wave.as_chunks::<PACKET_SAMPLES>().0.iter().enumerate() {
         if let Some(score) = scorer.observe(packet, Some(1)) {
             if score.reference() {
                 reference.get_or_insert(i + 1);

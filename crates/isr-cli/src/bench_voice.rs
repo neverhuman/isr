@@ -88,7 +88,7 @@ pub fn run(cfg: &IsrConfig, live: bool) -> Result<(), String> {
         (false, Some(path)) => {
             let samples = ultra_frontend::read_audio_16k_mono(path).map_err(|e| e.to_string())?;
             let mut probe = Probe::new("processed_wav");
-            for (i, packet) in samples.chunks_exact(PACKET_SAMPLES).enumerate() {
+            for (i, packet) in samples.as_chunks::<PACKET_SAMPLES>().0.iter().enumerate() {
                 probe.observe(
                     packet,
                     DuplexFrame {
@@ -200,7 +200,7 @@ mod tests {
         ] {
             let mut p = Probe::new("test");
             p.detector.set_mode(mode);
-            for (i, packet) in tone.chunks_exact(320).enumerate() {
+            for (i, packet) in tone.as_chunks::<320>().0.iter().enumerate() {
                 let (signal, _, verdict) = crate::orchestrator::processed_packet(
                     &mut p.detector,
                     &mut p.gate,
@@ -236,7 +236,7 @@ mod tests {
         let tone = tone();
         for event in 0..4 {
             let mut p = Probe::new("test");
-            for (i, packet) in tone.chunks_exact(320).enumerate() {
+            for (i, packet) in tone.as_chunks::<320>().0.iter().enumerate() {
                 let frame = DuplexFrame {
                     sample: i as u64 * 320,
                     rendering: i != 8 || event != 0,

@@ -49,19 +49,19 @@ pub(crate) struct Waveform {
 impl Waveform {
     // Compute signed extrema once on the review worker, never on the draw thread.
     fn from_pcm(pcm: &[u8], view: &TurnView) -> Self {
-        let samples = pcm.len() / 2;
+        let (pcm, _) = pcm.as_chunks::<2>();
+        let samples = pcm.len();
         let bins = samples.min(2048);
         let peaks = (0..bins)
             .map(|i| {
                 let start = i * samples / bins;
                 let end = (i + 1) * samples / bins;
-                pcm[start * 2..end * 2].chunks_exact(2).fold(
-                    (i16::MAX, i16::MIN),
-                    |(min, max), b| {
-                        let x = i16::from_le_bytes([b[0], b[1]]);
+                pcm[start..end]
+                    .iter()
+                    .fold((i16::MAX, i16::MIN), |(min, max), b| {
+                        let x = i16::from_le_bytes(*b);
                         (min.min(x), max.max(x))
-                    },
-                )
+                    })
             })
             .collect();
         let text = view.asr_commit.as_ref().unwrap_or(&view.asr_live_raw);

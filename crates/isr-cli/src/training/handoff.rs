@@ -164,8 +164,11 @@ pub(crate) fn export(
         .pcm
         .as_deref()
         .ok_or("Missing retained audio")?
-        .chunks_exact(2)
-        .map(|s| i16::from_le_bytes([s[0], s[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .copied()
+        .map(i16::from_le_bytes)
         .collect();
     let template = Report {
         turn_id: turn.to_owned(),
