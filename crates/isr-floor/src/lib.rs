@@ -7,6 +7,9 @@
 //! - Initiative Gate (§10.4) governing proactive speech vs waiting vs earcon vs queue vs drop.
 
 use isr_core::is_echo_overlap;
+mod duplex;
+pub use duplex::{DuplexFrame, DuplexGate, DuplexVerdict};
+
 use isr_core::{AttentionLevel, InitiativeDisposition, OverlapClass, TurnState};
 use serde::{Deserialize, Serialize};
 
