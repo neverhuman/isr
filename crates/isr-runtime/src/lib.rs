@@ -6,6 +6,16 @@
 //! (`isr-floor`), and KV-Stable PromptCompiler / ToolCallCodec (`isr-mind`).
 
 pub mod actions;
+mod editor;
+pub use editor::EditorView;
+mod finality;
+pub use finality::Finality;
+mod gateway;
+mod hub;
+mod shortcuts;
+pub use gateway::Dispatch;
+mod link;
+pub use link::local_endpoint;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -177,6 +187,11 @@ pub struct VoiceMacro {
 }
 
 struct RuntimeState {
+    cards: isr_tools::cards::Catalog,
+    assist: Option<(String, Vec<String>)>,
+    profile_rules: Vec<String>,
+    hub: hub::Hub,
+    dispatched: std::collections::BTreeSet<String>,
     cfg: LayeredConfig,
     persona: PersonaConfig,
     session_id: String,
@@ -208,9 +223,83 @@ struct RuntimeState {
 /// Shared handle to the headless ISR conversation runtime.
 #[derive(Clone)]
 pub struct RuntimeHandle {
+    editor: Arc<Mutex<editor::Editor>>,
+    feed_writer: Arc<Mutex<()>>,
+    feeds: Option<tokio::sync::watch::Sender<()>>,
     tape: TapeStore,
     state: Arc<Mutex<RuntimeState>>,
     voice_tx: broadcast::Sender<LiveVoiceCommand>,
+}
+
+fn builtin_key(turn: &str, tool: &str, args: &Value) -> String {
+    isr_core::sha256_hex(json!([turn, tool, args]).to_string().as_bytes())
+}
+
+pub struct ServedPrompt {
+    pub compiled: CompiledPrompt,
+    pub catalog_sha: String,
+    pub digest: CompiledStateDigest,
+    pub facts: Vec<String>,
+    pub context: TapePayload,
+    pub binding: TapePayload,
+}
+
+fn import_legacy_memory(
+    dir: &Path,
+    tape: &TapeStore,
+    memory: &mut PromotionMemory,
+    sid: &str,
+    cid: &str,
+) -> Result<(), String> {
+    let marker = dir.join("memory-v1.imported");
+    let path = dir.join("memory.json");
+    if marker.try_exists().map_err(|e| e.to_string())?
+        || !path.try_exists().map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return Err("Invalid legacy memory file".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let facts = v["facts"]
+        .as_array()
+        .filter(|f| f.len() <= 200 && v["schema"] == "isr.memory/v1")
+        .ok_or("Invalid legacy memory format")?;
+    for item in facts {
+        let text = item["fact"].as_str().ok_or("Invalid legacy fact")?.trim();
+        if text.is_empty()
+            || memory
+                .all()
+                .iter()
+                .any(|m| m.text.eq_ignore_ascii_case(text))
+        {
+            continue;
+        }
+        let id = format!("mem_legacy_{}", isr_core::sha256_hex(text.as_bytes()));
+        let state = MemoryPromotionState::Shadow;
+        let ev = tape.append(
+            sid,
+            cid,
+            None,
+            0,
+            new_trace_id(),
+            "isr-memory",
+            TapePayload::MemoryTransition {
+                item_id: id.clone(),
+                text: text.to_owned(),
+                state,
+                evidence_turn_ids: vec![],
+                proposer: "legacy".into(),
+            },
+        )?;
+        memory.replay_transition(&id, text, state, &[], "legacy", ev.t_wall);
+    }
+    std::fs::File::create_new(marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())
 }
 
 impl RuntimeHandle {
@@ -251,7 +340,8 @@ impl RuntimeHandle {
         }
 
         let mut memory = PromotionMemory::new();
-        if let Ok(mem_events) = tape.list_memory_transitions() {
+        {
+            let mem_events = tape.list_memory_transitions()?;
             for ev in mem_events {
                 if let TapePayload::MemoryTransition {
                     item_id,
@@ -272,6 +362,8 @@ impl RuntimeHandle {
                 }
             }
         }
+
+        import_legacy_memory(&data_dir, &tape, &mut memory, &session_id, &conversation_id)?;
 
         // Hydrate persisted ThemeSeed if stored on Tape, else default Obsidian.
         let theme_seed = world
@@ -374,7 +466,24 @@ impl RuntimeHandle {
 
         let (voice_tx, _) = broadcast::channel(128);
 
+        let entries = cfg.feed.clone();
+        let hub = hub::Hub::hydrate(&tape, &mut world, &data_dir)?;
+        let editor = editor::Editor::load(&data_dir)?;
+        tape.append(
+            session_id.clone(),
+            conversation_id.clone(),
+            None,
+            0,
+            new_trace_id(),
+            "isr-runtime",
+            editor.binding(&persona)?,
+        )?;
         let state = RuntimeState {
+            cards: isr_tools::cards::Catalog::load(&data_dir.join("reflexes.d"))?,
+            assist: None,
+            profile_rules: editor.rules(),
+            hub,
+            dispatched: tape.dispatched_plugins()?,
             cfg,
             persona,
             session_id,
@@ -403,11 +512,16 @@ impl RuntimeHandle {
             last_unspoken_text: String::new(),
         };
 
-        Ok(Self {
+        let mut runtime = Self {
+            editor: Arc::new(Mutex::new(editor)),
+            feed_writer: Arc::default(),
+            feeds: None,
             tape,
             state: Arc::new(Mutex::new(state)),
             voice_tx,
-        })
+        };
+        runtime.feeds = link::start(runtime.clone(), entries)?;
+        Ok(runtime)
     }
 
     pub fn tape(&self) -> &TapeStore {
@@ -531,6 +645,8 @@ impl RuntimeHandle {
     }
 
     pub fn set_private_mode(&self, enabled: bool, actor: &str) -> Result<TapeEvent, String> {
+        let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
+        editor.pause();
         let (sid, cid, gen) = {
             let mut guard = self
                 .state
@@ -577,6 +693,24 @@ impl RuntimeHandle {
         priority: AttentionLevel,
         ttl_ms: Option<u64>,
     ) -> Result<TapeEvent, String> {
+        if [
+            "proj/",
+            "forge/",
+            "attn/",
+            "link/",
+            "universe/",
+            "host/power/",
+            "self/",
+            "fleet/hosts/",
+            "fleet/pools/",
+            "fleet/harness/",
+        ]
+        .iter()
+        .any(|prefix| path.starts_with(prefix))
+            || source.starts_with("feed:")
+        {
+            return Err("reserved hub path or source".into());
+        }
         let (sid, cid, gen, watch_hits) = {
             let mut guard = self
                 .state
@@ -706,36 +840,65 @@ impl RuntimeHandle {
         low_conf_words: &[TapeWordConfidence],
         codec: CodecKind,
     ) -> Result<(CompiledPrompt, String, CompiledStateDigest), String> {
+        let p = self.served_prompt(utterance, low_conf_words, codec)?;
+        Ok((p.compiled, p.catalog_sha, p.digest))
+    }
+
+    pub fn served_prompt(
+        &self,
+        utterance: &str,
+        low_conf_words: &[TapeWordConfidence],
+        codec: CodecKind,
+    ) -> Result<ServedPrompt, String> {
+        let editor = self.editor.lock().map_err(|_| "editor lock")?;
         let mut guard = self
             .state
             .lock()
             .map_err(|_| "runtime mutex poisoned".to_owned())?;
-        let digest = guard.world.compile_digest_v2(
+        let mut pins = guard.cfg.state.pins.clone();
+        pins.extend(guard.hub.focus_paths());
+        if let Some((q, paths)) = guard.assist.take() {
+            if q == utterance {
+                pins.extend(paths)
+            }
+        }
+        let digest = guard.world.compile_filtered_digest(
             utterance,
             Utc::now(),
-            &guard.cfg.state.pins,
+            &pins,
             guard.cfg.state.digest_tokens,
             false,
+            |leaf| {
+                leaf.source
+                    .strip_prefix("feed:")
+                    .is_none_or(|src| guard.hub.status(src) == "live")
+            },
         );
-        let facts: Vec<String> = guard
+        let (fact_ids, facts): (Vec<_>, Vec<_>) = guard
             .memory
             .retrieve_facts(utterance, 6)
             .into_iter()
-            .map(|m| m.text)
-            .collect();
-        let lessons: Vec<String> = guard
+            .map(|m| (m.id, m.text))
+            .unzip();
+        let (lesson_ids, lessons): (Vec<_>, Vec<_>) = guard
             .memory
             .promoted_lessons()
             .into_iter()
-            .map(|l| l.text.clone())
-            .collect();
+            .map(|l| (l.id.clone(), l.text.clone()))
+            .unzip();
+        let context = TapePayload::MemoryContext {
+            fact_ids,
+            lesson_ids,
+        };
         let always_on = guard.tools.always_on_specs();
         let retrieved = guard
             .tools
             .retrieve_for_utterance(utterance, guard.cfg.tools.retrieved_slots);
         let catalog_sha = guard.tools.catalog_sha256();
+        let mut persona = guard.persona.clone();
+        persona.rules.extend(guard.profile_rules.iter().cloned());
         let compiled = compile_prompt(&PromptInput {
-            persona: &guard.persona,
+            persona: &persona,
             tools: &always_on,
             retrieved_tools: &retrieved,
             promoted_lessons: &lessons,
@@ -748,9 +911,15 @@ impl RuntimeHandle {
             codec,
             max_history_turns: 12,
         });
-        let included = digest.included_paths.clone();
-        guard.world.mark_told(&included);
-        Ok((compiled, catalog_sha, digest))
+        // A prompt is not evidence of delivery.
+        Ok(ServedPrompt {
+            binding: editor.binding(&guard.persona)?,
+            compiled,
+            catalog_sha,
+            digest,
+            facts,
+            context,
+        })
     }
 
     /// Run Tier-0 `< 100 us` Reflex Engine and execute immediately if matched.
@@ -762,13 +931,39 @@ impl RuntimeHandle {
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
         let Some(action) = match_reflex(utterance) else {
-            return Ok(None);
+            let Some(answer) = self.local_answer(utterance, turn_id, cited_seq)? else {
+                return Ok(None);
+            };
+            let (sid, cid, generation) = self.current_ids()?;
+            self.tape.append(
+                sid,
+                cid,
+                turn_id.map(str::to_owned),
+                generation,
+                new_trace_id(),
+                "isr-recall",
+                TapePayload::RouteDecision {
+                    reason: "project or fleet query".into(),
+                    target_role: "recall".into(),
+                    speculative: false,
+                },
+            )?;
+            return Ok(Some(ActionReceipt {
+                ok: true,
+                tool_name: "hub.recall".into(),
+                spoken_summary: answer,
+                undo_token: None,
+                ui_card: None,
+                state_rev: self.health()?.state_rev,
+                pending_approval_id: None,
+                data: Value::Null,
+            }));
         };
         let receipt = self.execute_action(
             &action.tool_name,
             action.args,
             actor,
-            cited_seq.or(Some(self.tape.head_seq()?.max(1))),
+            cited_seq,
             false,
             turn_id,
         )?;
@@ -812,6 +1007,13 @@ impl RuntimeHandle {
             return Err("macro nesting depth limit exceeded".to_owned());
         }
 
+        if matches!(tool_name, "privacy.private_mode" | "safety.read_only")
+            && args.get("enabled").and_then(Value::as_bool) == Some(false)
+            && (macro_depth != 0
+                || (!owner_channel_approved && !matches!(actor, "tui_key" | "user_typed")))
+        {
+            return Err("Use local owner controls to lift privacy or read-only mode.".into());
+        }
         // Handle special tools that need TapeStore / RuntimeHandle directly outside the state mutex.
         if tool_name == "privacy.private_mode" {
             let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -923,6 +1125,15 @@ impl RuntimeHandle {
 
         // Check Policy Gate + Catalog Pin + Operation Journal under lock.
         let (sid, cid, gen, tape_events_to_emit, voice_cmds_to_emit, receipt, macro_steps) = {
+            // Serialize settings changes and undo with the same lock order as editor saves.
+            let mut editor = if matches!(
+                tool_name,
+                "settings.set" | "settings.reset" | "safety.read_only" | "act.undo" | "act.redo"
+            ) {
+                Some(self.editor.lock().map_err(|_| "editor lock")?)
+            } else {
+                None
+            };
             let mut guard = self
                 .state
                 .lock()
@@ -931,6 +1142,20 @@ impl RuntimeHandle {
             let cid = guard.conversation_id.clone();
             let gen = guard.generation_id;
 
+            let was_read_only = guard.safety_read_only;
+            if matches!(tool_name, "settings.set" | "settings.reset") {
+                let key = args.get("key").and_then(Value::as_str);
+                let changes_safety = (key.is_none() && tool_name == "settings.reset")
+                    || matches!(
+                        key.and_then(|k| guard.settings.resolve_key(k)).as_deref(),
+                        Some("safety.read_only" | "privacy.private_mode")
+                    );
+                if changes_safety
+                    && (macro_depth != 0 || !matches!(actor, "tui_key" | "user_typed"))
+                {
+                    return Err("Safety settings require local owner controls.".into());
+                }
+            }
             let Some(spec) = guard.tools.get(tool_name).cloned() else {
                 return Err(format!("unknown tool '{tool_name}'"));
             };
@@ -942,10 +1167,10 @@ impl RuntimeHandle {
             let decision = evaluate_policy(&PolicyInput {
                 spec: &spec,
                 args: &args,
-                tainted: false,
+                tainted: actor == "fast_router" || actor.starts_with("mcp:"),
                 cited_utterance_seq,
                 owner_channel_approved,
-                asr_confidence: Some(1.0),
+                asr_confidence: None,
                 safety_read_only: guard.safety_read_only,
             });
 
@@ -1009,22 +1234,17 @@ impl RuntimeHandle {
                 PolicyDecision::Allow | PolicyDecision::Announce => {}
             }
 
-            let op = guard.operations.request(
-                &format!(
-                    "act:{}:{}:{}",
-                    turn_id.unwrap_or("direct"),
-                    tool_name,
-                    Uuid::new_v4().simple()
-                ),
-                tool_name,
-                &args,
-            )?;
-            let _ = guard.operations.transition(
+            let request_id = turn_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let key = builtin_key(&request_id, tool_name, &args);
+            let op = guard.operations.request(&key, tool_name, &args)?;
+            guard.operations.transition(
                 &op.operation_id,
                 OperationState::Requested,
                 OperationState::Dispatching,
                 None,
-            );
+            )?;
 
             let mut tape_payloads: Vec<TapePayload> = Vec::new();
             let mut voice_cmds: Vec<LiveVoiceCommand> = Vec::new();
@@ -1041,6 +1261,11 @@ impl RuntimeHandle {
                 &mut macro_steps_out,
             )?;
 
+            if was_read_only != guard.safety_read_only {
+                if let Some(e) = editor.as_mut() {
+                    e.pause();
+                }
+            }
             let _ = guard.operations.transition(
                 &op.operation_id,
                 OperationState::Dispatching,
@@ -1258,8 +1483,33 @@ impl RuntimeHandle {
         )?;
 
         // Compile exact 8-slot prompt and freeze it in the content-addressed blob store.
-        let (compiled, catalog_sha, digest) =
-            self.compile_turn_prompt(user_text, &[], CodecKind::RouteJson)?;
+        let ServedPrompt {
+            compiled,
+            catalog_sha,
+            digest,
+            context,
+            binding,
+            ..
+        } = self.served_prompt(user_text, &[], CodecKind::RouteJson)?;
+        self.tape.append(
+            sid.clone(),
+            cid.clone(),
+            Some(turn_id.clone()),
+            gen,
+            trace_id.clone(),
+            src,
+            binding,
+        )?;
+
+        self.tape.append(
+            sid.clone(),
+            cid.clone(),
+            Some(turn_id.clone()),
+            gen,
+            trace_id.clone(),
+            "isr-memory",
+            context,
+        )?;
 
         let _ = self.tape.append(
             sid.clone(),
@@ -1316,6 +1566,8 @@ impl RuntimeHandle {
                 MindDelta::Call(call) => {
                     tool_hops += 1;
                     let call_id = format!("call_{}", Uuid::new_v4().simple());
+                    let operation_id =
+                        format!("op_{}", builtin_key(&turn_id, &call.name, &call.args));
                     let card_sha = self
                         .list_tools()
                         .ok()
@@ -1335,7 +1587,7 @@ impl RuntimeHandle {
                         "isr-tools",
                         TapePayload::ToolCall {
                             call_id: call_id.clone(),
-                            operation_id: format!("op_{call_id}"),
+                            operation_id: operation_id.clone(),
                             tool_name: call.name.clone(),
                             args: call.args.clone(),
                             codec: call.codec.as_str().to_owned(),
@@ -1345,6 +1597,7 @@ impl RuntimeHandle {
                         },
                     )?;
 
+                    let started = std::time::Instant::now();
                     let (ok, preview) = match self.execute_action(
                         &call.name,
                         call.args,
@@ -1362,6 +1615,7 @@ impl RuntimeHandle {
                         Err(e) => (false, e),
                     };
 
+                    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let res_blob = self.tape.put_blob(preview.as_bytes())?;
                     self.tape.append(
                         sid.clone(),
@@ -1372,12 +1626,12 @@ impl RuntimeHandle {
                         "isr-tools",
                         TapePayload::ToolResult {
                             call_id: call_id.clone(),
-                            operation_id: format!("op_{call_id}"),
+                            operation_id,
                             ok,
                             outcome_unknown: false,
                             result_blob_sha256: res_blob,
                             preview,
-                            latency_ms: 0.4,
+                            latency_ms,
                             state_writes: vec![],
                         },
                     )?;
@@ -1413,11 +1667,11 @@ impl RuntimeHandle {
             TapePayload::TtsPlayed {
                 spoken_text: spoken_text.clone(),
                 unspoken_text: String::new(),
-                played_samples: (spoken_text.len() as u64) * 600,
+                played_samples: 0,
                 alignment: DeliveryAlignment::AsrPrefix,
                 evidence_grade: DeliveryEvidenceGrade::HeadlessSilent,
                 device_latency_ms: 0.0,
-                loopback_wer: Some(0.0),
+                loopback_wer: None,
             },
         )?;
 
@@ -1520,7 +1774,7 @@ impl RuntimeHandle {
             TapePayload::TtsPlayed {
                 spoken_text: clean.clone(),
                 unspoken_text: String::new(),
-                played_samples: (clean.len() as u64) * 600,
+                played_samples: 0,
                 alignment: DeliveryAlignment::Interp,
                 evidence_grade: DeliveryEvidenceGrade::HeadlessSilent,
                 device_latency_ms: 0.0,

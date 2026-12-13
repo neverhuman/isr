@@ -43,6 +43,7 @@ pub fn build_snapshot(
     snapshot_id: &str,
     dest_dir: &Path,
 ) -> Result<SnapshotManifest, String> {
+    let head_seq = tape.head_seq()?;
     if dest_dir.exists() {
         return Err(format!(
             "snapshot destination {} already exists (snapshots are immutable)",
@@ -52,29 +53,77 @@ pub fn build_snapshot(
     fs::create_dir_all(dest_dir)
         .map_err(|e| format!("create snapshot dir {}: {e}", dest_dir.display()))?;
 
-    // Collect human-edited rewrites from `human.label` events so DPO pairs have real chosen vs rejected!
-    let mut human_edits: HashMap<String, String> = HashMap::new();
-    if let Ok(meta_events) = tape.query_events(&TapeQuery {
-        lane: Some(TapeLane::Meta),
-        limit: 100_000,
-        ..Default::default()
-    }) {
-        for ev in meta_events {
-            if let TapePayload::HumanLabel {
-                target_turn_id,
-                edited_text: Some(ed),
-                ..
-            } = ev.payload
-            {
-                let clean = ed.trim().to_owned();
-                if !clean.is_empty() && clean != "[private]" && clean != "[redacted]" {
-                    human_edits.insert(target_turn_id, clean);
+    let turns = tape.recent_turns(100_000)?;
+    let selected: HashMap<_, _> = turns.iter().map(|tv| (tv.turn_id.as_str(), tv)).collect();
+    let mut sessions = HashMap::new();
+    let mut bindings = HashMap::new();
+    let mut human_edits = HashMap::new();
+    // Meta events are ascending, while recent_turns selects newest first. Scan the
+    // whole cut in pages so late turns never silently lose labels or attribution.
+    let mut after_seq = 0;
+    while after_seq < head_seq {
+        let page = tape.query_events(&TapeQuery {
+            after_seq: Some(after_seq),
+            lane: Some(TapeLane::Meta),
+            limit: 4096,
+            ..Default::default()
+        })?;
+        if page.is_empty() {
+            break;
+        }
+        for ev in page {
+            after_seq = ev.seq;
+            if ev.seq > head_seq {
+                break;
+            }
+            match ev.payload {
+                TapePayload::SessionStart { persona_id, .. } if ev.turn_id.is_none() => {
+                    sessions.insert(ev.session_id, (ev.seq, persona_id));
                 }
+                TapePayload::ProfileBound {
+                    persona_sha256,
+                    mission_sha256,
+                } => {
+                    // Session defaults may have changed before the turn. Only use
+                    // an explicit, same-session turn binding within the turn cut.
+                    let Some(id) = ev.turn_id else { continue };
+                    let Some(tv) = selected.get(id.as_str()) else {
+                        continue;
+                    };
+                    if ev.session_id != tv.session_id
+                        || ev.conversation_id != tv.conversation_id
+                        || ev.seq < tv.opened_seq
+                        || tv.closed_seq.is_some_and(|end| ev.seq > end)
+                    {
+                        continue;
+                    }
+                    if [&persona_sha256, &mission_sha256].iter().any(|hash| {
+                        hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+                    }) || bindings
+                        .insert(id, (persona_sha256, mission_sha256))
+                        .is_some()
+                    {
+                        return Err(format!(
+                            "Invalid or ambiguous profile binding at seq {}",
+                            ev.seq
+                        ));
+                    }
+                }
+                TapePayload::HumanLabel {
+                    target_turn_id,
+                    edited_text: Some(ed),
+                    ..
+                } if selected.contains_key(target_turn_id.as_str()) => {
+                    let clean = ed.trim();
+                    if !matches!(clean, "" | "[private]" | "[redacted]") {
+                        human_edits.insert(target_turn_id, clean.to_owned());
+                    }
+                }
+                _ => {}
             }
         }
     }
 
-    let turns = tape.recent_turns(100_000)?;
     let mut train_rows = Vec::new();
     let mut dev_rows = Vec::new();
     let mut confirm_rows = Vec::new();
@@ -84,7 +133,13 @@ pub fn build_snapshot(
     let mut excluded = 0usize;
 
     for tv in turns {
-        if tv.outcome == Some(TurnOutcome::Private) || tape.is_tombstoned(&tv.turn_id)? {
+        if tv.outcome == Some(TurnOutcome::Private)
+            || tape.is_tombstoned(&tv.turn_id)?
+            || tv
+                .tool_calls
+                .iter()
+                .any(|tc| tc.ok != Some(true) || tc.outcome_unknown)
+        {
             excluded += 1;
             continue;
         }
@@ -99,7 +154,6 @@ pub fn build_snapshot(
         let mut live_trace: Vec<TraceStep> = tv
             .tool_calls
             .iter()
-            .filter(|tc| tc.ok != Some(false))
             .map(|tc| TraceStep::Call {
                 name: tc.tool_name.clone(),
                 args: tc.args.clone(),
@@ -111,18 +165,11 @@ pub fn build_snapshot(
 
         let (chosen, rejected, margin, agreement) =
             if let Some(edited) = human_edits.get(&tv.turn_id) {
-                let mut edited_trace: Vec<TraceStep> = tv
-                    .tool_calls
-                    .iter()
-                    .filter(|tc| tc.ok != Some(false))
-                    .map(|tc| TraceStep::Call {
-                        name: tc.tool_name.clone(),
-                        args: tc.args.clone(),
-                    })
-                    .collect();
-                edited_trace.push(TraceStep::Say {
+                // A wording edit supplies speech supervision only.
+                let edited_trace = vec![TraceStep::Say {
                     text: edited.clone(),
-                });
+                }];
+                live_trace.retain(|step| matches!(step, TraceStep::Say { .. }));
                 (edited_trace, Some(live_trace), 0.9, 1.0)
             } else {
                 (
@@ -137,6 +184,13 @@ pub fn build_snapshot(
                 )
             };
 
+        let (persona_sha256, mission_sha256) = bindings.remove(&tv.turn_id).unzip();
+        let persona_tag = sessions
+            .get(&tv.session_id)
+            .filter(|(seq, name)| *seq < tv.opened_seq && !name.trim().is_empty())
+            .map(|(_, name)| name.clone())
+            .or_else(|| persona_sha256.as_ref().map(|hash| format!("sha256:{hash}")))
+            .unwrap_or_else(|| "unknown".to_owned());
         let example = ForgeExample {
             schema: EXAMPLE_SCHEMA_VERSION.to_owned(),
             id: format!("ex_{}", tv.turn_id),
@@ -149,14 +203,16 @@ pub fn build_snapshot(
             chosen: chosen.clone(),
             rejected: rejected.clone(),
             weight: if rejected.is_some() { 1.5 } else { 1.0 },
-            persona_tag: "jarvis".to_owned(),
+            persona_tag,
+            persona_sha256,
+            mission_sha256,
             interrupted: tv.outcome == Some(TurnOutcome::Interrupted),
             tools: tv.tool_calls.iter().map(|t| t.tool_name.clone()).collect(),
             source: tv
                 .human_decision
                 .clone()
                 .or(tv.critic_status.clone())
-                .unwrap_or_else(|| "live_clean".to_owned()),
+                .unwrap_or_else(|| "live_ungraded".to_owned()),
             turn_id: tv.turn_id.clone(),
             margin,
             agreement,
@@ -165,7 +221,10 @@ pub fn build_snapshot(
         let split = conversation_split(&tv.conversation_id);
 
         // Hydrate prompt blob into trainer-ready `mlx_lm.lora` chat SFT & DPO records.
-        if let Ok(Some(bytes)) = tape.get_blob(&prompt_blob) {
+        if let Some(bytes) = tape.get_blob(&prompt_blob)? {
+            if sha256_hex(&bytes) != prompt_blob {
+                return Err(format!("Prompt digest mismatch for turn {}", tv.turn_id));
+            }
             if let Ok(context_msgs) = serde_json::from_slice::<Vec<ChatMessage>>(&bytes) {
                 let chosen_str = render_trace_as_assistant_text(&chosen);
                 let mut sft_msgs = context_msgs.clone();
@@ -174,6 +233,9 @@ pub fn build_snapshot(
                     "messages": sft_msgs,
                     "turn_id": tv.turn_id,
                     "prompt_format_id": example.prompt_format_id,
+                    "persona_tag": example.persona_tag,
+                    "persona_sha256": example.persona_sha256,
+                    "mission_sha256": example.mission_sha256,
                 })) {
                     match split {
                         "train" => sft_train_lines.push(sft_line),
@@ -181,7 +243,7 @@ pub fn build_snapshot(
                         _ => {}
                     }
                 }
-                if let Some(ref rej) = rejected {
+                if let Some(rej) = rejected.as_ref().filter(|_| split != "confirm") {
                     let rej_str = render_trace_as_assistant_text(rej);
                     if let Ok(dpo_line) = serde_json::to_string(&serde_json::json!({
                         "prompt": context_msgs,
@@ -189,6 +251,9 @@ pub fn build_snapshot(
                         "rejected": rej_str,
                         "turn_id": tv.turn_id,
                         "split": split,
+                        "persona_tag": example.persona_tag,
+                        "persona_sha256": example.persona_sha256,
+                        "mission_sha256": example.mission_sha256,
                     })) {
                         dpo_lines.push(dpo_line);
                     }
@@ -203,6 +268,9 @@ pub fn build_snapshot(
         }
     }
 
+    if tape.head_seq()? != head_seq {
+        return Err("Tape changed during export; retry at a stable cut".into());
+    }
     let mut hashes = BTreeMap::new();
     for (fname, rows) in [
         ("train.jsonl", &train_rows),
@@ -237,7 +305,7 @@ pub fn build_snapshot(
         schema: "isr.dataset-manifest/v1".to_owned(),
         snapshot_id: snapshot_id.to_owned(),
         created_at: Utc::now(),
-        head_seq: tape.head_seq()?,
+        head_seq,
         train_rows: train_rows.len(),
         dev_rows: dev_rows.len(),
         confirm_rows: confirm_rows.len(),
@@ -460,9 +528,55 @@ mod tests {
     }
 
     #[test]
-    fn hydrated_snapshot_emits_mlx_sft_with_tool_calls_and_dpo_pairs() {
+    fn speech_edits_cannot_authorize_unresolved_calls() {
         let dir = std::env::temp_dir().join(format!("isr-forge-snap-{}", uuid::Uuid::new_v4()));
         let tape = TapeStore::open(&dir).expect("open tape");
+        let persona = sha256_hex(b"current style");
+        let mission = sha256_hex(b"current mission");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            None,
+            0,
+            "setup",
+            "runtime",
+            TapePayload::SessionStart {
+                isr_git_sha: String::new(),
+                jsr_rev: String::new(),
+                xsr_rev: String::new(),
+                config_sha256: sha256_hex(b"cfg"),
+                persona_id: "Nova".into(),
+                mic_label: "mic".into(),
+                sink_label: "out".into(),
+            },
+        )
+        .expect("start");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            None,
+            0,
+            "setup",
+            "runtime",
+            TapePayload::ProfileBound {
+                persona_sha256: sha256_hex(b"old style"),
+                mission_sha256: sha256_hex(b"old mission"),
+            },
+        )
+        .expect("session profile");
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "runtime",
+            TapePayload::ProfileBound {
+                persona_sha256: persona.clone(),
+                mission_sha256: mission.clone(),
+            },
+        )
+        .expect("turn profile");
         let msgs = vec![
             ChatMessage::new(ChatRole::System, "You are Jarvis."),
             ChatMessage::new(ChatRole::User, "Switch to light mode"),
@@ -494,7 +608,7 @@ mod tests {
                 model_id: "4b".into(),
                 adapter_gen: None,
                 prompt_format_id: "isr-pc-v2:route_json".into(),
-                prompt_blob_sha256: blob,
+                prompt_blob_sha256: blob.clone(),
                 catalog_sha256: "c".into(),
                 digest_sha256: "d".into(),
                 state_digest_preview: "".into(),
@@ -574,19 +688,113 @@ mod tests {
 
         let snap_dir = dir.join("snap-1");
         let manifest = build_snapshot(&tape, "snap-1", &snap_dir).expect("snapshot");
+        assert_eq!(manifest.dpo_pairs, 0);
+        tape.append(
+            "s1",
+            "conv_train_1",
+            Some("t1".into()),
+            1,
+            "tr1",
+            "tool",
+            TapePayload::ToolResult {
+                call_id: "call_1".into(),
+                operation_id: "op_1".into(),
+                ok: true,
+                outcome_unknown: false,
+                result_blob_sha256: blob,
+                preview: "ok".into(),
+                latency_ms: 1.,
+                state_writes: vec![],
+            },
+        )
+        .expect("receipt");
+        let snap_dir = dir.join("snap-2");
+        let manifest = build_snapshot(&tape, "snap-2", &snap_dir).expect("snapshot");
         assert_eq!(manifest.dpo_pairs, 1);
         let dpo_raw = fs::read_to_string(snap_dir.join("dpo_preferences.jsonl")).expect("dpo");
         let dpo_json: serde_json::Value =
             serde_json::from_str(dpo_raw.trim()).expect("valid dpo json");
-        assert_eq!(
-            dpo_json["chosen"],
-            "[[ui.mode {\"mode\":\"light\"}]] Light mode on."
-        );
+        assert_eq!(dpo_json["chosen"], "Light mode on.");
+        assert_eq!(dpo_json["persona_tag"], "Nova");
+        assert_eq!(dpo_json["persona_sha256"], persona);
+        assert_eq!(dpo_json["mission_sha256"], mission);
+        let canonical = snap_dir.join(format!("{}.jsonl", conversation_split("conv_train_1")));
+        let row: ForgeExample =
+            serde_json::from_str(fs::read_to_string(canonical).unwrap().trim()).unwrap();
+        assert_eq!(row.persona_tag, "Nova");
+        assert_eq!(row.persona_sha256, Some(persona));
+        assert_eq!(row.mission_sha256, Some(mission));
         assert!(dpo_json["rejected"]
             .as_str()
             .unwrap_or("")
             .contains("I have switched the interface"));
 
+        drop(tape);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_turn_does_not_inherit_session_hash_and_conflicting_bindings_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("isr-forge-profile-{}", uuid::Uuid::new_v4()));
+        let tape = TapeStore::open(&dir).unwrap();
+        let push = |turn: Option<&str>, payload| {
+            tape.append(
+                "session",
+                "conv_train_1",
+                turn.map(str::to_owned),
+                1,
+                "tr",
+                "runtime",
+                payload,
+            )
+            .unwrap();
+        };
+        let binding = |name: &str| TapePayload::ProfileBound {
+            persona_sha256: sha256_hex(name.as_bytes()),
+            mission_sha256: sha256_hex(b"mission"),
+        };
+        push(None, binding("session-start"));
+        push(
+            Some("legacy"),
+            TapePayload::LlmRequest {
+                role: "reflex".into(),
+                model_id: "4b".into(),
+                adapter_gen: None,
+                prompt_format_id: "route_json".into(),
+                prompt_blob_sha256: tape.put_blob(b"[]").unwrap(),
+                catalog_sha256: "c".into(),
+                digest_sha256: "d".into(),
+                state_digest_preview: String::new(),
+                evidence_level: InputEvidenceLevel::IsrRequestExact,
+                observed_through_seq: 1,
+            },
+        );
+        push(
+            Some("legacy"),
+            TapePayload::TtsPlayed {
+                spoken_text: "Complete.".into(),
+                unspoken_text: String::new(),
+                played_samples: 16000,
+                alignment: DeliveryAlignment::Marks,
+                evidence_grade: DeliveryEvidenceGrade::ObservedLoopback,
+                device_latency_ms: 5.,
+                loopback_wer: None,
+            },
+        );
+        let snap = dir.join("legacy");
+        build_snapshot(&tape, "legacy", &snap).unwrap();
+        let canonical = snap.join(format!("{}.jsonl", conversation_split("conv_train_1")));
+        let row: ForgeExample =
+            serde_json::from_str(fs::read_to_string(canonical).unwrap().trim()).unwrap();
+        assert_eq!(row.persona_tag, "unknown");
+        assert_eq!(row.persona_sha256, None);
+        assert_eq!(row.mission_sha256, None);
+        assert_eq!(row.source, "live_ungraded");
+
+        push(Some("next"), binding("first"));
+        push(Some("next"), binding("other"));
+        let error = build_snapshot(&tape, "bad", &dir.join("bad")).unwrap_err();
+        assert!(error.contains("ambiguous profile binding"));
         drop(tape);
         let _ = fs::remove_dir_all(&dir);
     }

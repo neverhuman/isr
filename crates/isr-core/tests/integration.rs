@@ -32,7 +32,7 @@ fn generated_schemas_and_ts_contracts_are_deterministic() {
     let s1 = canonical_json_schemas();
     let s2 = canonical_json_schemas();
     assert_eq!(s1, s2);
-    assert_eq!(s1.len(), 5);
+    assert_eq!(s1.len(), 8);
     assert_eq!(
         canonical_typescript_contracts(),
         canonical_typescript_contracts()

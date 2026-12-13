@@ -14,6 +14,7 @@ use xsr_audio::{OutputConditioner, PolyphaseSincResampler};
 
 use crate::aec::RefPcmRing;
 use crate::barge_in::RefEnergyRing;
+use crate::render::{RenderKey, RenderLedger, RenderSnapshot, RenderSource};
 use crate::SAMPLE_RATE as AEC_SAMPLE_RATE;
 
 pub const WAVEFORM_BINS: usize = 64;
@@ -31,6 +32,7 @@ pub struct AudioTelemetry {
 }
 
 struct SharedAudioState {
+    ledger: RenderLedger,
     in_rate: u32,
     rms_bits: AtomicU32,
     peak_bits: AtomicU32,
@@ -53,6 +55,7 @@ impl SharedAudioState {
             wf.push_back(0.0);
         }
         Self {
+            ledger: RenderLedger::default(),
             in_rate: in_rate.max(8_000),
             rms_bits: AtomicU32::new((-80.0f32).to_bits()),
             peak_bits: AtomicU32::new((-80.0f32).to_bits()),
@@ -88,7 +91,7 @@ impl SharedAudioState {
         f32::from_bits(self.target_gain_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
     }
 
-    fn record_block(&self, pcm: &[i16], gain_applied: f32) {
+    fn record_block(&self, key: RenderKey, pcm: &[i16], gain_applied: f32, simulated: bool) {
         if pcm.is_empty() {
             return;
         }
@@ -103,21 +106,30 @@ impl SharedAudioState {
             sum_sq += f64::from(v) * f64::from(v);
         }
         let rms = (sum_sq / pcm.len() as f64).sqrt() as f32;
-        self.ref_ring.push_rms(rms);
-        if self.in_rate == AEC_SAMPLE_RATE {
-            self.ref_pcm.push_scaled(pcm, gain_applied);
-        } else {
-            // Decimate/resample to 16 kHz for headless/Linux NLMS AEC reference clock.
-            let out_len = ((pcm.len() as u64 * u64::from(AEC_SAMPLE_RATE))
-                / u64::from(self.in_rate))
-            .max(1) as usize;
-            let mut decimated = Vec::with_capacity(out_len);
-            for i in 0..out_len {
-                let src_idx = ((i as u64 * u64::from(self.in_rate)) / u64::from(AEC_SAMPLE_RATE))
+        self.ledger.fallback(
+            key,
+            pcm.len(),
+            simulated,
+            f32::from_bits(self.current_gain_bits.load(Ordering::Acquire)),
+        );
+        if !simulated {
+            self.ref_ring.push_rms(rms);
+            if self.in_rate == AEC_SAMPLE_RATE {
+                self.ref_pcm.push_scaled(pcm, gain_applied);
+            } else {
+                // Decimate/resample to 16 kHz for headless/Linux NLMS AEC reference clock.
+                let out_len = ((pcm.len() as u64 * u64::from(AEC_SAMPLE_RATE))
+                    / u64::from(self.in_rate))
+                .max(1) as usize;
+                let mut decimated = Vec::with_capacity(out_len);
+                for i in 0..out_len {
+                    let src_idx = ((i as u64 * u64::from(self.in_rate))
+                        / u64::from(AEC_SAMPLE_RATE))
                     .min((pcm.len() - 1) as u64) as usize;
-                decimated.push(pcm[src_idx]);
+                    decimated.push(pcm[src_idx]);
+                }
+                self.ref_pcm.push_scaled(&decimated, gain_applied);
             }
-            self.ref_pcm.push_scaled(&decimated, gain_applied);
         }
 
         let rms_db = 20.0 * rms.max(1e-4).log10();
@@ -129,7 +141,9 @@ impl SharedAudioState {
 
         let n = pcm.len() as u64;
         self.samples_played.fetch_add(n, Ordering::Relaxed);
-        self.turn_samples_played.fetch_add(n, Ordering::Relaxed);
+        if !self.is_stale(key.generation) && self.ledger.active(key.generation).id == key.id {
+            self.turn_samples_played.fetch_add(n, Ordering::Relaxed);
+        }
 
         if let Ok(mut wf) = self.waveform.lock() {
             for chunk in pcm.chunks(self.chunk_20ms()) {
@@ -156,7 +170,7 @@ impl SharedAudioState {
 }
 
 enum AudioCmd {
-    Push { gen: u64, pcm: Vec<i16> },
+    Push { key: RenderKey, pcm: Vec<i16> },
     Clear,
     Shutdown,
 }
@@ -317,18 +331,51 @@ impl AudioSink {
         self.state.current_gen()
     }
 
-    /// Start a new spoken turn: resets turn sample counter, restores 100% gain, returns active `gen`.
+    /// Allocate a generation per render. A late chunk from any preceding
+    /// utterance cannot join a new one, even without an explicit stop.
     pub fn begin_turn(&self) -> u64 {
+        self.begin_render(RenderSource::Model, None)
+    }
+
+    pub fn begin_render(&self, source: RenderSource, parent_turn: Option<&str>) -> u64 {
+        let previous = self.state.gen_id.fetch_add(1, Ordering::AcqRel);
+        if self.is_playing() {
+            self.state.ledger.cancel(previous);
+        }
         self.state.turn_samples_played.store(0, Ordering::Release);
+        self.state.playing.store(false, Ordering::Release);
         self.set_gain(1.0);
-        self.state.current_gen()
+        self.state
+            .ledger
+            .register(previous + 1, source, parent_turn);
+        previous + 1
+    }
+
+    pub fn render_snapshot(&self) -> RenderSnapshot {
+        self.state.ledger.latest()
+    }
+    pub fn render_history(&self) -> Vec<RenderSnapshot> {
+        self.state.ledger.history()
+    }
+
+    pub fn push_chime(&self, pcm: Vec<i16>) {
+        let key = self.state.ledger.chime(self.current_gen());
+        self.enqueue(key, pcm)
     }
 
     pub fn push_pcm(&self, gen: u64, pcm: Vec<i16>) {
-        if pcm.is_empty() || self.state.is_stale(gen) {
+        let key = self.state.ledger.active(gen);
+        self.enqueue(key, pcm)
+    }
+
+    fn enqueue(&self, key: RenderKey, pcm: Vec<i16>) {
+        if pcm.is_empty() || self.state.is_stale(key.generation) {
             return;
         }
-        let _ = self.tx.send(AudioCmd::Push { gen, pcm });
+        self.state.ledger.submitted(key, pcm.len());
+        if self.tx.send(AudioCmd::Push { key, pcm }).is_err() {
+            self.state.ledger.reference_drop();
+        }
     }
 
     /// Smoothly adjust playback gain (e.g., `0.15` for Stage-1 Soft Ducking, `1.0` on un-duck).
@@ -342,8 +389,7 @@ impl AudioSink {
     pub fn stop(&self) -> u64 {
         let new_gen = self.state.gen_id.fetch_add(1, Ordering::AcqRel) + 1;
         self.state.playing.store(false, Ordering::Release);
-        self.state.ref_ring.clear();
-        self.state.ref_pcm.clear();
+        self.state.ledger.cancel(new_gen - 1);
         let _ = self.tx.send(AudioCmd::Clear);
         new_gen
     }
@@ -435,7 +481,8 @@ fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedA
                 state.ref_ring.clear();
                 state.ref_pcm.clear();
             }
-            AudioCmd::Push { gen, pcm } => {
+            AudioCmd::Push { key, pcm } => {
+                let gen = key.generation;
                 if state.is_stale(gen) {
                     continue;
                 }
@@ -451,12 +498,12 @@ fn paced_silent_loop(rx: std::sync::mpsc::Receiver<AudioCmd>, state: Arc<SharedA
                     state
                         .current_gain_bits
                         .store(cur_gain.to_bits(), Ordering::Relaxed);
-                    state.record_block(chunk, cur_gain);
-                    std::thread::sleep(Duration::from_millis(20));
+                    state.record_block(key, chunk, cur_gain, true);
+                    std::thread::sleep(Duration::from_secs_f64(
+                        chunk.len() as f64 / f64::from(state.in_rate),
+                    ));
                 }
-                if rx.try_recv().is_err() {
-                    state.playing.store(false, Ordering::Relaxed);
-                }
+                state.playing.store(false, Ordering::Release);
             }
         }
     }
@@ -539,6 +586,7 @@ fn linux_pipe_loop(
     let rate_hz = state.in_rate as f32;
     let chunk_20ms = state.chunk_20ms();
     let mut bytes = Vec::with_capacity(chunk_20ms * 2);
+    let mut mixed = Vec::with_capacity(chunk_20ms);
     let kill_child = |c: &mut Option<Child>| {
         if let Some(mut ch) = c.take() {
             let _ = ch.kill();
@@ -557,7 +605,8 @@ fn linux_pipe_loop(
                 state.playing.store(false, Ordering::Relaxed);
                 state.ref_ring.clear();
             }
-            AudioCmd::Push { gen, pcm } => {
+            AudioCmd::Push { key, pcm } => {
+                let gen = key.generation;
                 if state.is_stale(gen) {
                     continue;
                 }
@@ -581,16 +630,31 @@ fn linux_pipe_loop(
                     state
                         .current_gain_bits
                         .store(cur_gain.to_bits(), Ordering::Relaxed);
-                    state.record_block(chunk, cur_gain);
-                    if let Some(ch) = child.as_mut() {
-                        if let Some(stdin) = ch.stdin.as_mut() {
-                            if stdin.write_all(&bytes).is_err() {
-                                kill_child(&mut child);
-                                break;
-                            }
-                        }
+                    let written = child
+                        .as_mut()
+                        .and_then(|ch| ch.stdin.as_mut())
+                        .is_some_and(|stdin| stdin.write_all(&bytes).is_ok());
+                    if !written {
+                        state.ledger.reference_drop();
+                        kill_child(&mut child);
+                        break;
                     }
+                    // Pipe writes confirm submission, never hardware rendering.
+                    // Tap precisely the post-ramp bytes accepted by the player.
+                    mixed.clear();
+                    mixed.extend(
+                        bytes
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|v| i16::from_le_bytes([v[0], v[1]])),
+                    );
+                    state.record_block(key, &mixed, 1., false);
+                    std::thread::sleep(Duration::from_secs_f64(
+                        chunk.len() as f64 / f64::from(state.in_rate),
+                    ));
                 }
+                state.playing.store(false, Ordering::Release);
             }
         }
     }
@@ -616,7 +680,7 @@ fn spawn_macos_cpal(
 
     let in_rate = state.in_rate;
     let ring_cap = (out_rate as usize).max(48_000) * 6;
-    let (mut prod, mut cons) = rtrb::RingBuffer::<(u64, f32)>::new(ring_cap);
+    let (mut prod, mut cons) = rtrb::RingBuffer::<(RenderKey, f32)>::new(ring_cap);
     // Lock-free 16 kHz DAC-clock reference tap so NLMS AEC receives exact playback-timed far-end PCM.
     let (mut ref_tap_prod, ref_tap_cons) =
         rtrb::RingBuffer::<i16>::new((AEC_SAMPLE_RATE as usize) * 2);
@@ -637,15 +701,38 @@ fn spawn_macos_cpal(
         let mut any = false;
         let mut sum_sq = 0.0f64;
         let mut peak = 0.0f32;
-        let cur_gen = st_cb.current_gen();
+        let mut span: Option<(RenderKey, u64, u64)> = None;
+        let speech_key = st_cb.ledger.active(st_cb.current_gen());
+        let mut speech_frames = 0;
+        let mut content_frames = 0;
         let target_gain = st_cb.target_gain();
         let frames = data.len() / channels.max(1);
+        let first = st_cb.ledger.advance(frames);
         for f in 0..frames {
             let g = step_gain(&mut cur_gain, target_gain, out_rate as f32);
             let s = loop {
                 match cons.pop() {
-                    Ok((gen, v)) if gen == cur_gen => {
+                    Ok((key, v)) if !st_cb.is_stale(key.generation) => {
                         any = true;
+                        content_frames += 1;
+                        if key.id == speech_key.id {
+                            speech_frames += 1;
+                        }
+                        let frame = first + f as u64;
+                        match &mut span {
+                            Some((old, start, count))
+                                if old.id == key.id && *start + *count == frame =>
+                            {
+                                *count += 1
+                            }
+                            current => {
+                                if let Some((previous, start, count)) =
+                                    current.replace((key, frame, 1))
+                                {
+                                    st_cb.ledger.rendered(previous, start, count, g, out_rate);
+                                }
+                            }
+                        }
                         break v * g;
                     }
                     Ok(_) => continue,
@@ -679,7 +766,9 @@ fn spawn_macos_cpal(
                 ref_decim_cnt = 0;
                 if any || av > 0.0 {
                     let s16 = (avg.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                    let _ = ref_tap_prod.push(s16);
+                    if ref_tap_prod.push(s16).is_err() {
+                        st_cb.ledger.reference_drop();
+                    }
                 }
                 ref_rms_sq += f64::from(avg) * f64::from(avg);
                 ref_rms_cnt += 1;
@@ -690,6 +779,9 @@ fn spawn_macos_cpal(
                     ref_rms_cnt = 0;
                 }
             }
+        }
+        if let Some((key, start, count)) = span {
+            st_cb.ledger.rendered(key, start, count, cur_gain, out_rate);
         }
         st_cb
             .current_gain_bits
@@ -704,16 +796,21 @@ fn spawn_macos_cpal(
             st_cb
                 .peak_bits
                 .store((prev - 0.5).max(peak_db).to_bits(), Ordering::Relaxed);
-            let approx_in = (frames as u64 * u64::from(in_rate)) / out_rate_u64;
+            let approx_in = (content_frames as u64 * u64::from(in_rate)) / out_rate_u64;
             st_cb.samples_played.fetch_add(approx_in, Ordering::Relaxed);
-            st_cb
-                .turn_samples_played
-                .fetch_add(approx_in, Ordering::Relaxed);
+            if !st_cb.is_stale(speech_key.generation) {
+                st_cb.turn_samples_played.fetch_add(
+                    (speech_frames as u64 * u64::from(in_rate)) / out_rate_u64,
+                    Ordering::Relaxed,
+                );
+            }
         }
     };
 
-    let err_fn = |err| {
-        let _ = err;
+    let st_error = Arc::clone(&state);
+    let err_fn = move |_err| {
+        st_error.ledger.reference_drop();
+        st_error.playing.store(false, Ordering::Release);
     };
 
     let stream = match sample_fmt {
@@ -766,7 +863,8 @@ fn spawn_macos_cpal(
                     resampler.reset();
                     conditioner.reset();
                 }
-                AudioCmd::Push { gen, pcm } => {
+                AudioCmd::Push { key, pcm } => {
+                    let gen = key.generation;
                     if st_feed.is_stale(gen) {
                         continue;
                     }
@@ -792,7 +890,7 @@ fn spawn_macos_cpal(
                     resampler.resample_i16(&pcm, &mut scratch_f32, &mut resampled);
                     conditioner.process_inplace(&mut resampled);
                     for &sample in &resampled {
-                        while prod.push((gen, sample)).is_err() {
+                        while prod.push((key, sample)).is_err() {
                             if st_feed.is_stale(gen) {
                                 break;
                             }
@@ -822,6 +920,46 @@ mod tests {
         apply_gain_block(&pcm, &mut g, 0.15, AEC_SAMPLE_RATE as f32, &mut bytes);
         assert!((g - 0.15).abs() < 1e-4, "expected ramp to 0.15, got {g}");
         assert_eq!(bytes.len(), 640);
+    }
+
+    #[test]
+    fn chimes_preserve_parent_generation_and_never_count_as_spoken_words() {
+        let pcm = Arc::new(RefPcmRing::new());
+        let sink = AudioSink::open(true, Arc::new(RefEnergyRing::new()), Arc::clone(&pcm));
+        let stale = sink.begin_render(RenderSource::Direct, None);
+        let active = sink.begin_render(RenderSource::Audition, Some("draft"));
+        assert_ne!(active, stale);
+        sink.push_pcm(stale, vec![1; 320]);
+        sink.push_pcm(active, vec![2; 320]);
+        sink.push_chime(vec![3; 160]);
+        sink.push_pcm(active, vec![4; 320]);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while sink.turn_samples_played() != 640 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "lost queued speech block"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let history = sink.render_history();
+        assert_eq!(history.len(), 3);
+        assert_eq!(history[0].submitted_samples, 0);
+        assert_eq!(history[1].parent_turn.as_deref(), Some("draft"));
+        assert_eq!(history[1].simulated_samples, 640);
+        assert_eq!(history[2].source, RenderSource::Chime);
+        assert_eq!(history[2].generation, active);
+        assert_eq!(history[2].simulated_samples, 160);
+        assert!(history
+            .iter()
+            .all(|r| r.rendered_frames == 0 && r.first_frame.is_none()));
+        assert_eq!(
+            pcm.pop_aligned_with_stats(320, &mut Vec::new()).zero_padded,
+            320
+        );
+        sink.stop();
+        sink.push_pcm(active, vec![5; 320]);
+        assert!(sink.render_snapshot().cancelled);
+        assert_eq!(sink.render_history()[1].submitted_samples, 640);
     }
 
     #[test]

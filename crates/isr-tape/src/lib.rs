@@ -5,6 +5,9 @@
 //! Jankurai boundary (`HLT-006` / `HLT-030`): `crates/isr-tape` is the SOLE owner of `rusqlite`
 //! in the entire workspace.
 
+mod history;
+pub use history::HistoricalFact;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -222,7 +225,20 @@ impl TapeStore {
         )
         .map_err(|e| format!("record schema migration: {e}"))?;
 
+        conn.execute_batch(history::SCHEMA)
+            .map_err(|e| format!("init history: {e}"))?;
         let (next_seq, last_sha256) = recover_head(&segment_path)?;
+        // A previous binary may have written events without a history index.
+        // Also recover a committed segment whose index update was interrupted.
+        let indexed: bool = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM events)=?1 AND
+             coalesce((SELECT entry_sha256 FROM events ORDER BY seq DESC LIMIT 1),'genesis')=?2
+             AND EXISTS(SELECT 1 FROM schema_migrations WHERE version=2)",
+                params![next_seq - 1, last_sha256],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         let (bus, _) = broadcast::channel(512);
 
         let store = Self {
@@ -241,6 +257,9 @@ impl TapeStore {
             })),
             bus,
         };
+        if !indexed {
+            store.rebuild_index()?;
+        }
         if let Ok(initial_state) = store.state_at(u64::MAX) {
             if let Ok(mut guard) = store.inner.lock() {
                 guard.state_cache = initial_state;
@@ -322,6 +341,14 @@ impl TapeStore {
             } else {
                 payload
             };
+            let batch = if let TapePayload::StateBatch { blob_sha256, .. } = &sanitized_payload {
+                if guard.private_mode {
+                    return Err("feed persistence disabled in private mode".into());
+                }
+                Some(read_batch(&guard.blobs_dir, blob_sha256)?)
+            } else {
+                None
+            };
             let ev = append_locked(
                 &mut guard,
                 session_id.clone(),
@@ -331,9 +358,13 @@ impl TapeStore {
                 trace_id.clone(),
                 src,
                 sanitized_payload,
+                batch.as_ref(),
             )?;
 
             // Track live state cache and auto-checkpoint every STATE_CHECKPOINT_INTERVAL deltas.
+            if let Some(b) = batch {
+                b.project(&mut guard.state_cache);
+            }
             let mut ckpt = None;
             if let TapePayload::StateDelta {
                 ref path,
@@ -362,6 +393,7 @@ impl TapeStore {
                             leaf_count,
                             blob_sha256: sha,
                         },
+                        None,
                     )?;
                     ckpt = Some(snap_ev);
                 }
@@ -534,6 +566,9 @@ impl TapeStore {
                         }
                     }
                 }
+                TapePayload::StateBatch { blob_sha256, .. } => {
+                    self.feed_batch(&blob_sha256)?.project(&mut state)
+                }
                 TapePayload::StateDelta { path, value, .. } => {
                     state.insert(path, value);
                 }
@@ -566,6 +601,51 @@ impl TapeStore {
     /// List recent `critic.review` events (newest first).
     pub fn list_critic_reviews(&self, limit: usize) -> Result<Vec<TapeEvent>, String> {
         self.query_by_kind("critic.review", limit, false)
+    }
+
+    /// Flush outside the World State lock, before the transport acknowledges a cursor.
+    pub fn sync_feed(&self, digest: &str) -> Result<(), String> {
+        if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("invalid feed digest".into());
+        }
+        let (blob, segment) = {
+            let g = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+            (
+                g.blobs_dir.join(&digest[..2]).join(digest),
+                g.segment_path.clone(),
+            )
+        };
+        for path in [blob, segment] {
+            OpenOptions::new()
+                .write(true)
+                .open(path)
+                .and_then(|f| f.sync_data())
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(())
+    }
+
+    pub fn dispatched_plugins(&self) -> Result<std::collections::BTreeSet<String>, String> {
+        Ok(self
+            .query_by_kind("tool.call", i64::MAX as usize, true)?
+            .into_iter()
+            .filter_map(|ev| match ev.payload {
+                TapePayload::ToolCall {
+                    operation_id,
+                    codec,
+                    ..
+                } if codec == "mcp" && operation_id.len() == 64 => Some(operation_id),
+                _ => None,
+            })
+            .collect())
+    }
+
+    pub fn feed_events(&self) -> Result<Vec<TapeEvent>, String> {
+        self.query_by_kind("state.batch", i64::MAX as usize, true)
+    }
+    pub fn feed_batch(&self, digest: &str) -> Result<isr_core::feed::Batch, String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        read_batch(&guard.blobs_dir, digest)
     }
 
     fn query_by_kind(
@@ -682,6 +762,10 @@ impl TapeStore {
                 TapePayload::LlmRequest {
                     prompt_blob_sha256, ..
                 } => blobs_to_delete.push(prompt_blob_sha256.clone()),
+                TapePayload::AudioClipRef { sha256, .. } => blobs_to_delete.push(sha256.clone()),
+                TapePayload::CriticSignals { dossier_sha256, .. } => {
+                    blobs_to_delete.push(dossier_sha256.clone())
+                }
                 TapePayload::LlmResponse {
                     raw_blob_sha256, ..
                 } => blobs_to_delete.push(raw_blob_sha256.clone()),
@@ -706,7 +790,7 @@ impl TapeStore {
 
         let mut deleted = 0usize;
         for digest in blobs_to_delete {
-            if digest.len() >= 4 {
+            if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) {
                 let p = guard.blobs_dir.join(&digest[..2]).join(&digest);
                 if p.is_file() && fs::remove_file(&p).is_ok() {
                     deleted += 1;
@@ -857,6 +941,7 @@ fn append_locked(
     trace_id: String,
     src: String,
     payload: TapePayload,
+    batch: Option<&isr_core::feed::Batch>,
 ) -> Result<TapeEvent, String> {
     let seq = guard.next_seq;
     let prev = guard.last_sha256.clone();
@@ -877,6 +962,17 @@ fn append_locked(
     )?;
 
     let line = serde_json::to_string(&ev).map_err(|e| format!("serialize event: {e}"))?;
+    let projection = if let Some(batch) = batch {
+        let tx = guard
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        history::project(&tx, &ev, batch)?;
+        index_event(&tx, &ev, &line)?;
+        Some(tx)
+    } else {
+        None
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -895,9 +991,13 @@ fn append_locked(
             .map_err(|e| format!("fsync segment: {e}"))?;
     }
 
-    index_event(&guard.conn, &ev, &line)?;
     guard.next_seq = seq + 1;
     guard.last_sha256 = ev.entry_sha256.clone();
+    if let Some(projection) = projection {
+        projection.commit().map_err(|e| e.to_string())?;
+    } else {
+        index_event(&guard.conn, &ev, &line)?;
+    }
     Ok(ev)
 }
 
@@ -914,7 +1014,17 @@ fn put_blob_locked(blobs_dir: &Path, bytes: &[u8]) -> Result<String, String> {
     Ok(digest)
 }
 
+fn read_batch(dir: &Path, digest: &str) -> Result<isr_core::feed::Batch, String> {
+    let bytes = get_blob_locked(dir, digest)?.ok_or("missing feed blob")?;
+    if sha256_hex(&bytes) != digest {
+        return Err("corrupt feed blob".into());
+    }
+    serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+}
 fn get_blob_locked(blobs_dir: &Path, digest: &str) -> Result<Option<Vec<u8>>, String> {
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("invalid blob digest".into());
+    }
     let path = blobs_dir.join(&digest[..2]).join(digest);
     if !path.is_file() {
         return Ok(None);
@@ -925,11 +1035,21 @@ fn get_blob_locked(blobs_dir: &Path, digest: &str) -> Result<Option<Vec<u8>>, St
 }
 
 fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
-    guard
+    let tx = guard
         .conn
-        .execute("DELETE FROM events", [])
-        .map_err(|e| format!("clear events table: {e}"))?;
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "DELETE FROM events; DELETE FROM history_observation; DELETE FROM history_batch;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, applied_at_ms) VALUES (2,?1)",
+        [Utc::now().timestamp_millis()],
+    )
+    .map_err(|e| e.to_string())?;
     if !guard.segment_path.is_file() {
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     let file = File::open(&guard.segment_path).map_err(|e| format!("open segment: {e}"))?;
@@ -945,9 +1065,14 @@ fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
         if !ev.verify_hash()? {
             return Err(format!("hash mismatch at seq {}", ev.seq));
         }
-        index_event(&guard.conn, &ev, trimmed)?;
+        if let TapePayload::StateBatch { blob_sha256, .. } = &ev.payload {
+            let batch = read_batch(&guard.blobs_dir, blob_sha256)?;
+            history::project(&tx, &ev, &batch)?;
+        }
+        index_event(&tx, &ev, trimmed)?;
         count += 1;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(count)
 }
 
@@ -956,6 +1081,18 @@ fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
 fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
     let m = marker.to_owned();
     match payload {
+        TapePayload::AsrPhones { .. } => TapePayload::AsrPhones {
+            phones: m,
+            sample_start: 0,
+            sample_end: 0,
+        },
+        TapePayload::AudioClipRef { .. } => TapePayload::AudioClipRef {
+            channel: m,
+            relpath: String::new(),
+            sha256: sha256_hex(marker.as_bytes()),
+            sample_start: 0,
+            sample_end: 0,
+        },
         TapePayload::AsrPartial { mic_sample, .. } => TapePayload::AsrPartial {
             text: m,
             mic_sample,

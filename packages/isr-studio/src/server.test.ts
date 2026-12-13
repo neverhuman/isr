@@ -31,3 +31,113 @@ test("Studio HTTP server responds with 200 HTML and health JSON", async () => {
     await new Promise<void>((resolve) => srv.close(() => resolve()));
   }
 });
+
+test("owner proxy scopes credentials and forwards one conditional command without retries", async (t) => {
+  const { createServer } = await import("node:http");
+  const token = "Bearer " + "z".repeat(32);
+  const seen: string[] = [];
+  const daemon = createServer(async (req, res) => {
+    assert.equal(req.headers.authorization, token);
+    assert.equal(req.headers.origin, undefined);
+    assert.equal(req.headers.cookie, undefined);
+    let body = "";
+    for await (const chunk of req) body += String(chunk);
+    seen.push(req.method + " " + req.url + " " + body);
+    if (req.method === "POST") res.writeHead(409).end("private conflict details");
+    else res.writeHead(200).end(JSON.stringify({ revision: "r1" }));
+  });
+  const listen = async (server: import("node:http").Server) => {
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    t.after(() => { server.close(); });
+    return "http://127.0.0.1:" + (server.address() as AddressInfo).port;
+  };
+  const origin = await listen(createStudioServer({ isrdUrl: await listen(daemon) }));
+  const endpoint = origin + "/owner/editor";
+  const headers = { Authorization: token, "X-ISR-Editor": "1", Origin: origin, "Content-Type": "application/json", Cookie: "never=send" };
+  const body = JSON.stringify({ revision: "r1", text: "save" });
+  const page = await (await fetch(origin + "/docs/persona")).text();
+  assert.ok(page.includes('data-edit="save"') && page.includes('data-edit="edit mission"'));
+  assert.ok(!page.includes(token) && !page.includes("localStorage") && !page.includes("sessionStorage"));
+  assert.throws(() => createStudioServer({ isrdUrl: "http://127.0.0.1/?key=test" }));
+  assert.equal((await fetch(endpoint + "?token=invalid", { headers })).status, 404);
+  assert.equal((await fetch(endpoint, { headers: { "X-ISR-Editor": "1" } })).status, 401);
+  assert.equal((await fetch(endpoint, { method: "POST", headers: { ...headers, Origin: "http://localhost" }, body })).status, 403);
+  assert.deepEqual(seen, []);
+  const view = await fetch(endpoint, { headers });
+  assert.equal(view.headers.get("cache-control"), "no-store");
+  assert.deepEqual(await view.json(), { revision: "r1" });
+  const conflict = await fetch(endpoint, { method: "POST", headers, body });
+  assert.equal(conflict.status, 409);
+  assert.equal(await conflict.text(), "");
+  assert.deepEqual(seen, ["GET /owner/editor ", "POST /owner/editor " + body]);
+});
+
+test("another surface cannot re-arm Save or move an unsent idea into another draft", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { mountEditor } = await import("./panels.js");
+  const nodes = new Map<string, ReturnType<typeof makeNode>>();
+  function makeNode(id: string) {
+    return {
+      hidden: false, disabled: false, value: "", textContent: "", dataset: { edit: id },
+      onclick: () => {}, querySelectorAll: () => [element("review changes"), element("save")]
+    };
+  }
+  function element(id: string): ReturnType<typeof makeNode> {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id));
+    return nodes.get(id)!;
+  }
+  const commands: string[] = [];
+  const view = { revision: "one", document: "mission.md", current: "current", additions: "note", review: true };
+  let poll = () => {};
+  const lock = runInNewContext("(" + mountEditor.toString() + ")()", {
+    AbortController,
+    document: { getElementById: element, addEventListener: () => {} },
+    window: { confirm: () => true, addEventListener: () => {}, setInterval: (fn: () => void) => { poll = fn; } },
+    fetch: (_url: string, init: {body?: string}) => {
+      if (init.body) {
+        commands.push((JSON.parse(init.body) as {text: string}).text);
+        view.revision = "two";
+      }
+      return Response.json(view);
+    }
+  }) as () => void;
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  element("owner-key").value = "x".repeat(32);
+  element("unlock").onclick();
+  await flush();
+  assert.equal(element("save").disabled, true);
+  element("review changes").onclick();
+  await flush();
+  assert.equal(element("save").disabled, false);
+  view.revision = "three";
+  poll();
+  await flush();
+  assert.equal(element("save").disabled, true);
+  element("save").onclick();
+  view.document = "personality.md";
+  view.review = false;
+  view.revision = "four";
+  poll();
+  await flush();
+  element("idea").value = "keep this local";
+  view.document = "mission.md";
+  view.revision = "five";
+  poll();
+  await flush();
+  assert.equal(element("actions").disabled, true);
+  element("reload").onclick();
+  await flush();
+  assert.equal(element("idea").value, "");
+  assert.equal(element("unsent").textContent, "keep this local");
+  assert.deepEqual(commands, ["review changes"]);
+  view.document = "unregistered.md";
+  view.revision = "six";
+  poll();
+  await flush();
+  assert.equal(element("editor-session").hidden, true);
+  assert.equal(element("save").disabled, true);
+  lock();
+  await flush();
+  assert.equal(element("editor-session").hidden, true);
+  for (const id of ["current", "additions", "unsent"]) assert.equal(element(id).textContent, "");
+});

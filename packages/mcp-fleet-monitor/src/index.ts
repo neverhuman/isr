@@ -59,21 +59,19 @@ function readDiskAndGpuTelemetry(): Record<string, unknown> {
   return {
     hostname: os.hostname(),
     root_disk: rootDisk,
-    gpu_count: gpus.length,
+    gpu_count: gpuOut === null ? null : gpus.length,
     gpus
   };
 }
 
-/**
- * Fleet, Admiralty & Jeryu read-only status MCP server:
- * reads real host/GPU/disk telemetry plus file-backed `$ISR_DATA_DIR/fleet-runs.json`
- * (or injected runs map for deterministic testing) and reports honest `isError` when Jeryu is offline.
- */
 export function buildFleetMonitorServer(
   runs?: ReadonlyMap<string, FleetRunStatus>
 ): StdioMcpServer {
-  const getRuns = (): ReadonlyMap<string, FleetRunStatus> =>
-    runs ?? loadRunsFromDisk() ?? defaultRuns();
+  const getRuns = (): ReadonlyMap<string, FleetRunStatus> => {
+    const observed = runs ?? loadRunsFromDisk();
+    if (observed === null) throw new Error("Missing or unreadable ISR_DATA_DIR/fleet-runs.json");
+    return observed;
+  };
 
   return createStdioMcpServer({
     name: "@isr/mcp-fleet-monitor",
@@ -84,18 +82,12 @@ export function buildFleetMonitorServer(
         name: "Active Fleet Training & Evaluation Runs",
         mimeType: "application/json",
         reader: () => Object.fromEntries(getRuns())
-      },
-      {
-        uri: "admiralty://inbox",
-        name: "Admiralty Urgent Inbox Summary",
-        mimeType: "application/json",
-        reader: () => ({ pending_approvals: 0, urgent_questions: [] })
       }
     ],
     tools: [
       {
         name: "get_run_status",
-        description: "Get live training or evaluation run progress for a fleet node (e.g. xbabe2).",
+        description: "Get live training or evaluation run progress for a fleet node.",
         inputSchema: {
           type: "object",
           properties: { node: { type: "string" } },
@@ -128,55 +120,9 @@ export function buildFleetMonitorServer(
         description: "Inspect real local root disk utilization and NVIDIA GPU temperature/VRAM.",
         inputSchema: { type: "object", properties: {} },
         handler: readDiskAndGpuTelemetry
-      },
-      {
-        name: "admiralty_task_context",
-        description: "Check whether an Admiralty agent task needs owner input or approval.",
-        inputSchema: {
-          type: "object",
-          properties: { task_id: { type: "string" } }
-        },
-        handler: (args) => ({
-          task_id: typeof args["task_id"] === "string" ? args["task_id"] : "inbox",
-          needs_owner: false,
-          pending_questions: [],
-          status: "nominal"
-        })
-      },
-      {
-        name: "jeryu_workflow_status",
-        description: "Query Jeryu forge workflow status (returns honest error when backend offline).",
-        inputSchema: {
-          type: "object",
-          properties: { repo: { type: "string" } }
-        },
-        handler: () => {
-          const endpoint = process.env["JERYU_URL"];
-          if (endpoint === undefined || endpoint.trim().length === 0) {
-            throw new Error("Jeryu forge backend unavailable (JERYU_URL not configured)");
-          }
-          return { endpoint, status: "configured" };
-        }
       }
     ]
   });
-}
-
-function defaultRuns(): Map<string, FleetRunStatus> {
-  return new Map([
-    [
-      "xbabe2",
-      {
-        run_id: "R7",
-        node: "xbabe2",
-        phase: "running",
-        completed: 417,
-        total: 600,
-        revision: 29,
-        updated_at: new Date().toISOString()
-      }
-    ]
-  ]);
 }
 
 if (process.argv[1] === fileURLToPath(import.meta.url)) {

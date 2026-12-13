@@ -94,6 +94,14 @@ impl StateLeaf {
     }
 
     pub fn rendered_frag(&self, now: DateTime<Utc>) -> String {
+        if self.source.starts_with("feed:") {
+            let fact = if self.is_stale(now) {
+                "stale"
+            } else {
+                self.say_frag.as_deref().unwrap_or("unknown")
+            };
+            return format!("[external] {} = {fact}", self.path);
+        }
         let stale_tag = if self.is_stale(now) { " [stale]" } else { "" };
         if let Some(ref tpl) = self.say_template {
             let rendered = tpl.replace("{{value}}", &compact_value(&self.value));
@@ -419,8 +427,9 @@ impl WorldStateTree {
     /// Prefix query backing the `state.query` overflow tool (§10.3).
     pub fn query_prefix(&self, prefix: &str) -> Vec<&StateLeaf> {
         self.leaves
-            .values()
-            .filter(|leaf| prefix.is_empty() || leaf.path.starts_with(prefix))
+            .range(prefix.to_owned()..)
+            .take_while(|(k, _)| k.starts_with(prefix))
+            .map(|(_, v)| v)
             .collect()
     }
 
@@ -507,6 +516,25 @@ impl WorldStateTree {
         max_tokens: usize,
         only_untold_volatile: bool,
     ) -> CompiledStateDigest {
+        self.compile_filtered_digest(
+            utterance,
+            now,
+            pins,
+            max_tokens,
+            only_untold_volatile,
+            |_| true,
+        )
+    }
+
+    pub fn compile_filtered_digest(
+        &self,
+        utterance: &str,
+        now: DateTime<Utc>,
+        pins: &[String],
+        max_tokens: usize,
+        only_untold_volatile: bool,
+        current: impl Fn(&StateLeaf) -> bool,
+    ) -> CompiledStateDigest {
         let char_budget = max_tokens.max(32) * 4;
         let query_terms = extract_terms(utterance);
 
@@ -570,6 +598,9 @@ impl WorldStateTree {
             let Some(leaf) = self.leaves.get(&path) else {
                 continue;
             };
+            if !current(leaf) {
+                continue;
+            }
             let formatted = leaf.rendered_frag(now);
             if leaf.pinned || matches_pin(&leaf.path, pins) {
                 pinned_lines.push((leaf.path.clone(), formatted));
@@ -634,7 +665,11 @@ impl WorldStateTree {
         if matches!(leaf.priority, AttentionLevel::Warn | AttentionLevel::Page) {
             self.attention_paths.insert(leaf.path.clone());
         }
-        let combined = format!("{} {}", leaf.path, compact_value(&leaf.value));
+        let combined = if leaf.source.starts_with("feed:") {
+            format!("{} {}", leaf.path, leaf.say_frag.as_deref().unwrap_or(""))
+        } else {
+            format!("{} {}", leaf.path, compact_value(&leaf.value))
+        };
         let terms = extract_terms(&combined);
         for t in &terms {
             self.term_index

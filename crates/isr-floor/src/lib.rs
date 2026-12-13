@@ -6,7 +6,10 @@
 //! - F4 Continuous overlap classification (`echo | backchannel | floor_take | side_speech`)
 //! - Initiative Gate (§10.4) governing proactive speech vs waiting vs earcon vs queue vs drop.
 
-use isr_asr::is_echo_overlap;
+use isr_core::{has_floor_take_cue, is_echo_overlap, PlayedWindow};
+mod duplex;
+pub use duplex::{DuplexFrame, DuplexGate, DuplexVerdict};
+
 use isr_core::{AttentionLevel, InitiativeDisposition, OverlapClass, TurnState};
 use serde::{Deserialize, Serialize};
 
@@ -193,12 +196,36 @@ pub fn classify_overlap(
     addressed_window_open: bool,
     persona_name: &str,
 ) -> OverlapClass {
-    let trimmed = heard_text.trim();
-    if trimmed.is_empty() {
+    if has_floor_take_cue(heard_text, persona_name) {
+        return OverlapClass::FloorTake;
+    }
+    if is_echo_overlap(heard_text, active_spoken_window) {
         return OverlapClass::Echo;
     }
+    classify_novel(heard_text, duration_ms, addressed_window_open)
+}
 
-    if !active_spoken_window.is_empty() && is_echo_overlap(trimmed, active_spoken_window) {
+/// Use only completed playback for echo decisions. A floor-take cue can be
+/// vetoed only by that same cue in the aligned, narrow playback interval.
+pub fn classify_played_overlap(
+    heard_text: &str,
+    window: &PlayedWindow,
+    duration_ms: u32,
+    addressed_window_open: bool,
+    persona_name: &str,
+) -> OverlapClass {
+    if window.is_echo(heard_text, persona_name) {
+        return OverlapClass::Echo;
+    }
+    if has_floor_take_cue(heard_text, persona_name) {
+        return OverlapClass::FloorTake;
+    }
+    classify_novel(heard_text, duration_ms, addressed_window_open)
+}
+
+fn classify_novel(heard_text: &str, duration_ms: u32, addressed_window_open: bool) -> OverlapClass {
+    let trimmed = heard_text.trim();
+    if trimmed.is_empty() {
         return OverlapClass::Echo;
     }
 
@@ -213,14 +240,6 @@ pub fn classify_overlap(
 
     if normalized_words.is_empty() {
         return OverlapClass::Echo;
-    }
-
-    let persona_low = persona_name.trim().to_ascii_lowercase();
-    const FLOOR_TAKE_CUES: &[&str] = &["wait", "stop", "no", "actually", "hold", "cancel", "quiet"];
-    if normalized_words.iter().any(|w| {
-        FLOOR_TAKE_CUES.contains(&w.as_str()) || (!persona_low.is_empty() && *w == persona_low)
-    }) {
-        return OverlapClass::FloorTake;
     }
 
     const BACKCHANNEL_LEXICON: &[&str] = &[
@@ -334,6 +353,39 @@ mod tests {
         assert_eq!(
             classify_resumption(true, 950, 300),
             ResumptionAction::HardInterrupt
+        );
+    }
+
+    #[test]
+    fn only_recent_aligned_cues_can_veto_floor_takes() {
+        let transcript = "stop the deploy";
+        assert_eq!(
+            classify_overlap(transcript, transcript, 300, true, "jarvis"),
+            OverlapClass::FloorTake
+        );
+        let window = PlayedWindow::from_spans(
+            4000,
+            [
+                ("stop", 0, 2000),
+                ("the", 2000, 3000),
+                ("deploy", 3000, 4000),
+            ],
+        );
+        assert_eq!(
+            classify_played_overlap(transcript, &window, 300, true, "jarvis"),
+            OverlapClass::Echo
+        );
+        assert_eq!(
+            classify_played_overlap(transcript, &window.advanced(8000), 300, true, "jarvis"),
+            OverlapClass::FloorTake
+        );
+        assert_eq!(
+            classify_played_overlap("stop, cancel", &window, 300, true, "jarvis"),
+            OverlapClass::FloorTake
+        );
+        assert_eq!(
+            classify_played_overlap("Jarvis!", &window, 300, true, "jarvis"),
+            OverlapClass::FloorTake
         );
     }
 

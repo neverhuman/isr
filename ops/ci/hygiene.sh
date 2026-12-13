@@ -27,3 +27,8 @@ if grep -rnE '\?key=' crates/ packages/ --exclude='*test*' 2>/dev/null | grep -v
 fi
 
 echo "[ci:hygiene] hygiene checks passed"
+
+if grep -En 'defaultRuns\(|admiralty://inbox|admiralty_task_context|jeryu_workflow_status' packages/mcp-*/src/index.ts; then
+  echo "Unobserved fleet status is forbidden" >&2
+  exit 1
+fi

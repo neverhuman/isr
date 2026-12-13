@@ -2,6 +2,12 @@
 
 All notable changes to ISR are documented in this file.
 
+## [2.0.0] - Unreleased
+
+- Add authenticated project feeds, atomic replay, local recall and reviewed MCP catalogs.
+- Require owner confirmation and durable operation identities for supported external changes.
+- Add opt-in local acoustic evidence and an offline route comparison. See [hub limitations](docs/hub.md).
+
 ## [1.0.2] - 2026-12-12
 
 ### Changed

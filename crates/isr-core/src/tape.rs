@@ -1,4 +1,4 @@
-//! Canonical 6-lane causal interaction log (`isr.tape/v1`): Heard · Known · Thought · Did · Said · Meta.
+//! Canonical 6-lane causal interaction log (`isr.tape/v2`): Heard · Known · Thought · Did · Said · Meta.
 //!
 //! Pure data contracts with deterministic SHA-256 hash chaining and `TurnView` (`isr.turn/v2`) projection.
 
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::events::{AsrWordInfo, LatencyStats};
 
-pub const TAPE_SCHEMA_VERSION: &str = "isr.tape/v1";
+pub const TAPE_SCHEMA_VERSION: &str = "isr.tape/v2";
 pub const TURN_V2_SCHEMA_VERSION: &str = "isr.turn/v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -143,6 +143,12 @@ pub enum TapePayload {
         mic_label: String,
         sink_label: String,
     },
+    /// Active document hashes for a session (no turn ID) or an individual turn.
+    /// A separate event preserves the exact serialization of legacy hash preimages.
+    ProfileBound {
+        persona_sha256: String,
+        mission_sha256: String,
+    },
     ClockAnchor {
         t_mono_ns: u64,
         mic_sample: u64,
@@ -222,6 +228,11 @@ pub enum TapePayload {
     InputTyped {
         text: String,
     },
+    AsrPhones {
+        phones: String,
+        sample_start: u64,
+        sample_end: u64,
+    },
     AudioClipRef {
         channel: String,
         relpath: String,
@@ -234,6 +245,13 @@ pub enum TapePayload {
     StateSnapshot {
         blob_sha256: String,
         leaf_count: usize,
+    },
+    StateBatch {
+        source: String,
+        cursor: String,
+        put_count: usize,
+        del_count: usize,
+        blob_sha256: String,
     },
     StateDelta {
         path: String,
@@ -266,6 +284,14 @@ pub enum TapePayload {
         hangover_ms: u32,
         scorer_version: String,
         reason: String,
+    },
+    ReflexHit {
+        reflex_id: String,
+        score: f32,
+        margin: f32,
+        state_rev: u64,
+        paths: Vec<String>,
+        cited_utterance_seq: Option<u64>,
     },
     RouteDecision {
         reason: String,
@@ -470,13 +496,16 @@ impl TapePayload {
             | Self::HeardAddressed { .. }
             | Self::HeardOverlap { .. }
             | Self::InputTyped { .. }
+            | Self::AsrPhones { .. }
             | Self::AudioClipRef { .. } => TapeLane::Heard,
             Self::StateSnapshot { .. }
+            | Self::StateBatch { .. }
             | Self::StateDelta { .. }
             | Self::ToolCatalog { .. }
             | Self::MemoryContext { .. }
             | Self::StateDigest { .. } => TapeLane::Known,
             Self::EotDecision { .. }
+            | Self::ReflexHit { .. }
             | Self::RouteDecision { .. }
             | Self::TurnMerge { .. }
             | Self::LlmRequest { .. }
@@ -495,6 +524,7 @@ impl TapePayload {
             | Self::TtsPlayed { .. }
             | Self::Earcon { .. } => TapeLane::Said,
             Self::SessionStart { .. }
+            | Self::ProfileBound { .. }
             | Self::ClockAnchor { .. }
             | Self::TurnOpen { .. }
             | Self::TurnClose { .. }
@@ -520,6 +550,7 @@ impl TapePayload {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::SessionStart { .. } => "session.start",
+            Self::ProfileBound { .. } => "profile.bound",
             Self::ClockAnchor { .. } => "clock.anchor",
             Self::TurnOpen { .. } => "turn.open",
             Self::TurnClose { .. } => "turn.close",
@@ -536,13 +567,16 @@ impl TapePayload {
             Self::HeardAddressed { .. } => "heard.addressed",
             Self::HeardOverlap { .. } => "heard.overlap",
             Self::InputTyped { .. } => "input.typed",
+            Self::AsrPhones { .. } => "asr.phones",
             Self::AudioClipRef { .. } => "audio.clip_ref",
             Self::StateSnapshot { .. } => "state.snapshot",
+            Self::StateBatch { .. } => "state.batch",
             Self::StateDelta { .. } => "state.delta",
             Self::ToolCatalog { .. } => "tool.catalog",
             Self::MemoryContext { .. } => "memory.context",
             Self::StateDigest { .. } => "state.digest",
             Self::EotDecision { .. } => "eot.decision",
+            Self::ReflexHit { .. } => "reflex.hit",
             Self::RouteDecision { .. } => "route.decision",
             Self::TurnMerge { .. } => "turn.merge",
             Self::LlmRequest { .. } => "llm.request",
@@ -888,6 +922,24 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_binding_preserves_legacy_turn_open_bytes() {
+        let legacy = r#"{"kind":"turn_open","trigger":"typed"}"#;
+        let old: TapePayload = serde_json::from_str(legacy).expect("old payload");
+        assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+        let payload = TapePayload::ProfileBound {
+            persona_sha256: sha256_hex(b"persona"),
+            mission_sha256: sha256_hex(b"mission"),
+        };
+        assert_eq!(payload.lane(), TapeLane::Meta);
+        assert_eq!(payload.kind_name(), "profile.bound");
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TapePayload>(&bytes).unwrap(),
+            payload
+        );
+    }
 
     #[test]
     fn tape_event_hash_chain_and_turn_view_projection_work() {

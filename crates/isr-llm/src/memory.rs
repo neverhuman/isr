@@ -105,12 +105,12 @@ impl MemoryStore {
             .facts
             .iter()
             .enumerate()
-            .map(|(idx, mf)| {
+            .filter_map(|(idx, mf)| {
                 let f_tokens = tokenize(&mf.fact);
                 let overlap = q_tokens.intersection(&f_tokens).count() as f32;
                 let recency = (idx + 1) as f32 / (n as f32 + 1.0);
                 let score = overlap * 3.0 + recency;
-                (score, idx)
+                (overlap > 0.).then_some((score, idx))
             })
             .collect();
         scored.sort_by(|a, b| b.0.total_cmp(&a.0));

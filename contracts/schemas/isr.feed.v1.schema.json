@@ -1,0 +1,285 @@
+{
+  "$defs": {
+    "leaf": {
+      "else": {
+        "properties": {
+          "value": {
+            "not": {
+              "type": "null"
+            }
+          }
+        }
+      },
+      "if": {
+        "properties": {
+          "unknown": {
+            "const": true
+          }
+        }
+      },
+      "properties": {
+        "about": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "actions": {
+          "items": {
+            "properties": {
+              "args": {
+                "type": "object"
+              },
+              "digest": {
+                "type": "string"
+              },
+              "effect": {
+                "enum": [
+                  "read",
+                  "write_reversible",
+                  "write_irreversible",
+                  "external_comms",
+                  "spend"
+                ]
+              },
+              "id": {
+                "type": "string"
+              },
+              "label": {
+                "type": "string"
+              },
+              "tool": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "id",
+              "label",
+              "tool",
+              "args",
+              "effect",
+              "digest"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "entity": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "href": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "enum": [
+            "state",
+            "count",
+            "progress",
+            "percent",
+            "duration_s",
+            "money_usd",
+            "timestamp",
+            "ref",
+            "text",
+            "list",
+            "bool"
+          ]
+        },
+        "level": {
+          "enum": [
+            "info",
+            "warn",
+            "page"
+          ]
+        },
+        "observed_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "path": {
+          "type": "string"
+        },
+        "summary": {
+          "maxLength": 300,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_ms": {
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "unknown": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "path",
+        "kind",
+        "level",
+        "observed_at",
+        "unknown",
+        "value"
+      ],
+      "then": {
+        "properties": {
+          "value": {
+            "type": "null"
+          }
+        }
+      },
+      "type": "object"
+    }
+  },
+  "$id": "https://neverhuman.dev/schemas/isr.feed.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "oneOf": [
+    {
+      "properties": {
+        "entities": {
+          "items": {
+            "properties": {
+              "aliases": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "id": {
+                "type": "string"
+              },
+              "name": {
+                "type": "string"
+              },
+              "refs": {
+                "additionalProperties": {
+                  "type": "string"
+                },
+                "type": "object"
+              },
+              "say": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              },
+              "type": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "type",
+              "id",
+              "name"
+            ],
+            "type": "object"
+          },
+          "type": "array"
+        },
+        "generation": {
+          "minLength": 1,
+          "type": "string"
+        },
+        "leaves": {
+          "items": {
+            "$ref": "#/$defs/leaf"
+          },
+          "maxItems": 20000,
+          "type": "array"
+        },
+        "schema": {
+          "const": "isr.feed/v1"
+        },
+        "source": {
+          "enum": [
+            "admiralty",
+            "jeryu",
+            "jankurai"
+          ]
+        }
+      },
+      "required": [
+        "schema",
+        "source",
+        "generation",
+        "entities",
+        "leaves"
+      ]
+    },
+    {
+      "properties": {
+        "ops": {
+          "items": {
+            "oneOf": [
+              {
+                "properties": {
+                  "leaf": {
+                    "$ref": "#/$defs/leaf"
+                  },
+                  "op": {
+                    "const": "put"
+                  }
+                },
+                "required": [
+                  "op",
+                  "leaf"
+                ]
+              },
+              {
+                "properties": {
+                  "entity": {
+                    "type": [
+                      "string",
+                      "null"
+                    ]
+                  },
+                  "op": {
+                    "const": "del"
+                  },
+                  "path": {
+                    "type": "string"
+                  }
+                },
+                "required": [
+                  "op",
+                  "path"
+                ]
+              }
+            ],
+            "type": "object"
+          },
+          "maxItems": 256,
+          "type": "array"
+        }
+      },
+      "required": [
+        "ops"
+      ]
+    }
+  ],
+  "properties": {
+    "observed_at": {
+      "format": "date-time",
+      "type": "string"
+    },
+    "seq": {
+      "pattern": "^(0|[1-9][0-9]*)$",
+      "type": "string"
+    }
+  },
+  "required": [
+    "seq",
+    "observed_at"
+  ],
+  "type": "object"
+}

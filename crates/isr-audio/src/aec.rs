@@ -5,6 +5,7 @@
 //! feeding `earshot` VAD and JSR ASR, enabling clean open-speaker barge-in without headphones.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use crate::SAMPLE_RATE;
@@ -20,6 +21,7 @@ const REF_PCM_RING_CAP: usize = 6_400; // 400 ms far-end PCM buffer
 /// by [`NlmsAec`] on the capture tick.
 pub struct RefPcmRing {
     buf: Mutex<VecDeque<i16>>,
+    overflow: AtomicUsize,
     /// Optional lock-free playback-clock tap populated by the CoreAudio output callback.
     tap: Mutex<Option<rtrb::Consumer<i16>>>,
 }
@@ -48,6 +50,7 @@ impl RefPcmRing {
     pub fn new() -> Self {
         Self {
             buf: Mutex::new(VecDeque::with_capacity(REF_PCM_RING_CAP)),
+            overflow: AtomicUsize::new(0),
             tap: Mutex::new(None),
         }
     }
@@ -66,6 +69,7 @@ impl RefPcmRing {
         let g = gain.clamp(0.0, 1.0);
         for &s in pcm {
             if q.len() >= REF_PCM_RING_CAP {
+                self.overflow.fetch_add(1, Ordering::Relaxed);
                 q.pop_front();
             }
             let scaled = (f32::from(s) * g).round().clamp(-32768.0, 32767.0) as i16;
@@ -78,6 +82,7 @@ impl RefPcmRing {
             if let Some(cons) = slot.as_mut() {
                 while let Ok(s) = cons.pop() {
                     if q.len() >= REF_PCM_RING_CAP {
+                        self.overflow.fetch_add(1, Ordering::Relaxed);
                         q.pop_front();
                     }
                     q.push_back(s);
@@ -94,6 +99,7 @@ impl RefPcmRing {
         let mut stats = RefPopStats::default();
         if let Ok(mut q) = self.buf.lock() {
             self.drain_tap_into(&mut q);
+            stats.dropped_overflow = self.overflow.swap(0, Ordering::Relaxed);
             stats.queued_before_pop = q.len();
             // Keep latency tight: if far-end queue grew far ahead, drop stale oldest excess.
             while q.len() > n * 8 {
@@ -128,6 +134,7 @@ impl RefPcmRing {
         }
         if let Ok(mut q) = self.buf.lock() {
             q.clear();
+            self.overflow.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -543,6 +550,22 @@ mod tests {
             echo[i] = acc.round().clamp(-32768.0, 32767.0) as i16;
         }
         echo
+    }
+
+    #[test]
+    fn reference_overflow_is_reported_even_if_consumer_takes_the_whole_ring() {
+        let reference = RefPcmRing::new();
+        reference.push_scaled(&vec![1; REF_PCM_RING_CAP + 17], 1.);
+        let mut pcm = Vec::new();
+        let stats = reference.pop_aligned_with_stats(REF_PCM_RING_CAP, &mut pcm);
+        assert_eq!(stats.dropped_overflow, 17);
+        assert_eq!(stats.zero_padded, 0);
+        assert_eq!(
+            reference
+                .pop_aligned_with_stats(320, &mut pcm)
+                .dropped_overflow,
+            0
+        );
     }
 
     #[test]

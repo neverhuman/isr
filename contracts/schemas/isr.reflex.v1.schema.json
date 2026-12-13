@@ -1,0 +1,165 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.reflex.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "properties": {
+    "escape_to_llm": {
+      "additionalProperties": false,
+      "properties": {
+        "when_any": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "id": {
+      "pattern": "^[a-zA-Z0-9_.-]{1,128}$",
+      "type": "string"
+    },
+    "match": {
+      "additionalProperties": false,
+      "anyOf": [
+        {
+          "required": [
+            "exact"
+          ]
+        },
+        {
+          "required": [
+            "slot_patterns"
+          ]
+        },
+        {
+          "required": [
+            "semantic_exemplars"
+          ]
+        }
+      ],
+      "properties": {
+        "exact": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "hard_negatives": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "min_margin": {
+          "maximum": 1,
+          "minimum": 0.08,
+          "type": "number"
+        },
+        "min_score": {
+          "maximum": 1,
+          "minimum": 0.86,
+          "type": "number"
+        },
+        "semantic_exemplars": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "slot_patterns": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        },
+        "veto_tokens": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "render": {
+      "additionalProperties": false,
+      "properties": {
+        "variants": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 8,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "variants"
+      ],
+      "type": "object"
+    },
+    "schema": {
+      "const": "isr.reflex/v1"
+    },
+    "state": {
+      "additionalProperties": false,
+      "properties": {
+        "fallback_tool": {
+          "type": "string"
+        },
+        "max_staleness_ms": {
+          "maximum": 300000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "reads": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "minItems": 1,
+          "type": "array"
+        }
+      },
+      "required": [
+        "reads",
+        "max_staleness_ms"
+      ],
+      "type": "object"
+    },
+    "status": {
+      "enum": [
+        "active",
+        "candidate",
+        "shadow",
+        "demoted",
+        "quarantined"
+      ]
+    },
+    "tier": {
+      "const": "read_only"
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "tier",
+    "status",
+    "match",
+    "state",
+    "render"
+  ],
+  "type": "object"
+}

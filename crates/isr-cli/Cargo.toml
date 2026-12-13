@@ -11,6 +11,7 @@ name = "isr"
 path = "src/main.rs"
 
 [dependencies]
+tempfile = "3"
 chrono.workspace = true
 crossterm.workspace = true
 futures-util.workspace = true

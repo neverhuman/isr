@@ -40,12 +40,21 @@ pub struct CommitRefinement {
     pub latency_ms: f64,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct AcousticEvidence {
+    pub start: u64,
+    pub end: u64,
+    pub phones: String,
+    pub pcm: Vec<i16>,
+}
+
 #[derive(Debug, Clone)]
 pub enum AsrEvent {
     /// Provisional live hypothesis updated (~160 ms cadence).
     Partial { text: String, live_ms: f64 },
     /// Conversational endpoint reached — fires immediately with live text (0 ms wait for commit!).
     FastEndpoint {
+        evidence: AcousticEvidence,
         turn_id: String,
         live_text: String,
         live_ms: f64,
@@ -59,6 +68,9 @@ struct CommitJob {
 
 pub struct AsrStreamer {
     sess: CommitPassSession,
+    retain_pcm: bool,
+    model: Arc<Model>,
+    vocabulary: Vec<String>,
     hangover_samples: u64,
     preroll_keep: usize,
     last_tokens_len: usize,
@@ -186,6 +198,9 @@ impl AsrStreamer {
         let clamped_ms = u64::from(hangover_ms.clamp(160, 1_500));
         Ok(Self {
             sess,
+            model,
+            retain_pcm: false,
+            vocabulary: Vec::new(),
             hangover_samples: (clamped_ms * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000),
             preroll_keep: (preroll + 8 * SAMPLES_PER_ENC_FRAME as usize).min(cfg.max_pcm_samples),
             last_tokens_len: 0,
@@ -304,7 +319,30 @@ impl AsrStreamer {
         }
     }
 
+    pub fn capture_evidence(&mut self, audio: bool, phones: bool) {
+        self.retain_pcm = audio;
+        self.sess.set_phonemes_enabled(phones);
+    }
+
+    pub fn bias_projects(&mut self, names: Vec<String>) -> Result<(), String> {
+        if names != self.vocabulary {
+            let phrases: Vec<_> = names.iter().map(|n| (n.clone(), 1.0)).collect();
+            let bias = if phrases.is_empty() {
+                None
+            } else {
+                Some(Arc::new(
+                    ultra_engine::lm::ContextBiasTrie::from_phrases(&self.model, &phrases)
+                        .map_err(|e| e.to_string())?,
+                ))
+            };
+            self.sess.set_context_bias(bias);
+            self.vocabulary = names;
+        }
+        Ok(())
+    }
+
     fn fire_endpoint(&mut self, turn_id: String, live_ms: f64) -> Result<Option<AsrEvent>, String> {
+        let phones = self.sess.live_phones();
         let snapshot = self
             .sess
             .take_commit_snapshot()
@@ -314,6 +352,16 @@ impl AsrStreamer {
         if live_text.is_empty() {
             return Ok(None);
         }
+        let evidence = AcousticEvidence {
+            start: snapshot.start_sample,
+            end: snapshot.end_sample,
+            phones,
+            pcm: if self.retain_pcm && !snapshot.pcm_truncated {
+                snapshot.pcm.clone()
+            } else {
+                vec![]
+            },
+        };
         if let Some(tx) = &self.commit_tx {
             let _ = tx.try_send(CommitJob {
                 turn_id: turn_id.clone(),
@@ -321,6 +369,7 @@ impl AsrStreamer {
             });
         }
         Ok(Some(AsrEvent::FastEndpoint {
+            evidence,
             turn_id,
             live_text,
             live_ms,
@@ -337,36 +386,7 @@ impl Drop for AsrStreamer {
     }
 }
 
-/// Checks if a short candidate transcript captured during `SoftDuck` or right after playback
-/// is mostly echo from the assistant's currently spoken window.
-pub fn is_echo_overlap(candidate: &str, spoken_window: &str) -> bool {
-    let norm = |s: &str| -> Vec<String> {
-        s.split(|c: char| !c.is_alphanumeric() && c != '\'')
-            .map(|w| w.trim_matches('\'').to_ascii_lowercase())
-            .filter(|w| !w.is_empty())
-            .collect()
-    };
-    let cand = norm(candidate);
-    if cand.is_empty() {
-        return true;
-    }
-    let ref_words = norm(spoken_window);
-    if ref_words.is_empty() {
-        return false;
-    }
-    let matched = cand
-        .iter()
-        .filter(|w| {
-            ref_words.iter().any(|r| {
-                r == *w
-                    || (w.len() >= 3
-                        && r.len() >= 3
-                        && (r.starts_with(w.as_str()) || w.starts_with(r.as_str())))
-            })
-        })
-        .count();
-    (matched as f32 / cand.len() as f32) >= 0.65
-}
+pub use isr_core::is_echo_overlap;
 
 fn packet_is_quiet(pcm: &[i16]) -> bool {
     if pcm.is_empty() {

@@ -8,18 +8,14 @@
 //!   `tools/list`, and registers tools with catalog SHA-256 pinning.
 
 pub mod client;
+mod http_client;
 
 pub use client::{McpClientConnection, McpClientHub};
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
 
-use isr_config::{resolve_secret_ref, McpServerEntry};
-use isr_core::{
-    AttentionLevel, ConfirmTier, LatencyClass, SideEffectClass, TapeLane, VoiceCard,
-    TOOLCARD_SCHEMA_VERSION,
-};
+use isr_config::McpServerEntry;
+use isr_core::{AttentionLevel, TapeLane};
 use isr_runtime::RuntimeHandle;
 use isr_tape::TapeQuery;
 use isr_tools::ToolSpec;
@@ -270,10 +266,13 @@ impl McpServer {
                     .map(|()| json!({ "id": id, "state": "quarantined" }))
             }
             "isr_private_mode" => {
-                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                self.rt
-                    .set_private_mode(enabled, &self.caller_id)
-                    .map(|ev| json!({ "seq": ev.seq, "private_mode": enabled }))
+                if args.get("enabled").and_then(Value::as_bool) != Some(true) {
+                    Err("leaving private mode requires the local owner".into())
+                } else {
+                    self.rt
+                        .set_private_mode(true, &self.caller_id)
+                        .map(|ev| json!({ "seq": ev.seq, "private_mode": true }))
+                }
             }
             "isr_undo" => {
                 let token = args.get("token").cloned();
@@ -282,7 +281,7 @@ impl McpServer {
                     None => json!({}),
                 };
                 self.rt
-                    .execute_action("act.undo", call_args, &self.caller_id, Some(1), true, None)
+                    .execute_action("act.undo", call_args, &self.caller_id, Some(1), false, None)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_theme_get" => (|| -> Result<Value, String> {
@@ -310,7 +309,7 @@ impl McpServer {
                     "ui.theme.adjust"
                 };
                 self.rt
-                    .execute_action(tool, args, &self.caller_id, Some(1), true, None)
+                    .execute_action(tool, args, &self.caller_id, Some(1), false, None)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_approvals_list" => self
@@ -323,12 +322,24 @@ impl McpServer {
                     .get("approve")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.rt
-                    .resolve_approval(id, approve, &self.caller_id)
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+                if approve {
+                    Err("approval requires a separate owner channel".into())
+                } else {
+                    self.rt
+                        .resolve_approval(id, false, &self.caller_id)
+                        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+                }
             }
             "isr_do" => (|| -> Result<Value, String> {
                 let utt = args.get("utterance").and_then(Value::as_str).unwrap_or("");
+                if isr_tools::match_reflex(utt).is_some_and(|action| {
+                    matches!(
+                        action.tool_name.as_str(),
+                        "privacy.private_mode" | "safety.read_only"
+                    ) && action.args.get("enabled").and_then(Value::as_bool) != Some(true)
+                }) {
+                    return Err("unlocking privacy or writes requires the local owner".into());
+                }
                 match self.rt.try_reflex(utt, &self.caller_id, Some(1), None)? {
                     Some(rec) => serde_json::to_value(rec).map_err(|e| e.to_string()),
                     None => Ok(json!({
@@ -505,6 +516,11 @@ pub async fn serve_http_with_auth(
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind MCP HTTP {bind_addr}: {e}"))?;
+    // Opt in only on a dedicated loopback listener and with a distinct owner credential.
+    let editor_token = std::env::var("ISR_EDITOR_TOKEN").ok().filter(|secret| {
+        listener.local_addr().is_ok_and(|a| a.ip().is_loopback())
+            && valid_editor_token(secret, bearer_token.as_deref())
+    });
     let server = McpServer::new(rt.clone(), "mcp:http");
     loop {
         let (stream, _) = listener
@@ -514,8 +530,9 @@ pub async fn serve_http_with_auth(
         let srv = server.clone();
         let rt_clone = rt.clone();
         let tok = bearer_token.clone();
+        let owner = editor_token.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref()).await;
+            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref(), owner.as_deref()).await;
         });
     }
 }
@@ -561,11 +578,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn valid_editor_token(secret: &str, mcp: Option<&str>) -> bool {
+    (32..=256).contains(&secret.len())
+        && secret.bytes().all(|b| b.is_ascii_graphic())
+        && Some(secret) != mcp
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorCommand {
+    revision: String,
+    text: String,
+}
+
+// The owner channel is never registered as an MCP tool or exposed via CORS.
 async fn handle_http_conn(
     stream: TcpStream,
     server: McpServer,
     rt: RuntimeHandle,
     expected_token: Option<&str>,
+    owner_token: Option<&str>,
 ) -> Result<(), String> {
     let mut reader = AsyncBufReader::new(stream);
     let mut request_line = String::new();
@@ -581,7 +613,9 @@ async fn handle_http_conn(
     let method = parts.first().copied().unwrap_or("");
     let path = parts.get(1).copied().unwrap_or("/");
 
-    let mut content_length = 0usize;
+    let mut length = None;
+    let mut content_type = None;
+    let mut malformed = false;
     let mut origin_hdr: Option<String> = None;
     let mut host_hdr: Option<String> = None;
     let mut auth_hdr: Option<String> = None;
@@ -597,17 +631,76 @@ async fn handle_http_conn(
         if let Some((k, v)) = hdr.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                malformed |= length.is_some();
+                length = val.parse::<usize>().ok();
+                malformed |= length.is_none();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                malformed = true;
+            } else if k.eq_ignore_ascii_case("content-type") {
+                malformed |= content_type.replace(val.to_owned()).is_some();
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_hdr = Some(val.to_owned());
             } else if k.eq_ignore_ascii_case("host") {
-                host_hdr = Some(val.to_owned());
+                malformed |= host_hdr.replace(val.to_owned()).is_some();
             } else if k.eq_ignore_ascii_case("authorization") {
-                auth_hdr = Some(val.to_owned());
+                malformed |= auth_hdr.replace(val.to_owned()).is_some();
             }
         }
     }
 
+    let content_length = length.unwrap_or_default();
+    if path == "/owner/editor" {
+        let stream = reader.get_mut();
+        let Some(secret) = owner_token else {
+            return write_json_response(stream, 404, r#"{"error":"disabled"}"#, None).await;
+        };
+        let local = stream.local_addr().map_err(|e| e.to_string())?;
+        if !local.ip().is_loopback()
+            || !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+            || origin_hdr.is_some()
+            || host_hdr != Some(local.to_string())
+        {
+            return write_json_response(stream, 403, r#"{"error":"forbidden"}"#, None).await;
+        }
+        let token = auth_hdr
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+            return write_json_response(stream, 401, r#"{"error":"unauthorized"}"#, None).await;
+        }
+        let invalid = r#"{"error":"invalid_request"}"#;
+        if malformed || content_length > 20 * 1024 {
+            return write_json_response(stream, 400, invalid, None).await;
+        }
+        let result = match method {
+            "GET" if content_length == 0 => rt.editor_request(None, None),
+            "POST" if content_type.as_deref() == Some("application/json") => {
+                let mut body = vec![0; content_length];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Ok(cmd) = serde_json::from_slice::<EditorCommand>(&body) else {
+                    return write_json_response(reader.get_mut(), 400, invalid, None).await;
+                };
+                rt.editor_request(Some(&cmd.revision), Some(&cmd.text))
+            }
+            _ => return write_json_response(stream, 400, invalid, None).await,
+        };
+        return match result {
+            Ok(view) => write_json_response(reader.get_mut(), 200, &view.to_string(), None).await,
+            Err(_) => {
+                write_json_response(
+                    reader.get_mut(),
+                    409,
+                    r#"{"error":"editor_conflict"}"#,
+                    None,
+                )
+                .await
+            }
+        };
+    }
     let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
     if !body.is_empty() {
         reader
@@ -719,6 +812,8 @@ async fn write_json_response(
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        409 => "Conflict",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -728,7 +823,7 @@ async fn write_json_response(
         .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
         .unwrap_or_default();
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{allow_orig}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{allow_orig}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -740,112 +835,7 @@ async fn write_json_response(
 /// Probe a downstream stdio MCP server with a scrubbed environment (`env_clear()` + allowlisted
 /// `secret_refs`) and convert its discovered tools into pinned `ToolSpec`s (§9.1 / HLT-024).
 pub fn discover_stdio_server_tools(entry: &McpServerEntry) -> Result<Vec<ToolSpec>, String> {
-    let (bin, args) = entry
-        .command
-        .split_first()
-        .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
-
-    let mut env_map = BTreeMap::new();
-    if let Ok(path_val) = std::env::var("PATH") {
-        env_map.insert("PATH".to_owned(), path_val);
-    }
-    for (k, v) in &entry.env {
-        let resolved = if v.starts_with('@') {
-            resolve_secret_ref(v)?
-        } else {
-            v.clone()
-        };
-        env_map.insert(k.clone(), resolved);
-    }
-
-    let mut child = Command::new(bin)
-        .args(args)
-        .env_clear()
-        .envs(&env_map)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn MCP server '{}': {e}", entry.name))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| format!("MCP server '{}' stdin unavailable", entry.name))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("MCP server '{}' stdout unavailable", entry.name))?;
-
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_COMPAT,"capabilities":{},"clientInfo":{"name":"isr-mcp","version":env!("CARGO_PKG_VERSION")}}})
-    )
-    .map_err(|e| e.to_string())?;
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-    )
-    .map_err(|e| e.to_string())?;
-    stdin.flush().map_err(|e| e.to_string())?;
-    drop(stdin);
-
-    let mut specs = Vec::new();
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if val.get("id").and_then(Value::as_i64) == Some(2) {
-            if let Some(arr) = val
-                .get("result")
-                .and_then(|r| r.get("tools"))
-                .and_then(Value::as_array)
-            {
-                for t in arr {
-                    let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let namespaced = format!("{}.{}", entry.name, raw_name);
-                    let desc = t
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let schema = t
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type":"object"}));
-                    specs.push(ToolSpec {
-                        name: namespaced.clone(),
-                        server: format!("mcp:{}", entry.name),
-                        description: desc,
-                        input_schema: schema,
-                        card: VoiceCard {
-                            schema: TOOLCARD_SCHEMA_VERSION.into(),
-                            tool: namespaced,
-                            speakable: raw_name.replace('_', " "),
-                            latency_class: LatencyClass::Slow,
-                            side_effect: SideEffectClass::WriteIrreversible,
-                            confirm: ConfirmTier::Readback,
-                            interruptible: true,
-                            filler: vec![],
-                            result_say: None,
-                            state_writes: vec![],
-                            examples: vec![],
-                            enabled_when: "awake".into(),
-                        },
-                    });
-                }
-            }
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(specs)
+    McpClientConnection::connect(entry)?.list_tools(&entry.allow)
 }
 
 fn parse_level(s: Option<&str>) -> AttentionLevel {
@@ -870,7 +860,7 @@ fn parse_lane(s: &str) -> Option<TapeLane> {
 
 fn outward_tool_definitions() -> Value {
     json!([
-        { "name": "isr_approval_resolve", "description": "Approve or deny a pending readback/second-channel tool approval.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "approve": { "type": "boolean" } }, "required": ["id", "approve"] } },
+        { "name": "isr_approval_resolve", "description": "Deny a pending request. Approval requires an independent owner channel.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "approve": { "type": "boolean" } }, "required": ["id", "approve"] } },
         { "name": "isr_approvals_list", "description": "List pending tool approvals waiting for owner confirmation.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_ask", "description": "Speak a question and await one user turn.", "inputSchema": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] } },
         { "name": "isr_conversation_recent", "description": "Read recent TurnViews (heard, known, did, said).", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" } } } },
@@ -886,7 +876,7 @@ fn outward_tool_definitions() -> Value {
         { "name": "isr_memory_quarantine", "description": "Quarantine a memory fact or lesson so it is excluded from prompts.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "isr_memory_search", "description": "Search promoted user facts.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "isr_notify", "description": "Offer proactive notification through the Initiative Gate.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "level": { "type": "string" }, "allow_page": { "type": "boolean" } }, "required": ["title"] } },
-        { "name": "isr_private_mode", "description": "Toggle zero-leak Private Mode on the Tape.", "inputSchema": { "type": "object", "properties": { "enabled": { "type": "boolean" } }, "required": ["enabled"] } },
+        { "name": "isr_private_mode", "description": "Enable Private Mode. Only the local owner can disable it.", "inputSchema": { "type": "object", "properties": { "enabled": { "const": true } }, "required": ["enabled"] } },
         { "name": "isr_say", "description": "Speak concise text through XSR and record on the Tape.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "priority": { "type": "string" } }, "required": ["text"] } },
         { "name": "isr_state_get", "description": "Read the live World State tree.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_state_put", "description": "Push a typed value into World State and Tape known lane.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "value": {}, "priority": { "type": "string" }, "ttl_ms": { "type": "integer" } }, "required": ["path", "value"] } },
@@ -915,6 +905,127 @@ mod tests {
     use super::*;
     use isr_config::LayeredConfig;
     use isr_core::PersonaConfig;
+
+    #[test]
+    fn ordinary_mcp_cannot_read_notes_or_unlock_private_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.path().display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).unwrap();
+        let mcp = McpServer::new(rt.clone(), "mcp:http");
+        let call = |name: &str, arguments: Value| {
+            mcp.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments }
+        }))
+        };
+        let private_note = "reserved owner detail";
+        for command in [
+            "edit mission",
+            private_note,
+            "review changes",
+            "save",
+            "edit mission",
+            private_note,
+        ] {
+            rt.owner_edit(command, true).unwrap();
+        }
+        for uri in [
+            "isr://persona",
+            "isr://tape/tail",
+            "isr://conversation/current",
+        ] {
+            let resource = mcp.handle_jsonrpc(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"resources/read", "params":{"uri":uri}
+            }));
+            assert!(resource["result"]["contents"].is_array());
+            assert!(!resource.to_string().contains(private_note));
+        }
+        assert_eq!(
+            call("isr_private_mode", json!({"enabled":true}))["result"]["isError"],
+            false
+        );
+        for (tool, args) in [
+            ("isr_private_mode", json!({"enabled":false})),
+            ("isr_do", json!({"utterance":"back on the record"})),
+            ("isr_do", json!({"utterance":"unlock writes"})),
+        ] {
+            assert_eq!(call(tool, args)["result"]["isError"], true);
+            assert!(rt.is_private_mode().unwrap());
+            assert!(rt.editor_request(None, None).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn editor_requires_distinct_loopback_owner_and_exact_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.path().display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).unwrap();
+        let server = McpServer::new(rt.clone(), "mcp:http");
+        let mcp = "a".repeat(32);
+        let owner = "b".repeat(32);
+        assert!(!valid_editor_token(&mcp, Some(&mcp)));
+        assert!(!valid_editor_token("short", None));
+        assert!(valid_editor_token(&owner, Some(&mcp)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/owner/editor", listener.local_addr().unwrap());
+        let secret = owner.clone();
+        let regular = mcp.clone();
+        let task = tokio::spawn(async move {
+            for i in 0..7 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_http_conn(
+                    stream,
+                    server.clone(),
+                    rt.clone(),
+                    Some(&regular),
+                    (i > 0).then_some(secret.as_str()),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = || client.get(&url).bearer_auth(&owner);
+        assert_eq!(get().send().await.unwrap().status(), 404);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(mcp)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            get()
+                .header("Origin", "http://localhost")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let response = get().send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let view = response.json::<Value>().await.unwrap();
+        assert!(view["document"].is_null());
+        let start = || {
+            client
+                .post(&url)
+                .bearer_auth(&owner)
+                .json(&json!({"revision":view["revision"], "text":"edit mission"}))
+        };
+        let draft = start().send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(draft["document"], "mission.md");
+        assert_eq!(start().send().await.unwrap().status(), 409);
+        assert_eq!(
+            get().send().await.unwrap().json::<Value>().await.unwrap()["revision"],
+            draft["revision"]
+        );
+        task.await.unwrap();
+    }
 
     #[test]
     fn loopback_origin_and_host_validation_blocks_external_origins() {

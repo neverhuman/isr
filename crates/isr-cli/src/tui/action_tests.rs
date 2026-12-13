@@ -272,6 +272,10 @@ async fn command_palette_filter_navigation_and_execution() {
         open_frame.contains("Command Palette") || open_frame.contains("Palette"),
         "rendered frame must show Command Palette overlay"
     );
+    send_str("unmatchedzzzzz", &mut orch, &mut app);
+    assert!(app.filtered_palette_commands().is_empty());
+    dispatch_key_event(key(KeyCode::Down), &mut orch, &mut app);
+    assert_eq!(app.palette_cursor, 0);
     dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
     assert!(!app.command_palette_open);
 
@@ -921,4 +925,22 @@ async fn active_jsr_and_xsr_versions_render_in_all_views() {
         zen_v62.contains("48kHz·W1440"),
         "Zen view missing 48kHz·W1440 tag"
     );
+}
+
+#[tokio::test]
+async fn owner_draft_never_becomes_a_prompt_after_remote_discard() {
+    let (_td, mut orch, mut app) = build_harness("editor_conflict");
+    let rt = orch.runtime_handle().expect("runtime").clone();
+    orch.submit_typed_text("edit mission".into(), &mut app);
+    let view = app.editor.as_ref().expect("open draft");
+    rt.editor_request(Some(&view.nonce), Some("discard"))
+        .expect("studio discards");
+    let before = rt.tape().head_seq().expect("head");
+    orch.submit_typed_text("sensitive uncommitted idea".into(), &mut app);
+    assert_eq!(before, rt.tape().head_seq().expect("head"));
+    assert!(app.editor.is_none());
+    assert!(app
+        .status_toast
+        .as_deref()
+        .is_some_and(|s| s.contains("conflict")));
 }

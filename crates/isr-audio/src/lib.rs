@@ -6,6 +6,8 @@ pub mod barge_in;
 pub mod capture;
 pub mod chimes;
 pub mod playback;
+mod render;
+pub use render::{RenderSnapshot, RenderSource};
 pub mod sleep_gate;
 
 pub use aec::{AecStats, NlmsAec, RefPcmRing, RefPopStats};

@@ -53,7 +53,8 @@ async fn run() -> Result<(), String> {
     let rt = RuntimeHandle::start(cfg.clone(), persona)?;
     let hub = isr_mcp::McpClientHub::new();
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let attached = hub.attach_builtin_ts_servers(&cwd, &rt);
+    let mut attached = hub.attach_builtin_ts_servers(&cwd, &rt);
+    attached.extend(hub.attach_configured_servers(&cfg.mcp.server, &rt));
     if !attached.is_empty() {
         let leaves = hub.refresh_world_state(&rt);
         eprintln!(
