@@ -85,10 +85,10 @@ impl Encoder {
         for (i, row) in rows.iter_mut().enumerate() {
             let start = first + i * duration / STEPS;
             let stop = first + ((i + 1) * duration).div_ceil(STEPS);
-            for index in start..stop {
-                let src = &self.frames[index].1;
-                let lo = (i * duration).max((index - first) * STEPS);
-                let hi = ((i + 1) * duration).min((index - first + 1) * STEPS);
+            for (offset, (_, src)) in self.frames.range(start..stop).enumerate() {
+                let frame = start - first + offset;
+                let lo = (i * duration).max(frame * STEPS);
+                let hi = ((i + 1) * duration).min((frame + 1) * STEPS);
                 let weight = (hi - lo) as f32 / duration as f32;
                 for (value, &x) in row.iter_mut().zip(src) {
                     *value += x.max(peak - 11.) * weight;
