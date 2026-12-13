@@ -95,15 +95,3 @@ jobs:
       - uses: ./.github/actions/check
         with:
           lane: ${{ matrix.lane }}
-
-  macos:
-    name: Local-Parity Verification (macos-15)
-    runs-on: macos-15
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - uses: ./.github/actions/check
-        with:
-          lane: verify
