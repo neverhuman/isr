@@ -5,12 +5,14 @@ mod bench;
 mod bench_duplex;
 mod bench_e2e;
 mod bench_interrupt;
+mod bench_voice;
 mod doctor;
 mod feed;
 mod interrupt_log;
 mod orchestrator;
 mod power;
 mod speech_study;
+mod training;
 mod tui;
 mod ws_bridge;
 
@@ -25,7 +27,7 @@ use isr_core::{
     validate_tts_speed, BargeInMode, FastBackend, IsrConfig, TeacherProvider, DEFAULT_TTS_SPEED,
     MAX_TTS_SPEED, MIN_TTS_SPEED,
 };
-use isr_teacher::{export_mlx_datasets, DatasetStore};
+use isr_teacher::DatasetStore;
 
 use crate::tui::theme::ThemeKind;
 
@@ -40,6 +42,10 @@ fn usage() {
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
+           isr training-storage --to DIR [--on-next-start]   Move the training dataset to an external directory\n  \
+           isr training-asr [--turn ID]   Transcribe pending retained turns locally with Whisper large-v3\n  \
+           isr tape training-export --turn ID --out NEW_DIR    Prepare a local ASR + review bundle\n  \
+           isr tape training-review --file FILE                Import an offline proposal\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
            isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
            isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
@@ -51,6 +57,9 @@ fn usage() {
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
            isr bench-e2e      [OPTIONS]   Single-clock M0–M8 E2E S2S benchmark (--corpus DIR | --wav F)\n  \
            isr bench-interrupt --wav F    Deterministic open-speaker NLMS AEC + barge-in benchmark\n  \
+           isr bench-voice --live         Short audible XSR + Mac echo check, no audio saved\n  \
+           isr bench-voice --wav F        Replay an already echo-cancelled capture offline\n  \
+           isr bench-voice --license      Show the embedded Silero model notice\n  \
            isr inspect-interrupts [OPTS]  Forensic summary & frame timeline from interrupts.jsonl\n  \
            isr export-dataset [--out DIR] Export legacy turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
            isr verify-pins    [--pins F]  Verify pins.toml against compiled JSR/XSR SHAs & bundles\n\n\
@@ -64,11 +73,14 @@ fn usage() {
            --fast-model MODEL             Model ID or preset: 35b | 30b | 4b | 2b | 1b (default 4b = Qwen3.5-4B-4bit)\n  \
            --abliterated-model MODEL      Explicit abliterated (unsafe) model ID (default <fast-model>:abliterated)\n  \
            --abliterated                  Start in abliterated (safeties OFF) mode (live toggle: 'a')\n  \
+           --fast-max-tokens N            Fast model output budget including thinking (default 160)\n  \
+           --retain-training-audio        Keep ASR input clips for local review in the TUI (default off)\n  \
            --enable-thinking              Turn thinking ON for fast path (default: false)\n  \
            --teacher-provider NAME        openai | anthropic | gemini | mock | disabled\n  \
            --teacher-model MODEL          Large reasoning model name for async QA\n  \
            --teacher-url URL              Optional custom base URL for teacher provider\n  \
            --barge-in MODE                ptt|off | auto | headphones | strict (default ptt: Space/Esc interrupts)\n  \
+           --apple-voice-processing       macOS default devices, auto uses Silero, strict adds the Jenny classifier\n  \
            --interrupt-log FILE           Append-only forensic interruption JSONL path\n  \
            --no-interrupt-wav             Disable 2 s mic/far/clean WAV dumps on hard interrupts\n  \
            --hangover-ms N                Endpointing silence hangover ms (default 320)\n  \
@@ -130,6 +142,11 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     }
     if let Some(b) = get_opt("--barge-in") {
         cfg.barge_in_mode = BargeInMode::parse(&b)?;
+    }
+    cfg.apple_voice_processing = has_flag("--apple-voice-processing");
+    cfg.validate_audio_route()?;
+    if cfg.apple_voice_processing {
+        cfg.dump_interrupt_wavs = false;
     }
     if let Some(il) = get_opt("--interrupt-log") {
         cfg.interrupt_log_path = Some(PathBuf::from(il));
@@ -212,6 +229,16 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     if has_flag("--abliterated") {
         cfg.abliterated = true;
     }
+    cfg.retain_training_audio = has_flag("--retain-training-audio");
+    if rest.last().is_some_and(|s| s == "--fast-max-tokens") {
+        return Err("--fast-max-tokens requires a positive integer".into());
+    }
+    if let Some(limit) = get_opt("--fast-max-tokens") {
+        cfg.fast_max_tokens = limit
+            .parse::<std::num::NonZeroU32>()
+            .map_err(|e| format!("--fast-max-tokens: {e}"))?
+            .get();
+    }
     if has_flag("--enable-thinking") {
         cfg.enable_thinking = true;
     }
@@ -236,6 +263,55 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// Validate selectors strictly. A mistyped --turn must never trigger a full decode.
+fn training_args<'a>(args: &'a [String], selector: &str) -> Result<Option<&'a str>, String> {
+    let mut selected = None;
+    let mut data_dir = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (
+                arg.as_str(),
+                args.next()
+                    .ok_or_else(|| format!("Missing value for {arg}"))?
+                    .as_str(),
+            ),
+        };
+        let dest = if name == "--data-dir" {
+            &mut data_dir
+        } else if name == selector {
+            &mut selected
+        } else {
+            return Err(format!("Unknown training option {name}"));
+        };
+        if value.trim().is_empty() || value.starts_with("--") || dest.replace(value).is_some() {
+            return Err(format!("Expected one value for {name}"));
+        }
+    }
+    Ok(selected)
+}
+
+fn relocate_training(root: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let moved = training::storage::move_dataset(root, dest)?;
+    println!(
+        "Verified training dataset at {} · {moved} clips moved",
+        dest.display()
+    );
+    Ok(())
+}
+
+fn apply_storage_request(root: &std::path::Path) -> Result<(), String> {
+    let request = root.join(".training-move");
+    let dest = match std::fs::read_to_string(&request) {
+        Ok(dest) => dest,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Read training storage request: {e}")),
+    };
+    relocate_training(root, std::path::Path::new(dest.trim()))?;
+    std::fs::remove_file(request).map_err(|e| e.to_string())
 }
 
 async fn run() -> Result<(), String> {
@@ -269,6 +345,9 @@ async fn run() -> Result<(), String> {
                 None => None,
             };
             let smoke_render = has_flag("--smoke-render");
+            if !smoke_render {
+                apply_storage_request(&cfg.data_dir)?;
+            }
             tui::run_tui(cfg, theme, mode_override, smoke_render)
         }
         "feed" => feed::run(rest).await,
@@ -283,6 +362,47 @@ async fn run() -> Result<(), String> {
             doctor::run_verify_pins(&pins_path, &cfg)
         }
         "schema-export" => run_schema_export(has_flag("--check")),
+        "training-storage" => {
+            let args: Vec<_> = rest
+                .iter()
+                .filter(|v| *v != "--on-next-start")
+                .cloned()
+                .collect();
+            let dest = training_args(&args, "--to")?.ok_or("Missing --to DIR")?;
+            let path = std::path::Path::new(dest);
+            if !path.is_absolute()
+                || dest.trim() != dest
+                || !path.parent().is_some_and(|p| p.is_dir())
+            {
+                return Err(
+                    "Use an absolute target with an existing parent on the mounted drive".into(),
+                );
+            }
+            if has_flag("--on-next-start") {
+                use std::io::Write;
+                let mut f =
+                    tempfile::NamedTempFile::new_in(&cfg.data_dir).map_err(|e| e.to_string())?;
+                writeln!(f, "{dest}").map_err(|e| e.to_string())?;
+                f.persist_noclobber(cfg.data_dir.join(".training-move"))
+                    .map_err(|e| e.to_string())?;
+                println!("Training dataset will move to {dest} on next TUI start");
+                Ok(())
+            } else {
+                relocate_training(&cfg.data_dir, path)
+            }
+        }
+        "training-asr" => {
+            let turn = training_args(rest, "--turn")?;
+            let summary = training::offline::run(&cfg.data_dir, turn)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+            );
+            if summary.failed > 0 {
+                return Err("Some recordings could not be decoded".into());
+            }
+            Ok(())
+        }
         "tape" => run_tape_cmd(rest, &cfg.data_dir),
         "critic" => run_critic_cmd(rest, &cfg.data_dir),
         "forge" => run_forge_cmd(rest, &cfg.data_dir),
@@ -292,7 +412,11 @@ async fn run() -> Result<(), String> {
         "export-dataset" => {
             let out_dir = PathBuf::from(get_opt("--out").unwrap_or_else(|| "exports".into()));
             let store = DatasetStore::open(&cfg.data_dir)?;
-            let summary = export_mlx_datasets(&store, &out_dir)?;
+            let summary = training::export_dataset(
+                &isr_tape::TapeStore::open(&cfg.data_dir)?,
+                &store,
+                &out_dir,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&summary)
@@ -306,6 +430,11 @@ async fn run() -> Result<(), String> {
             let export_dir = get_opt("--export-dir").map(PathBuf::from);
             bench::run_bench(cfg, &wav, out_wav.as_deref(), export_dir.as_deref()).await
         }
+        "bench-voice" if has_flag("--license") => {
+            println!("{}", isr_audio::second_speaker::SILERO_LICENSE);
+            Ok(())
+        }
+        "bench-voice" => bench_voice::run(&cfg, has_flag("--live")),
         "bench-duplex" => {
             let report = bench_duplex::run_bench_duplex()?;
             println!(
@@ -455,6 +584,19 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             println!("OK: Rebuilt index.sqlite with {n} events");
             Ok(())
         }
+        "training-export" | "training-review" => {
+            let arg = |key:&str| rest.windows(2).find(|w| w[0] == key).map(|w|w[1].as_str()).ok_or_else(||format!("Missing {key}"));
+            let dataset=DatasetStore::open(data_dir)?;
+            store.verify_chain()?;
+            if sub=="training-export" {
+                training::export(&store,&dataset,arg("--turn")?,std::path::Path::new(arg("--out")?))?;
+                println!("Saved local clip.wav, record.json and review.json");
+            } else {
+                training::import(&store,&dataset,std::path::Path::new(arg("--file")?))?;
+                println!("Offline proposal saved for review in Training");
+            }
+            Ok(())
+        }
         "speech-study" => { println!("{}",speech_study::evaluate(&store)?); Ok(()) },
         "mine-reflexes" => {
             let head = store.verify_chain()?;
@@ -494,7 +636,7 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|mine-reflexes|redact)"
+            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|mine-reflexes|training-export|training-review|redact)"
         )),
     }
 }
@@ -994,6 +1136,69 @@ fn run_persona_cmd(rest: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn training_selector_never_broadens_an_invalid_request() {
+        for bad in [
+            "--turn",
+            "--turn=",
+            "--turn --data-dir /tmp",
+            "--trun 14",
+            "--turn 14 --turn 15",
+            "--data-dir",
+        ] {
+            let args: Vec<_> = bad.split_whitespace().map(str::to_owned).collect();
+            assert!(training_args(&args, "--turn").is_err());
+        }
+        assert_eq!(
+            training_args(&["--turn=14".into()], "--turn").unwrap(),
+            Some("14")
+        );
+    }
+
+    #[test]
+    fn audio_retention_and_reasoning_budget_are_explicit() {
+        let cfg = parse_common_config(&[]).unwrap();
+        assert!(!cfg.retain_training_audio);
+        assert!(!cfg.enable_thinking);
+        assert_eq!(cfg.fast_max_tokens, 160);
+        for bad in [
+            "--fast-max-tokens",
+            "--fast-max-tokens=0",
+            "--fast-max-tokens=-4",
+        ] {
+            assert!(parse_common_config(&[bad.into()]).is_err());
+        }
+        let cfg = parse_common_config(&[
+            "--fast-max-tokens".into(),
+            "8192".into(),
+            "--retain-training-audio".into(),
+        ])
+        .unwrap();
+        assert!(cfg.retain_training_audio);
+        assert_eq!(cfg.fast_max_tokens, 8192);
+    }
+
+    #[test]
+    fn apple_path_is_explicit_and_rejects_conflicting_devices() {
+        let base = parse_common_config(&[]).expect("default");
+        assert!(!base.apple_voice_processing);
+        assert_eq!(base.barge_in_mode, BargeInMode::PushToTalk);
+        for opt in ["--no-audio", "--wav=mic.wav", "--device=external"] {
+            assert!(parse_common_config(&["--apple-voice-processing".into(), opt.into()]).is_err());
+        }
+        let result = parse_common_config(&[
+            "--apple-voice-processing".into(),
+            "--barge-in=strict".into(),
+        ]);
+        if cfg!(target_os = "macos") {
+            let cfg = result.expect("Apple voice processing");
+            assert!(cfg.apple_voice_processing && !cfg.dump_interrupt_wavs);
+            assert_eq!(cfg.barge_in_mode, BargeInMode::Strict);
+        } else {
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn parse_speed_and_legacy_dur_scale_flags() {

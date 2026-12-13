@@ -6,7 +6,7 @@ use std::time::Instant;
 use isr_asr::{AsrModelDir, AsrStreamer};
 use isr_core::{ChatMessage, ChatRole, DatasetEntry, IsrConfig, LatencyStats, TurnRecord};
 use isr_llm::{build_fast_messages, FastLlmClient, StreamDelta};
-use isr_teacher::{export_mlx_datasets, DatasetStore, TeacherClient};
+use isr_teacher::{DatasetStore, TeacherClient};
 use isr_tts::LeadingSilenceTrimmer;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -188,7 +188,11 @@ pub async fn run_bench(
         store.append(&DatasetEntry::TeacherReview(Box::new(rev.clone())))?;
     }
     if let Some(edir) = export_dir {
-        let sum = export_mlx_datasets(&store, edir)?;
+        let sum = crate::training::export_dataset(
+            &isr_tape::TapeStore::open(&cfg.data_dir)?,
+            &store,
+            edir,
+        )?;
         println!(
             "Exported dataset -> {} (SFT train={}, valid={}, DPO={})",
             edir.display(),

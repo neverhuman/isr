@@ -31,7 +31,7 @@ Read the [hub operator guide](docs/hub.md) to inspect authenticated feeds, revie
 - **World State v2 + 128-Deep Universal Undo + Zero-Poll Watches (`isr-state`):** Candidate-driven O(k) inverted-index digest compiler (`compile_digest_v2`), transactional `commit_tx` with instant `undo that` / `redo`, and synchronous Rust predicate watches (`watch.add`).
 - **Tier-0 `< 100 us` Reflex Engine & ~42 Real Built-In Actions (`isr-tools` + `isr-runtime`):** Instant deterministic execution for floor control, live theming, universal undo, typed settings, timers, focus mode, deterministic calculator, memory, macros, briefings, zero-leak Private Mode, and Hands-Off Read-Only safety lock (`safety.read_only`)—zero LLM round-trip for reflexes, zero stubs.
 - **Hardened Bidirectional MCP `2026-07-28` Hub (`isr-mcp` + 5 TypeScript MCP Servers):** Loopback `Origin`/`Host` enforcement (anti-DNS-rebinding, no wildcard CORS), optional Bearer auth (`ISR_MCP_TOKEN`), async bounded-timeout MCP calls, plus upgraded `@isr/mcp-dev-workspace` (`repo_pulse`, `code_search`, `git_log_recent`, `run_allowlisted_check`), `@isr/mcp-macos-context`, durable `@isr/mcp-calendar-reminders`, real-telemetry `@isr/mcp-fleet-monitor`, and DNS-resolved IPv4+IPv6 SSRF-hardened `@isr/mcp-web-research`.
-- **JARVIS TUI v2 & OKLCH-Synced Studio v2:** Command Palette (`Ctrl+P` / `/`), 5-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), protected `PRIVATE` / `READ-ONLY` HUD badges, and `@isr/studio` v2 with live OKLCH Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, and Memory Promotion controls.
+- **JARVIS TUI v2 & OKLCH-Synced Studio v2:** Command Palette (`Ctrl+P` / `/`), 6-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`, `6:Training`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), protected `PRIVATE` / `READ-ONLY` HUD badges, and `@isr/studio` v2 with live OKLCH Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, and Memory Promotion controls.
 - **Closed-Loop Causal Learning (`isr-tape`, `isr-critic`, `isr-forge`):** Zero-leak Private Mode, atomic JSONL redaction, periodic `StateSnapshot` checkpoints, `rubrics/default.toml` Critic v2 `LoopOutcome` rewards, and hydrated `mlx_lm.lora` chat SFT (`sft_train.jsonl`, `sft_valid.jsonl` with tool `Call` steps) + real `(chosen, rejected)` DPO preference pairs (`dpo_preferences.jsonl`).
 
 ---
@@ -56,12 +56,38 @@ cargo run -p isr-cli -- do "what is 17 * 24"
 ./ops/launch-studio.sh
 ```
 
+### Second-speaker detection on Mac
+
+For XSR Jenny on open speakers, try the opt-in [Apple voice processing path](docs/second-speaker.md).
+
+```bash
+./ops/launch-mac.sh 4b --apple-voice-processing --barge-in strict
+```
+
+Strict mode requires agreement between Silero and the Jenny classifier. Choose
+`--barge-in auto` to favor hearing more interruptions. The default remains manual
+push-to-interrupt. Run `isr bench-voice --live` for a short audible check with
+local measurements only.
+
+### Review voice turns with local Whisper
+
+Start ISR with `--retain-training-audio` to save the ASR input for each accepted voice turn. Press **6** to follow the [Training view](docs/training.md), inspect the color waveform and compare what JSR heard with Jenny’s response. Audio retention is opt-in.
+
+For a second English transcript, run the [installer](ops/install-training-asr.sh) once from the checkout. It builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6) and verifies the full [Whisper large-v3 weights](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin) (3.1 GB).
+
+```bash
+bash ops/install-training-asr.sh
+```
+
+Press **6**, then **r** to start or retry the local batch. The equivalent command is `isr training-asr`, with `--turn ID` for one record. The TUI refreshes as results arrive. Transcription runs locally and preserves the original model input. See [storage and privacy](docs/training.md#run-local-transcription) and the [25-clip accuracy check](docs/whisper-wer.md) before using scores for review.
+
 ### Interactive TUI v2 Controls
 - **Speak naturally**: Tier-0 Reflex handles instant commands in `< 1 ms`; Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels.
 - **`/` or `Ctrl+P`**: Open the fuzzy **Command Palette** (Light/Dark/Auto, all 8 presets, Undo/Redo, Focus, Brief Me, Private/Read-Only lock).
 - **`u` / `U`**: Universal **Undo / Redo** across themes, settings, and state transactions.
 - **`l` / `F2`**: Instant **Light ↔ Dark** toggle / cycle all **8 OKLCH presets**.
-- **`1`–`5`**: Switch 5-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`).
+- **`1`–`6`** switch between Core, Actions, State, Tape, Hub and [Training](docs/training.md). Press **r** in Training to transcribe pending retained clips.
+- [Mac response timings](docs/mac-response-latency.md) cover speech end, model latency, Jenny’s first audio and explicit thinking.
 - **`Shift+A` / `Shift+D`**: Approve or Deny pending Second-Channel Policy Gate action cards.
 - **`Space` / `Esc`**: Immediate hard interrupt (logs exact `spoken_text` vs `unspoken_text` to The Tape).
 - **`p`**: Toggle **Zero-Leak Private Mode** (`consent{scope:"private"}` — strips payloads & blocks blob writes).

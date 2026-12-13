@@ -316,8 +316,23 @@ fn import_legacy_memory(
 
 impl RuntimeHandle {
     pub fn start(cfg: LayeredConfig, persona: PersonaConfig) -> Result<Self, String> {
+        Self::try_start(cfg, persona).map_err(|e| e.to_string())
+    }
+
+    pub fn try_start(
+        cfg: LayeredConfig,
+        persona: PersonaConfig,
+    ) -> Result<Self, isr_tape::TapeOpenError> {
+        let tape = TapeStore::try_open(&cfg.expanded_data_dir())?;
+        Self::start_on_tape(cfg, persona, tape).map_err(Into::into)
+    }
+
+    fn start_on_tape(
+        cfg: LayeredConfig,
+        persona: PersonaConfig,
+        tape: TapeStore,
+    ) -> Result<Self, String> {
         let data_dir = cfg.expanded_data_dir();
-        let tape = TapeStore::open(&data_dir)?;
         let session_id = format!("s_{}", Uuid::new_v4().simple());
         let conversation_id = format!("c_{}", Uuid::new_v4().simple());
         let config_sha = cfg.config_sha256()?;

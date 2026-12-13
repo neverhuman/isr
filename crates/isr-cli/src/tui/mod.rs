@@ -7,6 +7,7 @@ pub mod fx;
 pub mod panels;
 pub mod render;
 pub mod theme;
+mod training;
 
 #[cfg(test)]
 mod action_tests;
@@ -85,7 +86,13 @@ pub fn dispatch_key_event(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
-    if !ctrl && !alt && !app.command_palette_open && !app.input_mode {
+    if !ctrl
+        && !alt
+        && !app.command_palette_open
+        && !app.input_mode
+        && !app.training_visible()
+        && key.code != KeyCode::Char('6')
+    {
         if let Some(panel) = app.surface_panel.clone() {
             if let Some(action) = panels::dispatch_surface_key(&panel, key.code) {
                 if let Some(cmd) = action.args.get("command").and_then(|v| v.as_str()) {
@@ -95,7 +102,7 @@ pub fn dispatch_key_event(
             }
         }
     }
-    if ctrl && app.editor.is_some() && !app.command_palette_open {
+    if ctrl && app.editor.is_some() && !app.command_palette_open && !app.training_visible() {
         let action = match key.code {
             KeyCode::Char('s') => Some("save"),
             KeyCode::Char('z') => Some("undo edit"),
@@ -220,6 +227,10 @@ pub fn dispatch_key_event(
         return KeyDispatchOutcome::Continue;
     }
 
+    if app.training_visible() && (ctrl || alt || training::handle_key(key, app, orch)) {
+        return KeyDispatchOutcome::Continue;
+    }
+
     match key.code {
         KeyCode::Char(' ') | KeyCode::Esc => {
             orch.trigger_manual_interrupt(app);
@@ -248,7 +259,7 @@ pub fn dispatch_key_event(
         KeyCode::Char('D') => {
             orch.resolve_first_approval(false, app);
         }
-        KeyCode::Char(d @ '1'..='5') => {
+        KeyCode::Char(d @ '1'..='6') if !ctrl && !alt => {
             if let Some(tab) = InspectorTab::from_digit(d) {
                 app.inspector_tab = tab;
                 app.show_inspector = true;
@@ -308,11 +319,8 @@ pub fn dispatch_key_event(
         KeyCode::Home | KeyCode::End | KeyCode::Char('g') => {
             app.selected_turn = None;
         }
-        KeyCode::Char('y') => {
-            orch.set_selected_turn_override(true, app);
-        }
-        KeyCode::Char('n') => {
-            orch.set_selected_turn_override(false, app);
+        KeyCode::Char(c @ ('y' | 'n')) if app.displayed_training.is_none() => {
+            orch.set_selected_turn_override(c == 'y', app);
         }
         KeyCode::Char('x') => {
             orch.export_dataset_now(app);
@@ -338,7 +346,8 @@ fn run_loop(
     app: &mut AppState,
 ) -> Result<(), String> {
     let mut last_frame = Instant::now();
-    let mut last_draw = Instant::now() - std::time::Duration::from_secs(1);
+    let mut last_draw = Instant::now();
+    let mut redraw = true;
     loop {
         orch.tick(app);
         let dt_s = last_frame.elapsed().as_secs_f32();
@@ -347,27 +356,37 @@ fn run_loop(
 
         let (draw_interval, _fps) =
             AdaptiveCadence::poll_interval(app.state, app.input_mode || app.command_palette_open);
-        if last_draw.elapsed() >= draw_interval {
+        if redraw || last_draw.elapsed() >= draw_interval {
+            redraw = false;
+            let mut displayed_training = None;
             let frame = terminal
-                .draw(|f| render::draw(f, app))
+                .draw(|f| displayed_training = render::draw_frame(f, app))
                 .map_err(|e| e.to_string())?;
+            app.displayed_training = displayed_training;
             app.displayed_plugin = render::displayed_plugin(frame.area, app);
             last_draw = Instant::now();
         }
 
         let poll_dur = draw_interval.min(std::time::Duration::from_millis(20));
         if event::poll(poll_dur).map_err(|e| e.to_string())? {
-            if let Event::Key(key) = event::read().map_err(|e| e.to_string())? {
-                if dispatch_key_event(key, orch, app) == KeyDispatchOutcome::Quit {
-                    break;
+            match event::read().map_err(|e| e.to_string())? {
+                Event::Key(key) => {
+                    // Render selection changes before reading a possible label, even at 4 Hz.
+                    let was_training = app.training_visible();
+                    if dispatch_key_event(key, orch, app) == KeyDispatchOutcome::Quit {
+                        break;
+                    }
+                    redraw = was_training || app.training_visible();
                 }
+                Event::Resize(_, _) => redraw = true,
+                _ => {}
             }
         }
     }
     Ok(())
 }
 
-/// Render all 8 Light & Dark OKLCH themes × 7 states × 5 inspector tabs + Command Palette +
+/// Render all 8 Light & Dark OKLCH themes × 7 states × 6 inspector tabs + Command Palette +
 /// Second-Channel Approval modal via `TestBackend`.
 pub fn run_smoke_render() -> Result<(), String> {
     let themes = [
@@ -501,7 +520,7 @@ pub fn run_smoke_render() -> Result<(), String> {
             }
         }
 
-        // Verify all 5 Inspector Tabs + Command Palette + Approval Modal + Private/Read-Only badges
+        // Verify all Inspector Tabs + Command Palette + Approval Modal + Private/Read-Only badges
         app.zen_mode = false;
         app.private_mode = true;
         app.safety_read_only = true;
@@ -512,6 +531,19 @@ pub fn run_smoke_render() -> Result<(), String> {
             let Ok(_) = terminal.draw(|f| render::draw(f, &app));
             frames += 1;
         }
+        app.private_mode = false;
+        app.training.rows = vec![crate::training::TrainingRow {
+            turn_id: "smoke-1".into(),
+            time: "12:34:56".into(),
+            status: "Demo".into(),
+            live: app.turns[0].user_live.clone(),
+            generated: app.turns[0].assistant_spoken.clone(),
+            ..Default::default()
+        }];
+        let Ok(mut terminal) = Terminal::new(TestBackend::new(80, 24));
+        let Ok(_) = terminal.draw(|f| render::draw(f, &app));
+        frames += 1;
+        app.private_mode = true;
         app.command_palette_open = true;
         app.pending_approvals.push(PendingApproval {
             id: "appr_smoke".into(),
@@ -529,7 +561,7 @@ pub fn run_smoke_render() -> Result<(), String> {
         frames += 1;
     }
     println!(
-        "OK: rendered {} OKLCH Light/Dark themes x {} states x {} layouts + 5 tabs + modals ({} frames) cleanly via TestBackend",
+        "OK: rendered {} OKLCH Light/Dark themes x {} states x {} layouts + 6 tabs + modals ({} frames) cleanly via TestBackend",
         themes.len(),
         states.len(),
         layouts.len(),

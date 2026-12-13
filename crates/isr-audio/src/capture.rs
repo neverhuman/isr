@@ -13,6 +13,9 @@ use ultra_frontend::read_audio_16k_mono;
 
 use crate::{measure_pcm_levels, SAMPLE_RATE};
 
+#[cfg(target_os = "macos")]
+mod voice;
+
 /// 20 ms at 16 kHz mono PCM16.
 pub const PACKET_SAMPLES: usize = 320;
 
@@ -38,6 +41,8 @@ pub struct AudioPacket {
     pub peak: f32,
     /// Monotonic 16 kHz capture sample offset of the first sample in `pcm`.
     pub sample_offset: u64,
+    /// Speech generation throughout this voice-processed packet, if any.
+    pub voice_render: Option<u64>,
 }
 
 pub enum CapturePoll {
@@ -47,6 +52,8 @@ pub enum CapturePoll {
 }
 
 enum SourceBackend {
+    #[cfg(target_os = "macos")]
+    Voice(Box<voice::Input>),
     Wav {
         samples: Vec<i16>,
         cursor: usize,
@@ -136,6 +143,12 @@ impl AudioCapture {
     }
 
     pub fn set_muted(&mut self, muted: bool) {
+        #[cfg(target_os = "macos")]
+        if let SourceBackend::Voice(input) = &mut self.backend {
+            if self.muted != muted {
+                input.toggle_mute();
+            }
+        }
         self.muted = muted;
         if let SourceBackend::Stream { paused, .. } = &self.backend {
             paused.store(muted, Ordering::Release);
@@ -149,6 +162,8 @@ impl AudioCapture {
     /// Number of raw capture chunks dropped due to downstream backpressure (D2 / `mic.gap`).
     pub fn dropped_chunks(&self) -> u64 {
         match &self.backend {
+            #[cfg(target_os = "macos")]
+            SourceBackend::Voice(input) => input.dropped(),
             SourceBackend::Stream { dropped_chunks, .. } => dropped_chunks.load(Ordering::Relaxed),
             _ => 0,
         }
@@ -161,6 +176,8 @@ impl AudioCapture {
 
     pub fn poll(&mut self) -> Result<CapturePoll, String> {
         match &mut self.backend {
+            #[cfg(target_os = "macos")]
+            SourceBackend::Voice(input) => Ok(input.poll(&mut self.sample_cursor)),
             SourceBackend::Silent => Ok(CapturePoll::Wait(Duration::from_millis(20))),
             SourceBackend::Wav {
                 samples,
@@ -192,6 +209,7 @@ impl AudioCapture {
                     rms,
                     peak,
                     sample_offset,
+                    voice_render: None,
                 }))
             }
             SourceBackend::Stream { rx, .. } => {
@@ -220,6 +238,7 @@ impl AudioCapture {
                         rms,
                         peak,
                         sample_offset,
+                        voice_render: None,
                     }))
                 } else if disconnected {
                     if self.pending.is_empty() {
@@ -238,6 +257,7 @@ impl AudioCapture {
                             rms,
                             peak,
                             sample_offset,
+                            voice_render: None,
                         }))
                     }
                 } else {

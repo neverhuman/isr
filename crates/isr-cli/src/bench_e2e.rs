@@ -5,11 +5,12 @@
 //! - M1: First nonempty partial lexical word emitted by streaming JSR ASR
 //! - M2: Reference last speech-bearing sample in input audio (+20 ms coda guard)
 //! - M3: End-of-turn decision (`AsrEvent::FastEndpoint`, includes `hangover_ms`)
-//! - M4: Final live transcript ready & submitted to LLM (`M2->M4` = response latency / TTFS)
+//! - M4: Live transcript submitted to LLM after prompt preparation
 //! - M5: First LLM token (`M4->M5_any` = TTFT-any; `M4->M5_ans` = TTFT-answer excl. `<think>`)
 //! - M6: First speakable text handed to XSR (`M5_ans->M6` = chunking delay, ~0 ms streaming)
 //! - M7: First PCM chunk emitted by XSR (`M6->M7` = TTS TTFA; `M5_ans->M7` = Picovoice FTTS)
-//! - M8: First *audible* speech sample (`> audible_dbfs`) at playback (`M7->M8` = leading silence)
+//! - M8: First above-threshold 10 ms frame on a simulated gap-aware output clock.
+//!   No audio device is opened. Driver, physical speaker and room delays are excluded.
 //! - Headline: `M2->M8` Voice-to-Voice latency (+ `M2->M8_trimmed` with 20 ms pre-pad ablation)
 
 use std::fs::File;
@@ -18,7 +19,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use isr_asr::{AsrEvent, AsrModelDir, AsrStreamer};
-use isr_audio::PACKET_SAMPLES;
+use isr_audio::{PACKET_SAMPLES, SAMPLE_RATE};
 use isr_core::{ChatMessage, ChatRole, IsrConfig, JSR_PIN_REV, XSR_PIN_REV};
 use isr_llm::{build_fast_messages, FastLlmClient, FastLlmMetrics, StreamDelta};
 use isr_tts::LeadingSilenceTrimmer;
@@ -27,12 +28,10 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use ultra_frontend::read_audio_16k_mono;
 use uuid::Uuid;
-use xsr_audio::SAMPLE_RATE;
 use xsr_engine::{ChunkSchedule, Isa, Precision, XsrEngine};
 
 const FRAME_10MS_SAMPLES: usize = 160; // 10 ms at 16 kHz
 const BOUNDARY_GUARD_SAMPLES: usize = 320; // 20 ms guard for unvoiced onset/coda consonants
-const TRIM_PREPAD_MS: f64 = 20.0;
 
 #[derive(Debug, Clone)]
 pub struct BenchE2eOptions {
@@ -57,6 +56,12 @@ pub struct TurnE2eRecord {
     pub tts_trimmed_leading_ms: f64,
     pub audible_dbfs: f32,
     pub fast_model: String,
+    pub enable_thinking: bool,
+    pub max_tokens: u32,
+    pub temperature: f32,
+    pub speaker_id: usize,
+    pub input_rate_hz: u32,
+    pub output_rate_hz: u32,
     pub asr_threads: usize,
     pub jsr_rev: String,
     pub xsr_rev: String,
@@ -70,18 +75,19 @@ pub struct TurnE2eRecord {
 
     // M0-M8 milestone intervals (ms)
     pub m0_to_m1_ms: Option<f64>,
+    pub m0_to_m8_voice_to_voice_ms: Option<f64>,
     pub m2_to_m3_ms: f64,
-    pub m3_to_m4_ms: f64,
-    pub m2_to_m4_ms: f64,
-    pub m4_to_m5_any_ms: f64,
-    pub m4_to_m5_ans_ms: f64,
-    pub m5_to_m6_ms: f64,
-    pub m6_to_m7_ms: f64,
-    pub m5_to_m7_ftts_ms: f64,
-    pub m7_to_m8_leading_silence_ms: f64,
-    pub m2_to_m7_first_pcm_ms: f64,
-    pub m2_to_m8_voice_to_voice_ms: f64,
-    pub m2_to_m8_trimmed_ms: f64,
+    pub m3_to_m4_ms: Option<f64>,
+    pub m2_to_m4_ms: Option<f64>,
+    pub m4_to_m5_any_ms: Option<f64>,
+    pub m4_to_m5_ans_ms: Option<f64>,
+    pub m5_to_m6_ms: Option<f64>,
+    pub m6_to_m7_ms: Option<f64>,
+    pub m5_to_m7_ftts_ms: Option<f64>,
+    pub m7_to_m8_leading_silence_ms: Option<f64>,
+    pub m2_to_m7_first_pcm_ms: Option<f64>,
+    pub m2_to_m8_voice_to_voice_ms: Option<f64>,
+    pub m2_to_m8_trimmed_ms: Option<f64>,
 
     // Throughput, streaming health, and footprint
     pub asr_compute_ms: f64,
@@ -95,7 +101,7 @@ pub struct TurnE2eRecord {
     pub tts_compute_rtf: f64,
     pub tts_chunks: usize,
     pub tts_underrun_count: usize,
-    pub tts_min_headroom_ms: f64,
+    pub tts_min_headroom_ms: Option<f64>,
     pub output_audio_s: f64,
     pub peak_rss_mb: Option<f64>,
 }
@@ -112,10 +118,15 @@ pub struct MetricSummary {
     pub max: f64,
 }
 
-pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), String> {
+pub async fn run_bench_e2e(mut cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), String> {
+    if !opts.audible_dbfs.is_finite() || !(-120.0..0.0).contains(&opts.audible_dbfs) {
+        return Err("--audible-dbfs must be finite and in [-120, 0)".into());
+    }
     if opts.wav_files.is_empty() {
         return Err("bench-e2e requires --wav FILE or --corpus DIR".into());
     }
+    // Report and pad for the effective hangover used by AsrStreamer::load.
+    cfg.hangover_ms = cfg.hangover_ms.clamp(160, 1500);
     let jsr_dir = cfg
         .jsr_model_dir
         .as_deref()
@@ -179,24 +190,27 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         let speech_duration_s = m2_sample.saturating_sub(m0_sample) as f64 / f64::from(SAMPLE_RATE);
 
         let stream_start = Instant::now();
-        let mut t_m0: Option<Instant> = None;
+        // A paced file has known sample times. Packet delivery jitter and a
+        // slow recognizer must count against latency, never move speech end.
+        let sample_time = |n: usize| stream_start + samples_duration(n, SAMPLE_RATE);
+        let mut t_m0 = opts.paced.then(|| sample_time(m0_sample));
         let mut t_m1: Option<Instant> = None;
-        let mut t_m2: Option<Instant> = None;
+        let mut t_m2 = opts.paced.then(|| sample_time(m2_sample));
         let mut t_m3: Option<Instant> = None;
         let mut asr_compute_ms = 0.0f64;
         let mut asr_text = String::new();
         let mut endpoint_via_flush = false;
 
         let mut samples_fed = 0usize;
-        for (pkt_idx, pkt) in padded_pcm.chunks(PACKET_SAMPLES).enumerate() {
+        for pkt in padded_pcm.chunks(PACKET_SAMPLES) {
+            let pkt_end = samples_fed + pkt.len();
             if opts.paced {
-                let target = stream_start + Duration::from_millis((pkt_idx as u64 + 1) * 20);
+                let target = sample_time(pkt_end);
                 let now = Instant::now();
                 if target > now {
                     tokio::time::sleep(target - now).await;
                 }
             }
-            let pkt_end = samples_fed + pkt.len();
             let now_pkt = Instant::now();
             if t_m0.is_none() && pkt_end >= m0_sample {
                 t_m0 = Some(now_pkt);
@@ -243,23 +257,9 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             t_m3 = Some(Instant::now());
         }
 
-        let premature_cutoff = t_m2.is_none();
-        let t_m2_ref = t_m2.unwrap_or_else(|| {
-            let expected_ms = (m2_sample as f64 / (f64::from(SAMPLE_RATE) / 1000.0)).max(0.0);
-            if opts.paced {
-                stream_start + Duration::from_secs_f64(expected_ms / 1000.0)
-            } else {
-                stream_start
-            }
-        });
+        let premature_cutoff = samples_fed < m2_sample;
+        let t_m2_ref = t_m2.unwrap_or(stream_start);
         let t_m3_ref = t_m3.unwrap_or_else(Instant::now);
-        let t_m4 = Instant::now();
-
-        let user_prompt = if asr_text.trim().is_empty() {
-            "Hello, can you hear me?".to_owned()
-        } else {
-            asr_text.clone()
-        };
 
         // 2. Fast LLM -> XSR Dual-Streaming TTS on the same monotonic clock
         let tts_sr = xsr.sample_rate();
@@ -271,69 +271,40 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             xsr_stream.set_max_lead_sil_ms(30);
         }
         let prompt_msgs =
-            build_fast_messages(&[ChatMessage::new(ChatRole::User, &user_prompt)], &[], 6);
+            build_fast_messages(&[ChatMessage::new(ChatRole::User, &asr_text)], &[], 6);
         let (tx, mut rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
         let fast_bg = fast_client.clone();
-        let msgs_bg = prompt_msgs.clone();
-        let t_llm_submit = Instant::now();
-        tokio::spawn(async move {
-            fast_bg.stream_chat(&msgs_bg, false, cancel, tx).await;
-        });
+        let t_m4 = Instant::now();
+        // Do not synthesize a placeholder question when JSR failed.
+        let mut terminal_status = if asr_text.trim().is_empty() {
+            drop(tx);
+            "empty_asr".to_owned()
+        } else {
+            tokio::spawn(async move {
+                fast_bg.stream_chat(&prompt_msgs, false, cancel, tx).await;
+            });
+            "ok".to_owned()
+        };
 
         let mut pcm_tmp = Vec::with_capacity(16 * 4 * tts_hop + 256);
         let mut trimmed_tmp = Vec::with_capacity(16 * 4 * tts_hop + 512);
         let mut mel_tmp = Vec::with_capacity(16 * 4 * xsr.model.arch.acoustic.n_mels);
-        let mut trimmer = LeadingSilenceTrimmer::with_threshold_and_rate(
-            cfg.trim_leading_silence,
-            opts.audible_dbfs,
-            tts_sr,
-        );
+        // Match the production trimmer. The analysis threshold must not
+        // change the PCM stream under test.
+        let mut trimmer = LeadingSilenceTrimmer::new_with_rate(cfg.trim_leading_silence, tts_sr);
         let mut out_pcm: Vec<i16> = Vec::new();
         let mut llm_reply = String::new();
         let mut llm_metrics = FastLlmMetrics::default();
-        let mut terminal_status = "ok".to_owned();
+        let mut received_done = false;
 
         let mut t_m5_ans: Option<Instant> = None;
         let mut t_m6: Option<Instant> = None;
-        let mut t_m7: Option<Instant> = None;
-        let mut t_audible_chunk_ready: Option<Instant> = None;
-        let mut audible_sample_idx: Option<usize> = None;
-
         let mut tts_compute_ms = 0.0f64;
-        let mut tts_chunks = 0usize;
-        let mut tts_underrun_count = 0usize;
-        let mut tts_min_headroom_ms = f64::INFINITY;
-        let mut emitted_audio_ms = 0.0f64;
-
-        let mut emit_chunk = |chunk: &[i16], now_c: Instant| {
-            if chunk.is_empty() {
-                return;
-            }
-            if t_m7.is_none() {
-                t_m7 = Some(now_c);
-            } else if let Some(m7) = t_m7 {
-                let elapsed_ms = now_c.duration_since(m7).as_secs_f64() * 1000.0;
-                let headroom = emitted_audio_ms - elapsed_ms;
-                if headroom < tts_min_headroom_ms {
-                    tts_min_headroom_ms = headroom;
-                }
-                if headroom < 0.0 {
-                    tts_underrun_count += 1;
-                }
-            }
-            let base_sample = out_pcm.len();
+        let mut chunks = Vec::new();
+        let mut emit_chunk = |chunk: &[i16], ready: Instant| {
+            chunks.push((out_pcm.len(), ready));
             out_pcm.extend_from_slice(chunk);
-            if audible_sample_idx.is_none() {
-                if let Some(rel) =
-                    find_first_audible_sample_at_rate(chunk, opts.audible_dbfs, tts_sr)
-                {
-                    audible_sample_idx = Some(base_sample + rel);
-                    t_audible_chunk_ready = Some(now_c);
-                }
-            }
-            emitted_audio_ms += chunk.len() as f64 / (f64::from(tts_sr) / 1000.0);
-            tts_chunks += 1;
         };
 
         let mut drain_xsr = |stream: &mut xsr_engine::XsrStream, compute_ms: &mut f64| loop {
@@ -372,6 +343,7 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
                 }
                 StreamDelta::Route(_) => {}
                 StreamDelta::Done { metrics, .. } => {
+                    received_done = true;
                     llm_metrics = metrics;
                     break;
                 }
@@ -382,6 +354,12 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             }
         }
 
+        if !received_done && terminal_status == "ok" {
+            terminal_status = "incomplete_stream".into();
+        }
+        if terminal_status == "ok" && t_m5_ans.is_none() {
+            terminal_status = "no_spoken_answer".into();
+        }
         if terminal_status == "ok" {
             let t_f0 = Instant::now();
             if let Err(e) = xsr_stream.finish_text() {
@@ -397,14 +375,20 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         }
         let tts_trimmed_leading_ms = trimmer.trimmed_ms();
 
-        if out_pcm.is_empty() && terminal_status == "ok" {
-            terminal_status = "empty_audio".to_owned();
-        }
-        if asr_text.trim().is_empty() && terminal_status == "ok" {
-            terminal_status = "empty_asr".to_owned();
-        }
-        if premature_cutoff && terminal_status == "ok" {
-            terminal_status = "premature_cutoff".to_owned();
+        let audible_sample_idx =
+            find_first_audible_sample_at_rate(&out_pcm, opts.audible_dbfs, tts_sr);
+        let output = simulate_playout(&chunks, out_pcm.len(), audible_sample_idx, tts_sr, 0);
+        let t_m7 = chunks.first().map(|&(_, t)| t);
+        let t_m8 = output.onset;
+        let tts_chunks = chunks.len();
+        if terminal_status == "ok" {
+            terminal_status = match () {
+                _ if premature_cutoff => "premature_cutoff",
+                _ if out_pcm.is_empty() => "empty_audio",
+                _ if t_m8.is_none() => "silent_audio",
+                _ => "ok",
+            }
+            .to_owned();
         }
 
         // Compute exact M0-M8 milestone intervals (ms)
@@ -413,55 +397,26 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             _ => None,
         };
         let m2_to_m3_ms = signed_ms(t_m3_ref, t_m2_ref);
-        let m3_to_m4_ms = signed_ms(t_m4, t_m3_ref);
-        let m2_to_m4_ms = signed_ms(t_m4, t_m2_ref);
+        let m3_to_m4_ms = (!asr_text.trim().is_empty()).then(|| signed_ms(t_m4, t_m3_ref));
+        let m2_to_m4_ms = (!asr_text.trim().is_empty()).then(|| signed_ms(t_m4, t_m2_ref));
 
-        let m4_to_m5_ans_ms = t_m5_ans
-            .map(|t| signed_ms(t, t_llm_submit))
-            .unwrap_or(llm_metrics.ttft_ms);
-        let m4_to_m5_any_ms = if llm_metrics.ttft_any_ms > 0.0 {
-            llm_metrics.ttft_any_ms
-        } else {
-            m4_to_m5_ans_ms
-        };
-        let m5_to_m6_ms = match (t_m5_ans, t_m6) {
-            (Some(m5), Some(m6)) => signed_ms(m6, m5),
-            _ => 0.0,
-        };
-        let m6_to_m7_ms = match (t_m6, t_m7) {
-            (Some(m6), Some(m7)) => signed_ms(m7, m6),
-            _ => 0.0,
-        };
-        let m5_to_m7_ftts_ms = match (t_m5_ans, t_m7) {
-            (Some(m5), Some(m7)) => signed_ms(m7, m5),
-            _ => m5_to_m6_ms + m6_to_m7_ms,
-        };
-
-        let leading_silence_ms = audible_sample_idx
-            .map(|idx| idx as f64 / (f64::from(tts_sr) / 1000.0))
-            .unwrap_or(0.0);
-        let m2_to_m7_first_pcm_ms = t_m7
-            .map(|m7| signed_ms(m7, t_m2_ref))
-            .unwrap_or(m2_to_m4_ms + m4_to_m5_ans_ms + m5_to_m7_ftts_ms);
-
-        // Physical audible onset: max(chunk_ready_time, M7 + leading_silence_ms)
-        let m2_to_m8_voice_to_voice_ms = match (t_m7, t_audible_chunk_ready) {
-            (Some(m7), Some(aud_ready)) => {
-                let by_playback = signed_ms(m7, t_m2_ref) + leading_silence_ms;
-                let by_compute = signed_ms(aud_ready, t_m2_ref);
-                by_playback.max(by_compute)
-            }
-            _ => m2_to_m7_first_pcm_ms + leading_silence_ms,
-        };
-        // Trimmed ablation: drop silent leading frames while retaining a 20 ms pre-pad
-        let m2_to_m8_trimmed_ms = match t_audible_chunk_ready {
-            Some(aud_ready) => {
-                signed_ms(aud_ready, t_m2_ref) + leading_silence_ms.min(TRIM_PREPAD_MS)
-            }
-            None => m2_to_m7_first_pcm_ms + leading_silence_ms.min(TRIM_PREPAD_MS),
-        };
-        let m7_to_m8_leading_silence_ms =
-            (m2_to_m8_voice_to_voice_ms - m2_to_m7_first_pcm_ms).max(0.0);
+        let m4_to_m5_ans_ms = t_m5_ans.map(|t| signed_ms(t, t_m4));
+        let m4_to_m5_any_ms = (llm_metrics.ttft_any_ms > 0.0).then_some(llm_metrics.ttft_any_ms);
+        let m5_to_m6_ms = t_m5_ans.zip(t_m6).map(|(a, b)| signed_ms(b, a));
+        let m6_to_m7_ms = t_m6.zip(t_m7).map(|(a, b)| signed_ms(b, a));
+        let m5_to_m7_ftts_ms = t_m5_ans.zip(t_m7).map(|(a, b)| signed_ms(b, a));
+        let m2_to_m7_first_pcm_ms = t_m7.map(|t| signed_ms(t, t_m2_ref));
+        let m7_to_m8_leading_silence_ms = t_m7.zip(t_m8).map(|(a, b)| signed_ms(b, a));
+        let m0_to_m8_voice_to_voice_ms = t_m0.zip(t_m8).map(|(a, b)| signed_ms(b, a));
+        let m2_to_m8_voice_to_voice_ms = t_m8.map(|t| signed_ms(t, t_m2_ref));
+        // Optional counterfactual. Keep at most 20 ms of silence and respect
+        // when the first audible chunk becomes available.
+        let m2_to_m8_trimmed_ms = audible_sample_idx.and_then(|idx| {
+            let dropped = idx.saturating_sub(tts_sr as usize / 50);
+            simulate_playout(&chunks, out_pcm.len(), Some(idx), tts_sr, dropped)
+                .onset
+                .map(|t| signed_ms(t, t_m2_ref))
+        });
 
         let output_audio_s = out_pcm.len() as f64 / f64::from(tts_sr);
         let asr_compute_rtf = if input_audio_s > 0.0 {
@@ -495,6 +450,12 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             tts_trimmed_leading_ms,
             audible_dbfs: opts.audible_dbfs,
             fast_model: fast_client.model_name().to_owned(),
+            enable_thinking: cfg.enable_thinking,
+            max_tokens: cfg.fast_max_tokens,
+            temperature: cfg.fast_temperature,
+            speaker_id: speaker,
+            input_rate_hz: SAMPLE_RATE,
+            output_rate_hz: tts_sr,
             asr_threads: cfg.asr_threads,
             jsr_rev: JSR_PIN_REV[..10].to_owned(),
             xsr_rev: XSR_PIN_REV[..10].to_owned(),
@@ -506,6 +467,7 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             llm_reply,
             terminal_status,
             m0_to_m1_ms,
+            m0_to_m8_voice_to_voice_ms,
             m2_to_m3_ms,
             m3_to_m4_ms,
             m2_to_m4_ms,
@@ -528,12 +490,8 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
             tts_compute_ms,
             tts_compute_rtf,
             tts_chunks,
-            tts_underrun_count,
-            tts_min_headroom_ms: if tts_min_headroom_ms.is_finite() {
-                tts_min_headroom_ms
-            } else {
-                0.0
-            },
+            tts_underrun_count: output.underruns,
+            tts_min_headroom_ms: output.min_headroom_ms,
             output_audio_s,
             peak_rss_mb: crate::power::peak_rss_mb(),
         };
@@ -546,19 +504,14 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         records.push(rec);
     }
 
-    // Separate cold (index 0) and warm (index >= 1) turns; fall back to all if only 1 turn.
-    let warm: Vec<&TurnE2eRecord> = if records.len() > 1 {
-        records.iter().skip(1).collect()
-    } else {
-        records.iter().collect()
-    };
-
-    let ok_warm: Vec<&TurnE2eRecord> = warm
+    // Keep first-request and failed timings visible in the raw records,
+    // without ever presenting them as successful warm observations.
+    let successful: Vec<_> = records
         .iter()
-        .copied()
+        .skip(1)
         .filter(|r| r.terminal_status == "ok")
         .collect();
-    let sample_set: &[&TurnE2eRecord] = if ok_warm.is_empty() { &warm } else { &ok_warm };
+    let sample_set = successful.as_slice();
 
     let md_table = format_markdown_report(&cfg, &opts, &records, sample_set);
     if let Some(md_path) = &opts.out_md {
@@ -579,7 +532,55 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
         serde_json::to_string_pretty(&summary_json)
             .map_err(|e| format!("cannot encode JSON report: {e}"))?
     );
+    if !records.iter().any(|r| r.terminal_status == "ok") {
+        return Err("no complete spoken replies, inspect terminal_status in --out-jsonl".into());
+    }
     Ok(())
+}
+
+fn samples_duration(samples: usize, rate: u32) -> Duration {
+    Duration::from_secs_f64(samples as f64 / f64::from(rate))
+}
+
+#[derive(Default)]
+struct Playout {
+    onset: Option<Instant>,
+    underruns: usize,
+    min_headroom_ms: Option<f64>,
+}
+
+/// Simulate a device that starts immediately, in sample order, with no
+/// additional buffering. A starved queue resumes at the next chunk arrival.
+fn simulate_playout(
+    chunks: &[(usize, Instant)],
+    total_samples: usize,
+    onset: Option<usize>,
+    rate: u32,
+    dropped: usize,
+) -> Playout {
+    let mut out = Playout::default();
+    let mut tail = None;
+    for (i, &(start, ready)) in chunks.iter().enumerate() {
+        let end = chunks.get(i + 1).map_or(total_samples, |x| x.0);
+        let start = start.max(dropped);
+        if start >= end {
+            continue;
+        }
+        let mut playback = ready;
+        if let Some(previous_end) = tail {
+            let headroom = signed_ms(previous_end, ready);
+            out.min_headroom_ms = Some(out.min_headroom_ms.map_or(headroom, |h| h.min(headroom)));
+            if headroom < 0.0 {
+                out.underruns += 1;
+            }
+            playback = previous_end.max(ready);
+        }
+        if let Some(idx) = onset.filter(|idx| (start..end).contains(idx)) {
+            out.onset = Some(playback + samples_duration(idx - start, rate));
+        }
+        tail = Some(playback + samples_duration(end - start, rate));
+    }
+    out
 }
 
 fn signed_ms(later: Instant, earlier: Instant) -> f64 {
@@ -656,23 +657,14 @@ fn has_lexical_word(text: &str) -> bool {
         .any(|tok| tok.chars().any(|c| c.is_ascii_alphanumeric()))
 }
 
-pub fn summarize(values: &[f64]) -> MetricSummary {
+fn summarize(values: &[f64]) -> Option<MetricSummary> {
     if values.is_empty() {
-        return MetricSummary {
-            n: 0,
-            p50: 0.0,
-            p90: 0.0,
-            p95: 0.0,
-            p99: 0.0,
-            mean: 0.0,
-            min: 0.0,
-            max: 0.0,
-        };
+        return None;
     }
     let mut s = values.to_vec();
     s.sort_by(|a, b| a.total_cmp(b));
     let mean = s.iter().sum::<f64>() / s.len() as f64;
-    MetricSummary {
+    Some(MetricSummary {
         n: s.len(),
         p50: percentile(&s, 50.0),
         p90: percentile(&s, 90.0),
@@ -681,7 +673,7 @@ pub fn summarize(values: &[f64]) -> MetricSummary {
         mean,
         min: s[0],
         max: s[s.len() - 1],
-    }
+    })
 }
 
 fn percentile(sorted: &[f64], p: f64) -> f64 {
@@ -706,17 +698,30 @@ fn build_summary_json(
 ) -> serde_json::Value {
     let m0_m1: Vec<f64> = warm.iter().filter_map(|r| r.m0_to_m1_ms).collect();
     let m2_m3: Vec<f64> = warm.iter().map(|r| r.m2_to_m3_ms).collect();
-    let m3_m4: Vec<f64> = warm.iter().map(|r| r.m3_to_m4_ms).collect();
-    let m2_m4: Vec<f64> = warm.iter().map(|r| r.m2_to_m4_ms).collect();
-    let m4_m5_any: Vec<f64> = warm.iter().map(|r| r.m4_to_m5_any_ms).collect();
-    let m4_m5_ans: Vec<f64> = warm.iter().map(|r| r.m4_to_m5_ans_ms).collect();
-    let m5_m6: Vec<f64> = warm.iter().map(|r| r.m5_to_m6_ms).collect();
-    let m6_m7: Vec<f64> = warm.iter().map(|r| r.m6_to_m7_ms).collect();
-    let ftts: Vec<f64> = warm.iter().map(|r| r.m5_to_m7_ftts_ms).collect();
-    let m7_m8: Vec<f64> = warm.iter().map(|r| r.m7_to_m8_leading_silence_ms).collect();
-    let m2_m7: Vec<f64> = warm.iter().map(|r| r.m2_to_m7_first_pcm_ms).collect();
-    let m2_m8: Vec<f64> = warm.iter().map(|r| r.m2_to_m8_voice_to_voice_ms).collect();
-    let m2_m8_trim: Vec<f64> = warm.iter().map(|r| r.m2_to_m8_trimmed_ms).collect();
+    let m3_m4: Vec<f64> = warm.iter().filter_map(|r| r.m3_to_m4_ms).collect();
+    let m2_m4: Vec<f64> = warm.iter().filter_map(|r| r.m2_to_m4_ms).collect();
+    let m4_m5_any: Vec<f64> = warm.iter().filter_map(|r| r.m4_to_m5_any_ms).collect();
+    let m4_m5_ans: Vec<f64> = warm.iter().filter_map(|r| r.m4_to_m5_ans_ms).collect();
+    let m5_m6: Vec<f64> = warm.iter().filter_map(|r| r.m5_to_m6_ms).collect();
+    let m6_m7: Vec<f64> = warm.iter().filter_map(|r| r.m6_to_m7_ms).collect();
+    let ftts: Vec<f64> = warm.iter().filter_map(|r| r.m5_to_m7_ftts_ms).collect();
+    let m7_m8: Vec<f64> = warm
+        .iter()
+        .filter_map(|r| r.m7_to_m8_leading_silence_ms)
+        .collect();
+    let m2_m7: Vec<f64> = warm
+        .iter()
+        .filter_map(|r| r.m2_to_m7_first_pcm_ms)
+        .collect();
+    let m0_m8: Vec<f64> = warm
+        .iter()
+        .filter_map(|r| r.m0_to_m8_voice_to_voice_ms)
+        .collect();
+    let m2_m8: Vec<f64> = warm
+        .iter()
+        .filter_map(|r| r.m2_to_m8_voice_to_voice_ms)
+        .collect();
+    let m2_m8_trim: Vec<f64> = warm.iter().filter_map(|r| r.m2_to_m8_trimmed_ms).collect();
     let asr_rtf: Vec<f64> = warm.iter().map(|r| r.asr_compute_rtf).collect();
     let tts_rtf: Vec<f64> = warm.iter().map(|r| r.tts_compute_rtf).collect();
     let dec_tps: Vec<f64> = warm
@@ -741,7 +746,13 @@ fn build_summary_json(
     serde_json::json!({
         "config": {
             "fast_model": cfg.fast_model,
-            "fast_url": cfg.fast_url,
+            "enable_thinking": cfg.enable_thinking,
+            "max_tokens": cfg.fast_max_tokens,
+            "temperature": cfg.fast_temperature,
+            "input_rate_hz": SAMPLE_RATE,
+            "output_rate_hz": all.first().map(|r| r.output_rate_hz),
+            "chunk_schedule": cfg.chunk_schedule,
+            "speaker_id": all.first().map(|r| r.speaker_id),
             "fast_backend": format!("{:?}", cfg.fast_backend),
             "tts_speed": cfg.tts_speed,
             "trim_leading_silence": cfg.trim_leading_silence,
@@ -754,6 +765,7 @@ fn build_summary_json(
             "premature_cutoffs": premature_cutoffs,
             "premature_cutoff_rate_pct": premature_cutoff_rate_pct,
             "failed_turns": failed_turns,
+            "warm_without_audible_output": all.iter().skip(1).filter(|r| r.m2_to_m8_voice_to_voice_ms.is_none()).count(),
             "total_tts_underruns": total_underruns,
             "peak_rss_mb": peak_rss,
         },
@@ -770,6 +782,7 @@ fn build_summary_json(
             "m5_to_m7_picovoice_ftts": summarize(&ftts),
             "m7_to_m8_leading_silence": summarize(&m7_m8),
             "m2_to_m7_first_pcm": summarize(&m2_m7),
+            "m0_to_m8_voice_to_voice": summarize(&m0_m8),
             "m2_to_m8_voice_to_voice": summarize(&m2_m8),
             "m2_to_m8_trimmed_20ms": summarize(&m2_m8_trim),
         },
@@ -788,7 +801,9 @@ fn format_markdown_report(
     warm: &[&TurnE2eRecord],
 ) -> String {
     let row = |name: &str, vals: Vec<f64>, note: &str| -> String {
-        let s = summarize(&vals);
+        let Some(s) = summarize(&vals) else {
+            return format!("| {name} | — | — | — | — | {note} |\n");
+        };
         format!(
             "| {name} | {:.1} | {:.1} | {:.1} | {:.1} | {note} |\n",
             s.p50, s.p90, s.p95, s.p99
@@ -801,6 +816,12 @@ fn format_markdown_report(
         (premature_cutoffs as f64 / all.len() as f64) * 100.0
     };
     let mut out = String::new();
+    if let Some(first) = all.first() {
+        let time = first
+            .m2_to_m8_voice_to_voice_ms
+            .map_or_else(|| "unavailable".to_string(), |ms| format!("{ms:.1} ms"));
+        out.push_str(&format!("First request ({}), speech end to simulated reply {time}. The table excludes this request and failed turns.\n\n", first.terminal_status));
+    }
     out.push_str(&format!(
         "### ISR E2E M0–M8 Benchmark (`{}` | speed={:.2}× | trim={} | hangover={}ms | paced={} | warm clean n={}/{} | premature cutoffs={}/{} ({:.1}%))\n\n",
         cfg.fast_model,
@@ -809,17 +830,26 @@ fn format_markdown_report(
         cfg.hangover_ms,
         opts.paced,
         warm.len(),
-        all.len(),
+        all.len().saturating_sub(1),
         premature_cutoffs,
         all.len(),
         premature_pct,
+    ));
+    let missing = all
+        .iter()
+        .skip(1)
+        .filter(|r| r.m2_to_m8_voice_to_voice_ms.is_none())
+        .count();
+    out.push_str(&format!(
+        "Thinking enabled = {}. Output budget = {} tokens. Warm requests with no audible output = {}. Playback excludes hardware delay.\n\n",
+        cfg.enable_thinking, cfg.fast_max_tokens, missing
     ));
     out.push_str("| Milestone Interval | p50 (ms) | p90 (ms) | p95 (ms) | p99 (ms) | Notes |\n");
     out.push_str("|---|---:|---:|---:|---:|---|\n");
     out.push_str(&row(
         "M0 -> M1 (ASR first partial word)",
         warm.iter().filter_map(|r| r.m0_to_m1_ms).collect(),
-        "160 ms JSR INT8 chunk, 1 thread",
+        &format!("JSR INT8 with {} thread(s)", cfg.asr_threads),
     ));
     out.push_str(&row(
         "M2 -> M3 (End-of-turn decided)",
@@ -827,59 +857,72 @@ fn format_markdown_report(
         &format!("hangover={} ms + chunk boundary", cfg.hangover_ms),
     ));
     out.push_str(&row(
-        "M3 -> M4 (ASR residual finalization)",
-        warm.iter().map(|r| r.m3_to_m4_ms).collect(),
-        "FastEndpoint live commit (0 ms wait)",
+        "M3 -> M4 (Prepare request)",
+        warm.iter().filter_map(|r| r.m3_to_m4_ms).collect(),
+        "XSR setup and prompt preparation",
     ));
     out.push_str(&row(
-        "M2 -> M4 (Moonshine resp / Pipecat TTFS)",
-        warm.iter().map(|r| r.m2_to_m4_ms).collect(),
-        "Speech end -> final live transcript",
+        "M2 -> M4 (Submit request)",
+        warm.iter().filter_map(|r| r.m2_to_m4_ms).collect(),
+        "Speech end to LLM submission",
     ));
     out.push_str(&row(
         "M4 -> M5_any (LLM TTFT-any)",
-        warm.iter().map(|r| r.m4_to_m5_any_ms).collect(),
+        warm.iter().filter_map(|r| r.m4_to_m5_any_ms).collect(),
         "First SSE token",
     ));
     out.push_str(&row(
         "M4 -> M5_ans (LLM TTFT-answer)",
-        warm.iter().map(|r| r.m4_to_m5_ans_ms).collect(),
-        "First visible spoken token (no-think)",
+        warm.iter().filter_map(|r| r.m4_to_m5_ans_ms).collect(),
+        "First visible spoken token",
     ));
     out.push_str(&row(
         "M5 -> M6 (First speakable text -> TTS)",
-        warm.iter().map(|r| r.m5_to_m6_ms).collect(),
+        warm.iter().filter_map(|r| r.m5_to_m6_ms).collect(),
         "Direct token streaming into XSR",
     ));
     out.push_str(&row(
         "M6 -> M7 (TTS TTFA-ready, first PCM)",
-        warm.iter().map(|r| r.m6_to_m7_ms).collect(),
-        &format!("XSR v1.1.0 INT8 @ {:.2}×", cfg.tts_speed),
+        warm.iter().filter_map(|r| r.m6_to_m7_ms).collect(),
+        &format!("XSR INT8 @ {:.2}×", cfg.tts_speed),
     ));
     out.push_str(&row(
         "M5 -> M7 (Picovoice FTTS)",
-        warm.iter().map(|r| r.m5_to_m7_ftts_ms).collect(),
+        warm.iter().filter_map(|r| r.m5_to_m7_ftts_ms).collect(),
         "First LLM answer token -> first PCM",
     ));
     out.push_str(&row(
-        "M7 -> M8 (Synthesized leading silence)",
-        warm.iter().map(|r| r.m7_to_m8_leading_silence_ms).collect(),
+        "M7 -> M8 (Leading silence and playout gaps)",
+        warm.iter()
+            .filter_map(|r| r.m7_to_m8_leading_silence_ms)
+            .collect(),
         &format!("First 10 ms frame > {:.0} dBFS", opts.audible_dbfs),
     ));
     out.push_str(&row(
-        "M2 -> M7 (First PCM, excl. leading silence)",
-        warm.iter().map(|r| r.m2_to_m7_first_pcm_ms).collect(),
+        "M2 -> M7 (First PCM ready)",
+        warm.iter()
+            .filter_map(|r| r.m2_to_m7_first_pcm_ms)
+            .collect(),
         "Comparable to PCM-ready benchmarks",
     ));
     out.push_str(&row(
-        "**M2 -> M8 (Voice-to-Voice, raw audible)**",
-        warm.iter().map(|r| r.m2_to_m8_voice_to_voice_ms).collect(),
-        "**Headline (incl. hangover + leading silence)**",
+        "**M0 -> M8 (Speech start to reply)**",
+        warm.iter()
+            .filter_map(|r| r.m0_to_m8_voice_to_voice_ms)
+            .collect(),
+        "Simulated output, excludes hardware",
+    ));
+    out.push_str(&row(
+        "**M2 -> M8 (Speech end to reply)**",
+        warm.iter()
+            .filter_map(|r| r.m2_to_m8_voice_to_voice_ms)
+            .collect(),
+        "Simulated output including endpointing and leading silence",
     ));
     out.push_str(&row(
         "**M2 -> M8_trimmed (20 ms pre-pad)**",
-        warm.iter().map(|r| r.m2_to_m8_trimmed_ms).collect(),
-        "Ablation: leading silence trimmed to 20 ms",
+        warm.iter().filter_map(|r| r.m2_to_m8_trimmed_ms).collect(),
+        "Counterfactual with up to 20 ms of leading silence",
     ));
     out
 }
@@ -908,9 +951,48 @@ mod tests {
     }
 
     #[test]
+    fn sample_clock_distinguishes_input_and_output_rates() {
+        assert_eq!(
+            samples_duration(1600, SAMPLE_RATE),
+            Duration::from_millis(100)
+        );
+        let mut pcm = vec![0; 480];
+        pcm.extend([12_000; 480]);
+        assert_eq!(
+            find_first_audible_sample_at_rate(&pcm, -40.0, 48_000),
+            Some(480)
+        );
+        // A late second chunk delays the audible frame by another 15 ms.
+        let t = Instant::now();
+        let chunks = [
+            (0, t),
+            (480, t + Duration::from_millis(25)),
+            (1440, t + Duration::from_millis(35)),
+        ];
+        let out = simulate_playout(&chunks, 1920, Some(960), 48_000, 0);
+        assert_eq!(out.onset, Some(t + Duration::from_millis(35)));
+        assert_eq!(out.underruns, 1);
+        assert_eq!(out.min_headroom_ms, Some(-15.0));
+        let queued = simulate_playout(&chunks, 1920, Some(1440), 48_000, 0);
+        assert_eq!(queued.onset, Some(t + Duration::from_millis(45)));
+        let trimmed = simulate_playout(&chunks, 1920, Some(960), 48_000, 960);
+        assert_eq!(trimmed.onset, Some(t + Duration::from_millis(25)));
+    }
+
+    #[test]
+    fn no_observations_do_not_create_zero_time_replies() {
+        assert!(summarize(&[]).is_none());
+        let onset = find_first_audible_sample_at_rate(&[0; 1000], -40.0, 48_000);
+        assert!(onset.is_none());
+        let out = simulate_playout(&[(0, Instant::now())], 1000, onset, 48_000, 0);
+        assert!(out.onset.is_none());
+        assert!(out.min_headroom_ms.is_none());
+    }
+
+    #[test]
     fn percentile_summary_is_accurate() {
         let vals = vec![10.0, 20.0, 30.0, 40.0, 50.0];
-        let s = summarize(&vals);
+        let s = summarize(&vals).expect("five samples");
         assert_eq!(s.n, 5);
         assert!((s.p50 - 30.0).abs() < 1e-6);
         assert!((s.min - 10.0).abs() < 1e-6);

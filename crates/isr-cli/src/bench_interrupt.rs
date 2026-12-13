@@ -22,11 +22,9 @@ const ASSISTANT_SCRIPT: &str = "Sure, let me walk you through the entire archite
 const ECHO_DELAY_SAMPLES: usize = 512; // 32 ms laptop speaker-to-mic delay
 const ECHO_ONLY_MS: usize = 1_000;
 
-pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String> {
-    let jsr_dir = cfg
-        .jsr_model_dir
-        .as_deref()
-        .ok_or("JSR model directory not found (pass --jsr-model DIR)")?;
+pub(crate) fn synthesize_reference(
+    cfg: &IsrConfig,
+) -> Result<(Vec<i16>, u32, AlignmentTracker), String> {
     let xsr_dir = cfg
         .xsr_model_dir
         .as_deref()
@@ -87,6 +85,15 @@ pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String
         assistant_pcm_native.extend_from_slice(&trimmed_tmp);
     }
 
+    Ok((assistant_pcm_native, tts_sr, alignment))
+}
+
+pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String> {
+    let jsr_dir = cfg
+        .jsr_model_dir
+        .as_deref()
+        .ok_or("JSR model directory not found (pass --jsr-model DIR)")?;
+    let (assistant_pcm_native, tts_sr, alignment) = synthesize_reference(&cfg)?;
     // Resample TTS playback into the 16 kHz room/AEC simulation domain when running 24 kHz v2.
     let assistant_pcm: Vec<i16> = if tts_sr == SAMPLE_RATE {
         assistant_pcm_native

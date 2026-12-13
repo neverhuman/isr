@@ -8,7 +8,10 @@ pub mod chimes;
 pub mod playback;
 mod render;
 pub use render::{RenderSnapshot, RenderSource};
+pub mod second_speaker;
 pub mod sleep_gate;
+#[cfg(target_os = "macos")]
+mod voice_processing;
 
 pub use aec::{AecStats, NlmsAec, RefPcmRing, RefPopStats};
 pub use barge_in::{BargeInDetector, BargeInSignal, BargeInTelemetry, RefEnergyRing};
