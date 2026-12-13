@@ -38,6 +38,8 @@ struct SharedAudioState {
     peak_bits: AtomicU32,
     playing: AtomicBool,
     gen_id: AtomicU64,
+    /// Generation last rendered without any chime content. Zero disarms voice decisions.
+    speech_generation: AtomicU64,
     samples_played: AtomicU64,
     turn_samples_played: AtomicU64,
     /// Target gain (0.0..=1.0) applied smoothly per sample.
@@ -61,6 +63,7 @@ impl SharedAudioState {
             peak_bits: AtomicU32::new((-80.0f32).to_bits()),
             playing: AtomicBool::new(false),
             gen_id: AtomicU64::new(1),
+            speech_generation: AtomicU64::new(0),
             samples_played: AtomicU64::new(0),
             turn_samples_played: AtomicU64::new(0),
             target_gain_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -89,6 +92,11 @@ impl SharedAudioState {
     #[inline]
     fn target_gain(&self) -> f32 {
         f32::from_bits(self.target_gain_bits.load(Ordering::Acquire)).clamp(0.0, 1.0)
+    }
+
+    fn clear_render_activity(&self) {
+        self.speech_generation.store(0, Ordering::Release);
+        self.playing.store(false, Ordering::Release);
     }
 
     fn record_block(&self, key: RenderKey, pcm: &[i16], gain_applied: f32, simulated: bool) {
@@ -323,6 +331,52 @@ impl AudioSink {
         }
     }
 
+    /// Open a single duplex voice unit on the default macOS input and output.
+    /// Keep the returned capture alive for the lifetime of playback. A failed
+    /// setup must never silently substitute an unprocessed microphone.
+    pub fn open_voice_processed(
+        in_rate: u32,
+        ref_ring: Arc<RefEnergyRing>,
+        ref_pcm: Arc<RefPcmRing>,
+    ) -> Result<(crate::AudioCapture, Self), String> {
+        #[cfg(target_os = "macos")]
+        {
+            let state = Arc::new(SharedAudioState::new(in_rate, ref_ring, ref_pcm));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let (prod, render) = macos_renderer(&state, 48_000, 1);
+            let tag = Arc::clone(&state);
+            let capture = crate::AudioCapture::voice_processed(render, move || {
+                tag.speech_generation.load(Ordering::Acquire)
+            })?;
+            spawn_macos_feeder(rx, Arc::clone(&state), 48_000, prod, None)
+                .map_err(|e| format!("VoiceProcessingIO playback thread: {e}"))?;
+            Ok((
+                capture,
+                Self {
+                    backend_name: "CoreAudio VoiceProcessingIO (48000 Hz, AGC)".into(),
+                    state,
+                    tx,
+                },
+            ))
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (in_rate, ref_ring, ref_pcm);
+            Err("VoiceProcessingIO requires macOS".into())
+        }
+    }
+
+    /// Require speech at both capture and decision time, in the same generation.
+    /// A device callback is the only producer of nonzero generation tags.
+    pub fn voice_render_active(&self, captured: Option<u64>) -> bool {
+        captured.is_some_and(|generation| {
+            generation != 0
+                && self.is_playing()
+                && self.state.speech_generation.load(Ordering::Acquire) == generation
+                && self.current_gen() == generation
+        })
+    }
+
     pub fn input_sample_rate(&self) -> u32 {
         self.state.in_rate
     }
@@ -343,7 +397,7 @@ impl AudioSink {
             self.state.ledger.cancel(previous);
         }
         self.state.turn_samples_played.store(0, Ordering::Release);
-        self.state.playing.store(false, Ordering::Release);
+        self.state.clear_render_activity();
         self.set_gain(1.0);
         self.state
             .ledger
@@ -388,7 +442,7 @@ impl AudioSink {
     /// Hard interrupt: atomically invalidates in-flight audio, clears ring buffer, and returns new gen.
     pub fn stop(&self) -> u64 {
         let new_gen = self.state.gen_id.fetch_add(1, Ordering::AcqRel) + 1;
-        self.state.playing.store(false, Ordering::Release);
+        self.state.clear_render_activity();
         self.state.ledger.cancel(new_gen - 1);
         let _ = self.tx.send(AudioCmd::Clear);
         new_gen
@@ -678,15 +732,71 @@ fn spawn_macos_cpal(
     let channels = cfg.channels() as usize;
     let sample_fmt = cfg.sample_format();
 
+    let (prod, write_samples) = macos_renderer(&state, out_rate, channels);
+    let st_error = Arc::clone(&state);
+    let err_fn = move |_err| {
+        st_error.ledger.reference_drop();
+        st_error.clear_render_activity();
+    };
+
+    let stream = match sample_fmt {
+        cpal::SampleFormat::F32 => {
+            let mut f = write_samples;
+            device
+                .build_output_stream(cfg.into(), move |data: &mut [f32], _| f(data), err_fn, None)
+                .ok()?
+        }
+        cpal::SampleFormat::I16 => {
+            let mut f = write_samples;
+            // Zero-allocation real-time callback using pre-allocated scratch buffer.
+            let chunk_cap = 256 * channels.max(1);
+            let mut scratch = vec![0.0f32; chunk_cap];
+            device
+                .build_output_stream(
+                    cfg.into(),
+                    move |data: &mut [i16], _| {
+                        let step = scratch.len().max(channels.max(1));
+                        for out_chunk in data.chunks_mut(step) {
+                            let n = out_chunk.len();
+                            f(&mut scratch[..n]);
+                            for (dst, &src) in out_chunk.iter_mut().zip(&scratch[..n]) {
+                                *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
+                            }
+                        }
+                    },
+                    err_fn,
+                    None,
+                )
+                .ok()?
+        }
+        _ => return None,
+    };
+    stream.play().ok()?;
+
+    spawn_macos_feeder(rx, state, out_rate, prod, Some(stream)).ok()?;
+    Some(format!("CoreAudio ({dev_name} @ {out_rate}Hz FIR)"))
+}
+
+#[cfg(target_os = "macos")]
+type RenderProducer = rtrb::Producer<(RenderKey, f32)>;
+
+/// The exact same speaker mix, gain ramp, reference tap and device clock
+/// feed both CPAL and VoiceProcessingIO.
+#[cfg(target_os = "macos")]
+fn macos_renderer(
+    state: &Arc<SharedAudioState>,
+    out_rate: u32,
+    channels: usize,
+) -> (RenderProducer, impl FnMut(&mut [f32]) + Send + 'static) {
     let in_rate = state.in_rate;
     let ring_cap = (out_rate as usize).max(48_000) * 6;
-    let (mut prod, mut cons) = rtrb::RingBuffer::<(RenderKey, f32)>::new(ring_cap);
+    let (prod, mut cons) = rtrb::RingBuffer::<(RenderKey, f32)>::new(ring_cap);
     // Lock-free 16 kHz DAC-clock reference tap so NLMS AEC receives exact playback-timed far-end PCM.
     let (mut ref_tap_prod, ref_tap_cons) =
         rtrb::RingBuffer::<i16>::new((AEC_SAMPLE_RATE as usize) * 2);
     state.ref_pcm.attach_realtime_tap(ref_tap_cons);
 
-    let st_cb = Arc::clone(&state);
+    let st_cb = Arc::clone(state);
     let mut last_out_sample = 0.0f32;
     let mut cur_gain = 1.0f32;
     let mut ref_phase_acc: u64 = 0;
@@ -715,7 +825,7 @@ fn spawn_macos_cpal(
                     Ok((key, v)) if !st_cb.is_stale(key.generation) => {
                         any = true;
                         content_frames += 1;
-                        if key.id == speech_key.id {
+                        if key.id == speech_key.id && key.generation == speech_key.generation {
                             speech_frames += 1;
                         }
                         let frame = first + f as u64;
@@ -786,7 +896,18 @@ fn spawn_macos_cpal(
         st_cb
             .current_gain_bits
             .store(cur_gain.to_bits(), Ordering::Relaxed);
-        st_cb.playing.store(any, Ordering::Relaxed);
+        // A chime can share a generation with TTS. Mixed callbacks, chimes
+        // alone, and underrun decay must never arm the voice detector.
+        let speech_generation =
+            if speech_frames > 0 && speech_frames == content_frames && speech_key.id != 0 {
+                speech_key.generation
+            } else {
+                0
+            };
+        st_cb
+            .speech_generation
+            .store(speech_generation, Ordering::Release);
+        st_cb.playing.store(any, Ordering::Release);
         if any && frames > 0 {
             let rms = (sum_sq / frames as f64).sqrt() as f32;
             let rms_db = 20.0 * rms.max(1e-4).log10();
@@ -807,110 +928,174 @@ fn spawn_macos_cpal(
         }
     };
 
-    let st_error = Arc::clone(&state);
-    let err_fn = move |_err| {
-        st_error.ledger.reference_drop();
-        st_error.playing.store(false, Ordering::Release);
-    };
+    (prod, write_samples)
+}
 
-    let stream = match sample_fmt {
-        cpal::SampleFormat::F32 => {
-            let mut f = write_samples;
-            device
-                .build_output_stream(cfg.into(), move |data: &mut [f32], _| f(data), err_fn, None)
-                .ok()?
-        }
-        cpal::SampleFormat::I16 => {
-            let mut f = write_samples;
-            // Zero-allocation real-time callback using pre-allocated scratch buffer.
-            let chunk_cap = 256 * channels.max(1);
-            let mut scratch = vec![0.0f32; chunk_cap];
-            device
-                .build_output_stream(
-                    cfg.into(),
-                    move |data: &mut [i16], _| {
-                        let step = scratch.len().max(channels.max(1));
-                        for out_chunk in data.chunks_mut(step) {
-                            let n = out_chunk.len();
-                            f(&mut scratch[..n]);
-                            for (dst, &src) in out_chunk.iter_mut().zip(&scratch[..n]) {
-                                *dst = (src.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-                            }
-                        }
-                    },
-                    err_fn,
-                    None,
-                )
-                .ok()?
-        }
-        _ => return None,
-    };
-    stream.play().ok()?;
-
-    let st_feed = Arc::clone(&state);
-    std::thread::spawn(move || {
-        let _keep_alive = stream;
-        let mut resampler = PolyphaseSincResampler::new(in_rate, out_rate);
-        let mut conditioner = OutputConditioner::new(out_rate);
-        let mut scratch_f32 = Vec::with_capacity(16 * 4 * 256 + 256);
-        let mut resampled = Vec::with_capacity(out_rate as usize / 2);
-        let chunk_20ms = st_feed.chunk_20ms();
-        let mut active_gen = 0u64;
-        while let Ok(cmd) = rx.recv() {
-            match cmd {
-                AudioCmd::Shutdown => break,
-                AudioCmd::Clear => {
-                    resampler.reset();
-                    conditioner.reset();
-                }
-                AudioCmd::Push { key, pcm } => {
-                    let gen = key.generation;
-                    if st_feed.is_stale(gen) {
-                        continue;
-                    }
-                    if gen != active_gen {
+/// CPAL owns an output-only stream here. The duplex unit lives with AudioCapture.
+#[cfg(target_os = "macos")]
+fn spawn_macos_feeder(
+    rx: std::sync::mpsc::Receiver<AudioCmd>,
+    st_feed: Arc<SharedAudioState>,
+    out_rate: u32,
+    mut prod: RenderProducer,
+    stream: Option<cpal::Stream>,
+) -> std::io::Result<()> {
+    let in_rate = st_feed.in_rate;
+    std::thread::Builder::new()
+        .name("isr-playback".into())
+        .spawn(move || {
+            let _keep_alive = stream;
+            let mut resampler = PolyphaseSincResampler::new(in_rate, out_rate);
+            let mut conditioner = OutputConditioner::new(out_rate);
+            let mut scratch_f32 = Vec::with_capacity(16 * 4 * 256 + 256);
+            let mut resampled = Vec::with_capacity(out_rate as usize / 2);
+            let chunk_20ms = st_feed.chunk_20ms();
+            let mut active_gen = 0u64;
+            while let Ok(cmd) = rx.recv() {
+                match cmd {
+                    AudioCmd::Shutdown => break,
+                    AudioCmd::Clear => {
                         resampler.reset();
                         conditioner.reset();
-                        active_gen = gen;
                     }
-                    // Update waveform visualization ring from incoming TTS PCM
-                    // (far-end reference PCM is tapped lock-free at DAC playback clock in `write_samples`).
-                    if let Ok(mut wf) = st_feed.waveform.lock() {
-                        for chunk in pcm.chunks(chunk_20ms) {
-                            let mut mx = 0.0f32;
-                            for &s in chunk {
-                                mx = mx.max((f32::from(s) / 32768.0).abs());
-                            }
-                            if wf.len() >= WAVEFORM_BINS {
-                                wf.pop_front();
-                            }
-                            wf.push_back(mx.clamp(0.0, 1.0));
+                    AudioCmd::Push { key, pcm } => {
+                        let gen = key.generation;
+                        if st_feed.is_stale(gen) {
+                            continue;
                         }
-                    }
-                    resampler.resample_i16(&pcm, &mut scratch_f32, &mut resampled);
-                    conditioner.process_inplace(&mut resampled);
-                    for &sample in &resampled {
-                        while prod.push((key, sample)).is_err() {
+                        if gen != active_gen {
+                            resampler.reset();
+                            conditioner.reset();
+                            active_gen = gen;
+                        }
+                        // Update waveform visualization ring from incoming TTS PCM
+                        // (far-end reference PCM is tapped lock-free at DAC playback clock in `write_samples`).
+                        if let Ok(mut wf) = st_feed.waveform.lock() {
+                            for chunk in pcm.chunks(chunk_20ms) {
+                                let mut mx = 0.0f32;
+                                for &s in chunk {
+                                    mx = mx.max((f32::from(s) / 32768.0).abs());
+                                }
+                                if wf.len() >= WAVEFORM_BINS {
+                                    wf.pop_front();
+                                }
+                                wf.push_back(mx.clamp(0.0, 1.0));
+                            }
+                        }
+                        resampler.resample_i16(&pcm, &mut scratch_f32, &mut resampled);
+                        conditioner.process_inplace(&mut resampled);
+                        for &sample in &resampled {
+                            while prod.push((key, sample)).is_err() {
+                                if prod.is_abandoned() {
+                                    st_feed.clear_render_activity();
+                                    st_feed.ledger.reference_drop();
+                                    return;
+                                }
+                                if st_feed.is_stale(gen) {
+                                    break;
+                                }
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
                             if st_feed.is_stale(gen) {
                                 break;
                             }
-                            std::thread::sleep(Duration::from_millis(2));
-                        }
-                        if st_feed.is_stale(gen) {
-                            break;
                         }
                     }
                 }
             }
-        }
-    });
-
-    Some(format!("CoreAudio ({dev_name} @ {out_rate}Hz FIR)"))
+        })
+        .map(|_| ())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn only_matching_speech_at_both_capture_and_decision_can_interrupt() {
+        let state = Arc::new(SharedAudioState::new(
+            48_000,
+            Arc::new(RefEnergyRing::new()),
+            Arc::new(RefPcmRing::new()),
+        ));
+        let (mut prod, mut render) = macos_renderer(&state, 48_000, 1);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sink = AudioSink {
+            backend_name: "test".into(),
+            state,
+            tx,
+        };
+        let first = sink.begin_turn();
+        let speech = sink.state.ledger.active(first);
+        let chime = sink.state.ledger.chime(first);
+        let mut play = |keys: &[RenderKey]| {
+            for &key in keys {
+                assert!(prod.push((key, 0.25)).is_ok());
+            }
+            render(&mut [0.0; 2]);
+        };
+
+        assert!(!sink.voice_render_active(Some(first)));
+        play(&[speech, speech]);
+        assert!(sink.voice_render_active(Some(first)));
+        assert!(!sink.voice_render_active(None));
+        assert!(!sink.voice_render_active(Some(0)));
+        play(&[speech, chime]);
+        assert!(sink.is_playing());
+        assert!(!sink.voice_render_active(Some(first)));
+        play(&[chime, chime]);
+        assert!(sink.is_playing());
+        assert!(!sink.voice_render_active(Some(first)));
+        assert_eq!(sink.turn_samples_played(), 3);
+
+        play(&[speech, speech]);
+        assert!(sink.voice_render_active(Some(first)));
+        play(&[]); // Only the decay ramp remains.
+        assert!(!sink.voice_render_active(Some(first)));
+        let second = sink.begin_turn();
+        let next = sink.state.ledger.active(second);
+        play(&[speech, next, next]); // The previous turn's late sample is discarded.
+        assert!(sink.voice_render_active(Some(second)));
+        assert!(!sink.voice_render_active(Some(first)));
+        assert_eq!(sink.turn_samples_played(), 2);
+        sink.stop();
+        assert!(!sink.voice_render_active(Some(second)));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn shared_renderer_counts_stereo_frames_and_taps_the_actual_mix() {
+        let state = Arc::new(SharedAudioState::new(
+            24_000,
+            Arc::new(RefEnergyRing::new()),
+            Arc::new(RefPcmRing::new()),
+        ));
+        let (mut prod, mut render) = macos_renderer(&state, 48_000, 2);
+        let key = state
+            .ledger
+            .register(state.current_gen(), RenderSource::Direct, None);
+        for _ in 0..960 {
+            assert!(prod.push((key, 0.25)).is_ok());
+        }
+        let mut stereo = [0.0; 1920];
+        render(&mut stereo);
+        assert!(stereo.iter().all(|&sample| sample == 0.25));
+        assert_eq!(state.turn_samples_played.load(Ordering::Acquire), 480);
+        assert_eq!(state.ledger.latest().rendered_frames, 960);
+        assert_eq!(state.ref_ring.current_echo_rms(), 0.25);
+        let mut reference = Vec::new();
+        state.ref_pcm.pop_aligned(320, &mut reference);
+        assert_eq!(reference, [8192; 320]);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn voice_processing_never_substitutes_a_different_capture_backend() {
+        let ring = Arc::new(RefEnergyRing::new());
+        let pcm_ring = Arc::new(RefPcmRing::new());
+        assert!(AudioSink::open_voice_processed(48_000, ring, pcm_ring).is_err());
+    }
 
     #[test]
     fn gain_ramp_converges_smoothly() {
@@ -983,6 +1168,7 @@ mod tests {
         sink.push_pcm(gen, vec![1000i16; 480]);
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(sink.turn_samples_played(), 480);
+        assert!(!sink.voice_render_active(Some(gen)));
         assert_eq!(sink.turn_played_ms(), 20);
         let tel = sink.telemetry();
         assert!((tel.played_s - 0.020).abs() < 1e-4);

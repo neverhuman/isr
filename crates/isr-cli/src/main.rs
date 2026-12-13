@@ -5,6 +5,7 @@ mod bench;
 mod bench_duplex;
 mod bench_e2e;
 mod bench_interrupt;
+mod bench_voice;
 mod doctor;
 mod feed;
 mod interrupt_log;
@@ -51,6 +52,9 @@ fn usage() {
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
            isr bench-e2e      [OPTIONS]   Single-clock M0–M8 E2E S2S benchmark (--corpus DIR | --wav F)\n  \
            isr bench-interrupt --wav F    Deterministic open-speaker NLMS AEC + barge-in benchmark\n  \
+           isr bench-voice --live         Short audible XSR + Mac echo check, no audio saved\n  \
+           isr bench-voice --wav F        Replay an already echo-cancelled capture offline\n  \
+           isr bench-voice --license      Show the embedded Silero model notice\n  \
            isr inspect-interrupts [OPTS]  Forensic summary & frame timeline from interrupts.jsonl\n  \
            isr export-dataset [--out DIR] Export legacy turns.jsonl -> mlx_lm.lora SFT + DPO JSONL\n  \
            isr verify-pins    [--pins F]  Verify pins.toml against compiled JSR/XSR SHAs & bundles\n\n\
@@ -69,6 +73,7 @@ fn usage() {
            --teacher-model MODEL          Large reasoning model name for async QA\n  \
            --teacher-url URL              Optional custom base URL for teacher provider\n  \
            --barge-in MODE                ptt|off | auto | headphones | strict (default ptt: Space/Esc interrupts)\n  \
+           --apple-voice-processing       macOS default devices, auto uses Silero, strict adds the Jenny classifier\n  \
            --interrupt-log FILE           Append-only forensic interruption JSONL path\n  \
            --no-interrupt-wav             Disable 2 s mic/far/clean WAV dumps on hard interrupts\n  \
            --hangover-ms N                Endpointing silence hangover ms (default 320)\n  \
@@ -130,6 +135,11 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     }
     if let Some(b) = get_opt("--barge-in") {
         cfg.barge_in_mode = BargeInMode::parse(&b)?;
+    }
+    cfg.apple_voice_processing = has_flag("--apple-voice-processing");
+    cfg.validate_audio_route()?;
+    if cfg.apple_voice_processing {
+        cfg.dump_interrupt_wavs = false;
     }
     if let Some(il) = get_opt("--interrupt-log") {
         cfg.interrupt_log_path = Some(PathBuf::from(il));
@@ -306,6 +316,11 @@ async fn run() -> Result<(), String> {
             let export_dir = get_opt("--export-dir").map(PathBuf::from);
             bench::run_bench(cfg, &wav, out_wav.as_deref(), export_dir.as_deref()).await
         }
+        "bench-voice" if has_flag("--license") => {
+            println!("{}", isr_audio::second_speaker::SILERO_LICENSE);
+            Ok(())
+        }
+        "bench-voice" => bench_voice::run(&cfg, has_flag("--live")),
         "bench-duplex" => {
             let report = bench_duplex::run_bench_duplex()?;
             println!(
@@ -994,6 +1009,27 @@ fn run_persona_cmd(rest: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn apple_path_is_explicit_and_rejects_conflicting_devices() {
+        let base = parse_common_config(&[]).expect("default");
+        assert!(!base.apple_voice_processing);
+        assert_eq!(base.barge_in_mode, BargeInMode::PushToTalk);
+        for opt in ["--no-audio", "--wav=mic.wav", "--device=external"] {
+            assert!(parse_common_config(&["--apple-voice-processing".into(), opt.into()]).is_err());
+        }
+        let result = parse_common_config(&[
+            "--apple-voice-processing".into(),
+            "--barge-in=strict".into(),
+        ]);
+        if cfg!(target_os = "macos") {
+            let cfg = result.expect("Apple voice processing");
+            assert!(cfg.apple_voice_processing && !cfg.dump_interrupt_wavs);
+            assert_eq!(cfg.barge_in_mode, BargeInMode::Strict);
+        } else {
+            assert!(result.is_err());
+        }
+    }
 
     #[test]
     fn parse_speed_and_legacy_dur_scale_flags() {

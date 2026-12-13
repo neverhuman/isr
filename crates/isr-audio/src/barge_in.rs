@@ -14,6 +14,7 @@ use std::sync::Mutex;
 use isr_core::BargeInMode;
 
 use crate::measure_pcm_levels;
+use crate::second_speaker::{SecondSpeaker, SpeechScore, MIN_DBFS, MIN_POSTERIOR};
 
 const EARSHOT_FRAME: usize = 256;
 const PREROLL_MAX_SAMPLES: usize = 16_000 * 350 / 1000; // 350 ms @ 16 kHz
@@ -108,6 +109,8 @@ pub struct BargeInTelemetry {
     pub ref_rms: f32,
     pub eff_ref_rms: f32,
     pub required_rms: f32,
+    /// Present only for a fresh 32 ms voice-processed score.
+    pub voice_score: Option<SpeechScore>,
     pub vad_prob: f32,
     pub vad_thresh: f32,
     pub speech_active: bool,
@@ -140,6 +143,7 @@ impl VadClassifier for EarshotVad {
 pub struct BargeInDetector {
     mode: BargeInMode,
     vad: Box<dyn VadClassifier>,
+    voice: Option<Box<SecondSpeaker>>,
     vad_buf: [i16; EARSHOT_FRAME],
     vad_len: usize,
     last_vad_prob: f32,
@@ -178,6 +182,7 @@ impl BargeInDetector {
         Self {
             mode,
             vad,
+            voice: None,
             vad_buf: [0; EARSHOT_FRAME],
             vad_len: 0,
             last_vad_prob: 0.0,
@@ -192,6 +197,12 @@ impl BargeInDetector {
             duck_entry_mic_rms: 0.0,
             preroll: VecDeque::with_capacity(PREROLL_MAX_SAMPLES + 512),
         }
+    }
+
+    /// Allocate the scorer once, outside both audio callbacks.
+    pub fn enable_voice_processing(&mut self) {
+        self.voice = Some(Box::default());
+        self.reset_turn();
     }
 
     pub fn set_mode(&mut self, mode: BargeInMode) {
@@ -235,6 +246,9 @@ impl BargeInDetector {
     }
 
     pub fn reset_turn(&mut self) {
+        if let Some(voice) = &mut self.voice {
+            voice.reset();
+        }
         self.consec_speech_frames = 0;
         self.consec_silence_frames = 0;
         self.soft_ducking = false;
@@ -250,7 +264,8 @@ impl BargeInDetector {
         let mut pcm: Vec<i16> = self.preroll.drain(..).collect();
         // On open speakers, trim pre-roll to the clean recent onset tail so pre-duck TTS echo
         // is not replayed into JSR ASR.
-        if matches!(self.mode, BargeInMode::Auto | BargeInMode::Strict)
+        if self.voice.is_none()
+            && matches!(self.mode, BargeInMode::Auto | BargeInMode::Strict)
             && pcm.len() > OPEN_SPEAKER_PREROLL_SAMPLES
         {
             let keep_from = pcm.len() - OPEN_SPEAKER_PREROLL_SAMPLES;
@@ -289,6 +304,50 @@ impl BargeInDetector {
             }
             self.preroll.push_back(s);
         }
+    }
+
+    /// Feed an Apple-processed microphone packet. The generation must be
+    /// verified against live speech playback. No Earshot, second AEC or
+    /// duck-and-wait probe is applied to this already cancelled signal.
+    pub fn process_voice_packet(
+        &mut self,
+        pcm: &[i16],
+        ref_rms: f32,
+        generation: Option<u64>,
+    ) -> (BargeInSignal, BargeInTelemetry) {
+        let Some(voice) = self.voice.as_mut() else {
+            return (BargeInSignal::None, BargeInTelemetry::default());
+        };
+        let armed = matches!(self.mode, BargeInMode::Auto | BargeInMode::Strict);
+        let generation = generation.filter(|g| *g != 0 && armed);
+        if voice.generation() != generation {
+            self.preroll.clear();
+        }
+        let score = voice.observe(pcm, generation);
+        if generation.is_some() && pcm.len() == crate::PACKET_SAMPLES {
+            self.push_preroll(pcm);
+        }
+        let btel = BargeInTelemetry {
+            mic_rms: measure_pcm_levels(pcm).0,
+            ref_rms,
+            required_rms: 10.0_f32.powf(MIN_DBFS / 20.0),
+            voice_score: score,
+            vad_prob: score.map_or(0.0, |s| s.posterior),
+            vad_thresh: MIN_POSTERIOR,
+            speech_active: score.is_some_and(|s| s.posterior >= MIN_POSTERIOR),
+            consec_speech_frames: score.map_or(0, |s| s.consecutive_votes),
+            hard_interrupt_frames: 2,
+            preroll_samples: self.preroll.len(),
+            ..Default::default()
+        };
+        let signal = if score.is_some_and(|s| s.confirms(self.mode)) {
+            BargeInSignal::HardInterrupt {
+                preroll_pcm: self.trigger_hard_interrupt(),
+            }
+        } else {
+            BargeInSignal::None
+        };
+        (signal, btel)
     }
 
     /// Feed a 20 ms 16 kHz mic packet.
@@ -386,6 +445,7 @@ impl BargeInDetector {
             return (
                 BargeInSignal::None,
                 BargeInTelemetry {
+                    voice_score: None,
                     mic_rms,
                     ref_rms,
                     eff_ref_rms: eff_ref,
@@ -449,6 +509,7 @@ impl BargeInDetector {
                         return (
                             BargeInSignal::FalseAlarmResume,
                             BargeInTelemetry {
+                                voice_score: None,
                                 mic_rms,
                                 ref_rms,
                                 eff_ref_rms: eff_ref,
@@ -502,6 +563,7 @@ impl BargeInDetector {
         (
             signal,
             BargeInTelemetry {
+                voice_score: None,
                 mic_rms,
                 ref_rms,
                 eff_ref_rms: eff_ref,

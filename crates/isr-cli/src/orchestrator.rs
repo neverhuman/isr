@@ -102,6 +102,30 @@ pub struct VoiceOrchestrator {
     last_dropped_chunks: u64,
 }
 
+/// Shared by live ISR and the local voice benchmark. Only fresh Silero
+/// frames count as independent evidence. A score never grants command rights.
+pub(crate) fn processed_packet(
+    detector: &mut BargeInDetector,
+    gate: &mut isr_floor::DuplexGate,
+    frame: isr_floor::DuplexFrame,
+    pcm: &[i16],
+    ref_rms: f32,
+    generation: Option<u64>,
+) -> (
+    BargeInSignal,
+    isr_audio::BargeInTelemetry,
+    isr_floor::DuplexVerdict,
+) {
+    let generation = generation.filter(|_| frame.rendering && frame.reference_ok);
+    let (signal, telemetry) = detector.process_voice_packet(pcm, ref_rms, generation);
+    let verdict = gate.observe(isr_floor::DuplexFrame {
+        independent: telemetry.speech_active,
+        directed: matches!(signal, BargeInSignal::HardInterrupt { .. }),
+        ..frame
+    });
+    (signal, telemetry, verdict)
+}
+
 fn delivery(sink: &AudioSink, generation: u64) -> (u64, DeliveryEvidenceGrade) {
     let span = sink.render_snapshot();
     if span.generation == generation {
@@ -150,17 +174,9 @@ impl VoiceOrchestrator {
     }
 
     fn build_inner(cfg: IsrConfig, start_external_io: bool) -> Result<(Self, AppState), String> {
+        cfg.validate_audio_route()?;
         let ref_ring = Arc::new(RefEnergyRing::new());
         let ref_pcm = Arc::new(RefPcmRing::new());
-        let capture = AudioCapture::open(
-            cfg.wav_input.as_deref(),
-            cfg.mic_device.as_deref(),
-            cfg.no_audio,
-            true,
-        )?;
-        let barge_in =
-            BargeInDetector::new(cfg.barge_in_mode, cfg.soft_duck_ms, cfg.hard_interrupt_ms);
-
         let mut active_jsr_version: Option<String> = None;
         let mut asr = match &cfg.jsr_model_dir {
             Some(dir) => match AsrModelDir::resolve(dir).and_then(|md| {
@@ -219,12 +235,27 @@ impl VoiceOrchestrator {
         let xsr_vocoder_tag = xsr_engine
             .as_ref()
             .and_then(|e| crate::doctor::detect_xsr_vocoder_tag(&e.model.arch));
-        let sink = Arc::new(AudioSink::open_with_rate(
-            cfg.no_audio,
-            tts_sr,
-            Arc::clone(&ref_ring),
-            Arc::clone(&ref_pcm),
-        ));
+        let mut barge_in =
+            BargeInDetector::new(cfg.barge_in_mode, cfg.soft_duck_ms, cfg.hard_interrupt_ms);
+        let (capture, sink) = if cfg.apple_voice_processing {
+            barge_in.enable_voice_processing();
+            AudioSink::open_voice_processed(tts_sr, Arc::clone(&ref_ring), Arc::clone(&ref_pcm))?
+        } else {
+            let capture = AudioCapture::open(
+                cfg.wav_input.as_deref(),
+                cfg.mic_device.as_deref(),
+                cfg.no_audio,
+                true,
+            )?;
+            let sink = AudioSink::open_with_rate(
+                cfg.no_audio,
+                tts_sr,
+                Arc::clone(&ref_ring),
+                Arc::clone(&ref_pcm),
+            );
+            (capture, sink)
+        };
+        let sink = Arc::new(sink);
         let tts = xsr_engine.map(|eng| TtsWorker::spawn_with_engine(eng, Arc::clone(&sink)));
 
         let schedule = ChunkSchedule::parse(&cfg.chunk_schedule)
@@ -270,6 +301,7 @@ impl VoiceOrchestrator {
         app.sleep_gate_enabled = sleep_gate.is_enabled();
         app.wake_word = cfg.wake_word.clone();
         app.chimes_enabled = cfg.chimes_enabled;
+        app.apple_voice_processing = cfg.apple_voice_processing;
         app.tts_speed = cfg.tts_speed;
         if let Some(ver) = active_jsr_version {
             app.jsr_version = ver;
@@ -289,7 +321,7 @@ impl VoiceOrchestrator {
             .interrupt_log_path
             .clone()
             .unwrap_or_else(|| cfg.data_dir.join("logs/interrupts.jsonl"));
-        let wav_dir = if cfg.dump_interrupt_wavs && !cfg.no_audio {
+        let wav_dir = if cfg.dump_interrupt_wavs && !cfg.no_audio && !cfg.apple_voice_processing {
             Some(cfg.data_dir.join("logs/wavs"))
         } else {
             None
@@ -478,9 +510,17 @@ impl VoiceOrchestrator {
         Ok((orch, app))
     }
 
+    fn set_capture_mute(&mut self, muted: bool) {
+        if self.cfg.apple_voice_processing && muted != self.capture.is_muted() {
+            self.barge_in.reset_turn();
+            self.duplex = Default::default();
+        }
+        self.capture.set_muted(muted);
+    }
+
     pub fn toggle_mute(&mut self, app: &mut AppState) {
         let next = !self.capture.is_muted();
-        self.capture.set_muted(next);
+        self.set_capture_mute(next);
         app.muted = next;
         app.state = if next {
             TurnState::Muted
@@ -1038,6 +1078,10 @@ impl VoiceOrchestrator {
         if cur_drops > self.last_dropped_chunks {
             let delta = cur_drops - self.last_dropped_chunks;
             self.last_dropped_chunks = cur_drops;
+            if self.cfg.apple_voice_processing {
+                self.barge_in.reset_turn();
+                self.duplex = Default::default();
+            }
             if let Some(rt) = &self.runtime {
                 let sample = self.capture.sample_cursor();
                 let _ = rt.tape().append(
@@ -1073,10 +1117,7 @@ impl VoiceOrchestrator {
                         .map(|a| a.tts_synth_done)
                         .unwrap_or(true);
                     let turn_active = self.active.is_some();
-                    // Playback is independent of inference, including direct replies and chimes.
-                    let barge_in_armed = sink_playing && self.sink.turn_samples_played() > 0;
-
-                    // Run pure-Rust NLMS AEC against playback-clock far-end PCM when on speakers.
+                    // Always drain the diagnostic tap, even when the device owns AEC.
                     let open_speaker_mode = matches!(
                         self.barge_in.mode(),
                         BargeInMode::Auto | BargeInMode::Strict
@@ -1084,9 +1125,36 @@ impl VoiceOrchestrator {
                     let ref_pop = self
                         .ref_pcm
                         .pop_aligned_with_stats(pkt.pcm.len(), &mut self.far_end_buf);
-                    let (clean_pcm, aec_stats): (Vec<i16>, AecStats) =
-                        self.aec
-                            .process_block(&pkt.pcm, &self.far_end_buf, open_speaker_mode);
+                    let processed = self.cfg.apple_voice_processing && open_speaker_mode;
+                    let reference_ok = ref_pop.zero_padded == 0
+                        && ref_pop.dropped_overflow == 0
+                        && !self.sink.render_snapshot().reference_lost;
+                    let barge_in_armed = if self.cfg.apple_voice_processing {
+                        !self.capture.is_muted()
+                            && reference_ok
+                            && self.capture.dropped_chunks() == self.last_dropped_chunks
+                            && self.sink.voice_render_active(pkt.voice_render)
+                    } else {
+                        sink_playing && self.sink.turn_samples_played() > 0
+                    };
+                    let (clean_pcm, aec_stats) = if self.cfg.apple_voice_processing {
+                        // VoiceProcessingIO returns the processed signal. A second
+                        // adaptive filter would distort the calibrated features.
+                        (
+                            std::borrow::Cow::Borrowed(pkt.pcm.as_slice()),
+                            AecStats {
+                                mic_rms: pkt.rms,
+                                clean_rms: pkt.rms,
+                                far_rms: isr_audio::measure_pcm_levels(&self.far_end_buf).0,
+                                ..Default::default()
+                            },
+                        )
+                    } else {
+                        let (pcm, stats) =
+                            self.aec
+                                .process_block(&pkt.pcm, &self.far_end_buf, open_speaker_mode);
+                        (std::borrow::Cow::Owned(pcm), stats)
+                    };
                     app.aec_stats = aec_stats;
 
                     // Only discount `eff_ref_rms` by AEC ERLE once delay is genuinely locked & converged.
@@ -1103,14 +1171,6 @@ impl VoiceOrchestrator {
                     let live_ref_rms = self.ref_ring.current_echo_rms();
                     let eff_ref_rms = raw_ref_rms * erle_scale;
                     let eff_live_ref_rms = live_ref_rms * erle_scale;
-                    let (sig, btel) = self.barge_in.process_packet_with_context(
-                        &clean_pcm,
-                        pkt.rms,
-                        eff_ref_rms,
-                        eff_live_ref_rms,
-                        aec_stats.echo_gain_est,
-                        barge_in_armed,
-                    );
                     // On open speakers (including PushToTalk / manual-interrupt mode), guard 260 ms
                     // of post-playback room reverb tail so dying speaker echo doesn't trigger a ghost turn.
                     let speaker_echo_guard = self.barge_in.mode() != BargeInMode::Headphones;
@@ -1119,18 +1179,39 @@ impl VoiceOrchestrator {
                             .last_playback_active_at
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
 
-                    let duplex = self.duplex.observe(isr_floor::DuplexFrame {
+                    let frame = isr_floor::DuplexFrame {
                         sample: pkt.sample_offset,
                         rendering: sink_playing,
                         tail: in_echo_tail,
-                        reference_ok: ref_pop.zero_padded == 0
-                            && ref_pop.dropped_overflow == 0
-                            && !self.sink.render_snapshot().reference_lost,
-                        independent: btel.speech_active
-                            && (!open_speaker_mode || aec_stats.double_talk),
-                        directed: btel.consec_speech_frames >= 3,
-                        backchannel: false,
-                    });
+                        reference_ok,
+                        ..Default::default()
+                    };
+                    let (sig, btel, duplex) = if processed {
+                        processed_packet(
+                            &mut self.barge_in,
+                            &mut self.duplex,
+                            frame,
+                            &clean_pcm,
+                            raw_ref_rms,
+                            pkt.voice_render.filter(|_| barge_in_armed),
+                        )
+                    } else {
+                        let (sig, btel) = self.barge_in.process_packet_with_context(
+                            &clean_pcm,
+                            pkt.rms,
+                            eff_ref_rms,
+                            eff_live_ref_rms,
+                            aec_stats.echo_gain_est,
+                            barge_in_armed,
+                        );
+                        let duplex = self.duplex.observe(isr_floor::DuplexFrame {
+                            independent: btel.speech_active
+                                && (!open_speaker_mode || aec_stats.double_talk),
+                            directed: btel.consec_speech_frames >= 3,
+                            ..frame
+                        });
+                        (sig, btel, duplex)
+                    };
                     app.barge_telemetry = btel;
 
                     let played_samples = self.sink.turn_samples_played();
@@ -1204,7 +1285,13 @@ impl VoiceOrchestrator {
                                 app.state = TurnState::Speaking;
                             }
                         }
-                        BargeInSignal::HardInterrupt { preroll_pcm } if duplex.can_interrupt => {
+                        BargeInSignal::HardInterrupt { preroll_pcm }
+                            if duplex.can_interrupt
+                                && (!self.cfg.apple_voice_processing
+                                    || (self.capture.dropped_chunks()
+                                        == self.last_dropped_chunks
+                                        && self.sink.voice_render_active(pkt.voice_render))) =>
+                        {
                             self.execute_hard_interrupt(
                                 preroll_pcm,
                                 InterruptEventKind::HardInterruptVad,
@@ -1213,6 +1300,7 @@ impl VoiceOrchestrator {
                             );
                             continue;
                         }
+                        BargeInSignal::HardInterrupt { .. } if processed => {}
                         BargeInSignal::HardInterrupt { .. } => {
                             self.sink.set_gain(1.0);
                             app.state = TurnState::Speaking;
@@ -1602,7 +1690,7 @@ impl VoiceOrchestrator {
                     app.show_inspector = layout != "zen";
                 }
                 LiveVoiceCommand::MuteSync { muted } => {
-                    self.capture.set_muted(muted);
+                    self.set_capture_mute(muted);
                     app.muted = muted;
                 }
                 LiveVoiceCommand::BargeInSync { enabled } => {
@@ -2803,7 +2891,20 @@ impl VoiceOrchestrator {
 
         // Reset ASR and immediately replay preserved pre-roll PCM so zero interrupting words are lost!
         self.sleep_gate.force_wake();
-        self.play_chime(ChimeKind::Interrupt);
+        if self.cfg.apple_voice_processing
+            && event_kind == InterruptEventKind::HardInterruptVad
+            && matches!(
+                self.barge_in.mode(),
+                BargeInMode::Auto | BargeInMode::Strict
+            )
+        {
+            // The processed mic has already confirmed a speaker mid-word.
+            // A chime and the normal 260 ms tail hold would punch a hole
+            // between the buffered onset and the continuing ASR stream.
+            self.last_playback_active_at = None;
+        } else {
+            self.play_chime(ChimeKind::Interrupt);
+        }
         app.state = TurnState::Interrupted;
         if let Some(asr) = self.asr.as_mut() {
             asr.reset_active();
@@ -2950,6 +3051,38 @@ pub fn match_wake_word(utterance: &str, wake_word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn confirmed_voice_handoff_skips_the_tail_but_manual_stop_keeps_it() {
+        let dir = tempfile::tempdir().expect("temp data");
+        let (mut orch, mut app) =
+            VoiceOrchestrator::build_headless_for_test(dir.path().into()).expect("headless");
+        // The sink stays silent. Exercise the actual cancellation and handoff
+        // after the acoustic gate has accepted the speaker.
+        orch.cfg.apple_voice_processing = true;
+        orch.barge_in.enable_voice_processing();
+        orch.barge_in.set_mode(BargeInMode::Strict);
+        let old_gen = orch.sink.begin_turn();
+        orch.last_playback_active_at = Some(Instant::now());
+        orch.execute_hard_interrupt(
+            vec![0; 320],
+            InterruptEventKind::HardInterruptVad,
+            None,
+            &mut app,
+        );
+        assert_ne!(old_gen, orch.sink.current_gen());
+        assert!(orch.last_playback_active_at.is_none());
+        assert_eq!(app.state, TurnState::Listening);
+
+        orch.last_playback_active_at = Some(Instant::now());
+        orch.execute_hard_interrupt(
+            vec![],
+            InterruptEventKind::HardInterruptManual,
+            None,
+            &mut app,
+        );
+        assert!(orch.last_playback_active_at.is_some());
+    }
 
     #[test]
     fn wake_word_matches_and_strips_prefix() {

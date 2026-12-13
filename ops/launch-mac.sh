@@ -12,6 +12,7 @@
 #   ./ops/launch-mac.sh --speed 1.25    # pass TUI flags directly (defaults to preset 4b)
 #   ./ops/launch-mac.sh 2b              # Qwen3.5-2B-4bit
 #   ./ops/launch-mac.sh 1b              # LFM2.5-1.2B-Instruct-4bit
+#   ./ops/launch-mac.sh 4b --apple-voice-processing --barge-in strict
 #   ./ops/launch-mac.sh 4b -- --speed 1.50 --speaker 12 --barge-in auto
 #   ISR_SPEED=1.35 ./ops/launch-mac.sh
 set -euo pipefail
@@ -132,7 +133,7 @@ NEEDS_BUILD=0
 if [ "${FORCE_REBUILD}" -eq 1 ] || [ ! -x "${ISR_BIN}" ]; then
   NEEDS_BUILD=1
 elif [ "${REPO_ROOT}/Cargo.lock" -nt "${ISR_BIN}" ] \
-  || [ -n "$(find "${REPO_ROOT}/crates" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -newer "${ISR_BIN}" -print -quit 2>/dev/null)" ]; then
+  || [ -n "$(find "${REPO_ROOT}/crates" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -path '*/second_speaker/model/model.json' -o -name 'vad.f32le' \) -newer "${ISR_BIN}" -print -quit 2>/dev/null)" ]; then
   NEEDS_BUILD=1
 fi
 

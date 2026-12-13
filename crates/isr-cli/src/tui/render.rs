@@ -1,7 +1,7 @@
 //! Pure-Rust JARVIS-grade `ratatui` renderer with high-res Unicode Braille Arc Core orb,
 //! dual-channel phosphor oscilloscope, low-power HUD, and Zen vs Studio layouts.
 
-use isr_core::{TurnState, JSR_PIN_REV, MAX_TTS_SPEED, MIN_TTS_SPEED, XSR_PIN_REV};
+use isr_core::{BargeInMode, TurnState, JSR_PIN_REV, MAX_TTS_SPEED, MIN_TTS_SPEED, XSR_PIN_REV};
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -11,6 +11,14 @@ use ratatui::Frame;
 use crate::tui::app::{AppState, InspectorTab};
 use crate::tui::canvas::{render_braille_scope, render_jarvis_orb};
 use crate::tui::theme::Palette;
+
+fn apple_audio_label(mode: BargeInMode) -> &'static str {
+    match mode {
+        BargeInMode::Auto => "Apple AEC + Silero",
+        BargeInMode::Strict => "Apple AEC + Silero + Jenny ML",
+        BargeInMode::Headphones | BargeInMode::PushToTalk => "Apple AEC",
+    }
+}
 
 pub fn draw(f: &mut Frame<'_>, app: &AppState) {
     let p = app.active_palette();
@@ -352,7 +360,9 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
     f.render_widget(Paragraph::new(scope_lines).block(scope_block), sections[1]);
 
     // 3. Compact Power / AEC / Dataset summary
-    let aec_str = if app.aec_stats.active {
+    let aec_str = if app.apple_voice_processing {
+        apple_audio_label(app.barge_in_mode).to_owned()
+    } else if app.aec_stats.active {
         format!(
             "NLMS AEC {:.1} dB (@{:.0} ms{})",
             app.aec_stats.erle_db,
@@ -474,7 +484,12 @@ fn render_conversation(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
             ),
         ]));
         lines.push(Line::from(Span::styled(
-            "  Interrupt mid-sentence anytime: NLMS AEC + 2-stage barge-in ducks smoothly and preserves every word.",
+            match (app.apple_voice_processing, app.barge_in_mode) {
+                (_, BargeInMode::PushToTalk) => "  Press Space or Esc to interrupt playback.",
+                (true, BargeInMode::Strict) => "  Apple echo cancellation is on. Silero and the Jenny classifier must agree to interrupt.",
+                (true, BargeInMode::Auto) => "  Apple echo cancellation is on. Two fresh speech scores can interrupt playback.",
+                _ => "  Speak during playback to duck the assistant and interrupt.",
+            },
             Style::default().fg(p.dim),
         )));
     }
@@ -1167,7 +1182,9 @@ fn render_inspector_core(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palet
     } else {
         p.dim
     };
-    let aec_tag = if app.aec_stats.active {
+    let aec_tag = if app.apple_voice_processing {
+        apple_audio_label(app.barge_in_mode).to_owned()
+    } else if app.aec_stats.active {
         format!(
             "AEC {:.1}dB @{:.0}ms{}",
             app.aec_stats.erle_db,

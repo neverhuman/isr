@@ -56,6 +56,19 @@ cargo run -p isr-cli -- do "what is 17 * 24"
 ./ops/launch-studio.sh
 ```
 
+### Second-speaker detection on Mac
+
+For XSR Jenny on open speakers, try the opt-in [Apple voice processing path](docs/second-speaker.md).
+
+```bash
+./ops/launch-mac.sh 4b --apple-voice-processing --barge-in strict
+```
+
+Strict mode requires agreement between Silero and the Jenny classifier. Choose
+`--barge-in auto` to favor hearing more interruptions. The default remains manual
+push-to-interrupt. Run `isr bench-voice --live` for a short audible check with
+local measurements only.
+
 ### Interactive TUI v2 Controls
 - **Speak naturally**: Tier-0 Reflex handles instant commands in `< 1 ms`; Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels.
 - **`/` or `Ctrl+P`**: Open the fuzzy **Command Palette** (Light/Dark/Auto, all 8 presets, Undo/Redo, Focus, Brief Me, Private/Read-Only lock).

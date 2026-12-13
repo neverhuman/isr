@@ -226,6 +226,9 @@ pub struct IsrConfig {
     pub asr_threads: usize,
     pub hangover_ms: u32,
     pub barge_in_mode: BargeInMode,
+    /// Use a duplex macOS VoiceProcessingIO unit for the default audio route.
+    #[serde(default)]
+    pub apple_voice_processing: bool,
     pub soft_duck_ms: u32,
     pub hard_interrupt_ms: u32,
     pub sleep_gate_enabled: bool,
@@ -287,6 +290,7 @@ impl Default for IsrConfig {
             asr_threads: 1,
             hangover_ms: 320,
             barge_in_mode: BargeInMode::PushToTalk,
+            apple_voice_processing: false,
             soft_duck_ms: 60,
             hard_interrupt_ms: 120,
             sleep_gate_enabled: true,
@@ -343,6 +347,20 @@ impl Default for IsrConfig {
 }
 
 impl IsrConfig {
+    /// A duplex voice unit always opens both default devices. Reject
+    /// conflicting requests before initializing either side of the graph.
+    pub fn validate_audio_route(&self) -> Result<(), String> {
+        if self.apple_voice_processing {
+            if self.no_audio || self.wav_input.is_some() || self.mic_device.is_some() {
+                return Err("--apple-voice-processing needs live default devices and conflicts with --device, --wav and --no-audio".into());
+            }
+            if !cfg!(target_os = "macos") {
+                return Err("--apple-voice-processing requires macOS".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Inverse internal duration scale (`1.0 / tts_speed`) for legacy diagnostics.
     #[inline]
     pub fn dur_scale(&self) -> f32 {
