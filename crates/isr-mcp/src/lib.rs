@@ -505,6 +505,11 @@ pub async fn serve_http_with_auth(
     let listener = TcpListener::bind(bind_addr)
         .await
         .map_err(|e| format!("bind MCP HTTP {bind_addr}: {e}"))?;
+    // Opt in only on a dedicated loopback listener and with a distinct owner credential.
+    let editor_token = std::env::var("ISR_EDITOR_TOKEN").ok().filter(|secret| {
+        listener.local_addr().is_ok_and(|a| a.ip().is_loopback())
+            && valid_editor_token(secret, bearer_token.as_deref())
+    });
     let server = McpServer::new(rt.clone(), "mcp:http");
     loop {
         let (stream, _) = listener
@@ -514,8 +519,9 @@ pub async fn serve_http_with_auth(
         let srv = server.clone();
         let rt_clone = rt.clone();
         let tok = bearer_token.clone();
+        let owner = editor_token.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref()).await;
+            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref(), owner.as_deref()).await;
         });
     }
 }
@@ -561,11 +567,26 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
+fn valid_editor_token(secret: &str, mcp: Option<&str>) -> bool {
+    (32..=256).contains(&secret.len())
+        && secret.bytes().all(|b| b.is_ascii_graphic())
+        && Some(secret) != mcp
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct EditorCommand {
+    revision: String,
+    text: String,
+}
+
+// The owner channel is never registered as an MCP tool or exposed via CORS.
 async fn handle_http_conn(
     stream: TcpStream,
     server: McpServer,
     rt: RuntimeHandle,
     expected_token: Option<&str>,
+    owner_token: Option<&str>,
 ) -> Result<(), String> {
     let mut reader = AsyncBufReader::new(stream);
     let mut request_line = String::new();
@@ -581,7 +602,9 @@ async fn handle_http_conn(
     let method = parts.first().copied().unwrap_or("");
     let path = parts.get(1).copied().unwrap_or("/");
 
-    let mut content_length = 0usize;
+    let mut length = None;
+    let mut content_type = None;
+    let mut malformed = false;
     let mut origin_hdr: Option<String> = None;
     let mut host_hdr: Option<String> = None;
     let mut auth_hdr: Option<String> = None;
@@ -597,17 +620,76 @@ async fn handle_http_conn(
         if let Some((k, v)) = hdr.split_once(':') {
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
-                content_length = val.parse().unwrap_or(0);
+                malformed |= length.is_some();
+                length = val.parse::<usize>().ok();
+                malformed |= length.is_none();
+            } else if k.eq_ignore_ascii_case("transfer-encoding") {
+                malformed = true;
+            } else if k.eq_ignore_ascii_case("content-type") {
+                malformed |= content_type.replace(val.to_owned()).is_some();
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_hdr = Some(val.to_owned());
             } else if k.eq_ignore_ascii_case("host") {
-                host_hdr = Some(val.to_owned());
+                malformed |= host_hdr.replace(val.to_owned()).is_some();
             } else if k.eq_ignore_ascii_case("authorization") {
-                auth_hdr = Some(val.to_owned());
+                malformed |= auth_hdr.replace(val.to_owned()).is_some();
             }
         }
     }
 
+    let content_length = length.unwrap_or_default();
+    if path == "/owner/editor" {
+        let stream = reader.get_mut();
+        let Some(secret) = owner_token else {
+            return write_json_response(stream, 404, r#"{"error":"disabled"}"#, None).await;
+        };
+        let local = stream.local_addr().map_err(|e| e.to_string())?;
+        if !local.ip().is_loopback()
+            || !stream.peer_addr().is_ok_and(|a| a.ip().is_loopback())
+            || origin_hdr.is_some()
+            || host_hdr != Some(local.to_string())
+        {
+            return write_json_response(stream, 403, r#"{"error":"forbidden"}"#, None).await;
+        }
+        let token = auth_hdr
+            .as_deref()
+            .and_then(|h| h.strip_prefix("Bearer "))
+            .unwrap_or("");
+        if !constant_time_eq(token.as_bytes(), secret.as_bytes()) {
+            return write_json_response(stream, 401, r#"{"error":"unauthorized"}"#, None).await;
+        }
+        let invalid = r#"{"error":"invalid_request"}"#;
+        if malformed || content_length > 20 * 1024 {
+            return write_json_response(stream, 400, invalid, None).await;
+        }
+        let result = match method {
+            "GET" if content_length == 0 => rt.editor_request(None, None),
+            "POST" if content_type.as_deref() == Some("application/json") => {
+                let mut body = vec![0; content_length];
+                reader
+                    .read_exact(&mut body)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let Ok(cmd) = serde_json::from_slice::<EditorCommand>(&body) else {
+                    return write_json_response(reader.get_mut(), 400, invalid, None).await;
+                };
+                rt.editor_request(Some(&cmd.revision), Some(&cmd.text))
+            }
+            _ => return write_json_response(stream, 400, invalid, None).await,
+        };
+        return match result {
+            Ok(view) => write_json_response(reader.get_mut(), 200, &view.to_string(), None).await,
+            Err(_) => {
+                write_json_response(
+                    reader.get_mut(),
+                    409,
+                    r#"{"error":"editor_conflict"}"#,
+                    None,
+                )
+                .await
+            }
+        };
+    }
     let mut body = vec![0u8; content_length.min(4 * 1024 * 1024)];
     if !body.is_empty() {
         reader
@@ -719,6 +801,8 @@ async fn write_json_response(
 ) -> Result<(), String> {
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        409 => "Conflict",
         401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
@@ -728,7 +812,7 @@ async fn write_json_response(
         .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
         .unwrap_or_default();
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\n{allow_orig}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nCache-Control: no-store\r\n{allow_orig}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -810,6 +894,78 @@ mod tests {
     use super::*;
     use isr_config::LayeredConfig;
     use isr_core::PersonaConfig;
+
+    #[tokio::test]
+    async fn editor_requires_distinct_loopback_owner_and_exact_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.path().display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).unwrap();
+        let server = McpServer::new(rt.clone(), "mcp:http");
+        let mcp = "a".repeat(32);
+        let owner = "b".repeat(32);
+        assert!(!valid_editor_token(&mcp, Some(&mcp)));
+        assert!(!valid_editor_token("short", None));
+        assert!(valid_editor_token(&owner, Some(&mcp)));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/owner/editor", listener.local_addr().unwrap());
+        let secret = owner.clone();
+        let regular = mcp.clone();
+        let task = tokio::spawn(async move {
+            for i in 0..7 {
+                let (stream, _) = listener.accept().await.unwrap();
+                handle_http_conn(
+                    stream,
+                    server.clone(),
+                    rt.clone(),
+                    Some(&regular),
+                    (i > 0).then_some(secret.as_str()),
+                )
+                .await
+                .unwrap();
+            }
+        });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let get = || client.get(&url).bearer_auth(&owner);
+        assert_eq!(get().send().await.unwrap().status(), 404);
+        assert_eq!(
+            client
+                .get(&url)
+                .bearer_auth(mcp)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            401
+        );
+        assert_eq!(
+            get()
+                .header("Origin", "http://localhost")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            403
+        );
+        let response = get().send().await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let view = response.json::<Value>().await.unwrap();
+        assert!(view["document"].is_null());
+        let start = || {
+            client
+                .post(&url)
+                .bearer_auth(&owner)
+                .json(&json!({"revision":view["revision"], "text":"edit mission"}))
+        };
+        let draft = start().send().await.unwrap().json::<Value>().await.unwrap();
+        assert_eq!(draft["document"], "mission.md");
+        assert_eq!(start().send().await.unwrap().status(), 409);
+        assert_eq!(
+            get().send().await.unwrap().json::<Value>().await.unwrap()["revision"],
+            draft["revision"]
+        );
+        task.await.unwrap();
+    }
 
     #[test]
     fn loopback_origin_and_host_validation_blocks_external_origins() {

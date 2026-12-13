@@ -1,3 +1,5 @@
+import { proxyEditor } from "./editor.js";
+import { editorPanel, mountEditor } from "./panels.js";
 import http from "node:http";
 import { fileURLToPath } from "node:url";
 
@@ -11,13 +13,13 @@ export interface StudioOptions {
  * Connects live to `isrd` / `isr tui` via Streamable HTTP (`POST /mcp`) + SSE (`GET /events`).
  */
 export function renderStudioHtml(isrdUrl: string): string {
-  const safeUrl = isrdUrl.replace(/[<>"'&]/g, "");
+  const safeUrl = /^(?:https?):\/\/[a-zA-Z0-9.:[\]-]+$/.test(isrdUrl) ? isrdUrl : "http://127.0.0.1:18910";
   return `<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>ISR Studio v1.0 — J.A.R.V.I.S. Main Hub</title>
+  <title>ISR Studio v2.0 — J.A.R.V.I.S. Main Hub</title>
   <style>
     :root {
       --isr-bg: #0b0f17;
@@ -34,6 +36,12 @@ export function renderStudioHtml(isrdUrl: string): string {
       --isr-danger: #f87171;
       --isr-ind-private: #f59e0b;
     }
+    #editor { grid-column: 1 / -1; min-width: 0; }
+    #actions { border: 1px solid var(--isr-border); min-width: 0; }
+    #editor pre { white-space: pre-wrap; overflow-wrap: anywhere; }
+    #editor button { margin: 0.2rem 0; }
+    #additions { color: var(--isr-ok); }
+    .compare { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(21rem, 100%), 1fr)); gap: 1rem; }
     * { box-sizing: border-box; }
     body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--isr-bg); color: var(--isr-fg); line-height: 1.5; transition: background 150ms ease, color 150ms ease; }
     header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 0.75rem; padding: 1rem 1.5rem; border-bottom: 1px solid var(--isr-border); background: var(--isr-panel); }
@@ -75,7 +83,7 @@ export function renderStudioHtml(isrdUrl: string): string {
 <body>
   <header role="banner">
     <div>
-      <h1>ISR Studio v1.0 — Heard · Known · Said</h1>
+      <h1>ISR Studio v2.0 — Heard · Known · Said</h1>
       <div class="meta">Daemon: <code id="isrd-url">${safeUrl}</code> · <span id="theme-contrast">OKLCH WCAG</span></div>
     </div>
     <div class="kpis" role="status" aria-live="polite">
@@ -90,6 +98,7 @@ export function renderStudioHtml(isrdUrl: string): string {
     </div>
   </header>
   <main role="main">
+    ${editorPanel}
     <section aria-labelledby="turns-heading">
       <h2 id="turns-heading">6-Lane Causal Turn Timeline (Click a turn to inspect / calibrate)</h2>
       <div id="turns-list" role="region" aria-live="polite">Connecting to isrd...</div>
@@ -139,7 +148,6 @@ export function renderStudioHtml(isrdUrl: string): string {
           <input id="say-input" type="text" aria-label="Text to speak or path=value state update" placeholder="Try: light mode | /do undo that | fleet/gpu/temp=74 | Hello Jarvis" />
           <div>
             <button type="submit" id="btn-say">Dispatch</button>
-            <button type="button" id="btn-state-demo">Push Demo State (xbabe2)</button>
           </div>
         </form>
         <div class="meta" id="console-status"></div>
@@ -156,6 +164,7 @@ export function renderStudioHtml(isrdUrl: string): string {
     </div>
   </main>
   <script type="module">
+    (${mountEditor.toString()})();
     const ISRD = ${JSON.stringify(safeUrl)};
     async function callIsr(name, args = {}) {
       const r = await fetch(ISRD + "/mcp", {
@@ -457,13 +466,6 @@ export function renderStudioHtml(isrdUrl: string): string {
       inp.value = "";
       await refresh();
     });
-    document.getElementById("btn-state-demo").addEventListener("click", async () => {
-      await callIsr("isr_state_put", {
-        path: "fleet/xbabe2/run",
-        value: { run_id: "R7", completed: 512, total: 600, phase: "running" }
-      });
-      await refresh();
-    });
     document.querySelectorAll("[data-vote]").forEach((btn) => {
       btn.addEventListener("click", () => vote(btn.getAttribute("data-vote")));
     });
@@ -488,13 +490,27 @@ export function renderStudioHtml(isrdUrl: string): string {
 }
 
 export function createStudioServer(options: StudioOptions = {}): http.Server {
-  const isrdUrl = options.isrdUrl ?? "http://127.0.0.1:18910";
+  const target = new URL(options.isrdUrl ?? "http://127.0.0.1:18910");
+  if (!["http:", "https:"].includes(target.protocol) || target.username || target.password ||
+      target.pathname !== "/" || target.search || target.hash) throw new Error("Expected a daemon origin");
+  const isrdUrl = target.origin;
   const html = renderStudioHtml(isrdUrl);
 
   return http.createServer((req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    res.setHeader("X-Frame-Options", "DENY");
+    if (req.url === "/owner/editor") {
+      void proxyEditor(req, res, isrdUrl);
+      return;
+    }
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "1.0.0", isrdUrl }));
+      res.end(JSON.stringify({ ok: true, version: "2.0.0", isrdUrl }));
+      return;
+    }
+    if (req.method !== "GET" || !["/", "/docs/persona", "/docs/mission"].includes(req.url ?? "")) {
+      res.writeHead(404).end();
       return;
     }
     res.writeHead(200, {
