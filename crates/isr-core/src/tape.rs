@@ -433,6 +433,10 @@ pub enum TapePayload {
         edited_text: Option<String>,
         blind_pair_choice: Option<String>,
     },
+    MemoryPin {
+        item_id: String,
+        pinned: bool,
+    },
     MemoryTransition {
         item_id: String,
         text: String,
@@ -536,6 +540,7 @@ impl TapePayload {
             | Self::CriticVerdict { .. }
             | Self::CriticEgress { .. }
             | Self::HumanLabel { .. }
+            | Self::MemoryPin { .. }
             | Self::MemoryTransition { .. }
             | Self::LessonTransition { .. }
             | Self::DatasetSnapshot { .. }
@@ -598,6 +603,7 @@ impl TapePayload {
             Self::CriticVerdict { .. } => "critic.verdict",
             Self::CriticEgress { .. } => "critic.egress",
             Self::HumanLabel { .. } => "human.label",
+            Self::MemoryPin { .. } => "memory.pin",
             Self::MemoryTransition { .. } => "memory.transition",
             Self::LessonTransition { .. } => "lesson.transition",
             Self::DatasetSnapshot { .. } => "dataset.snapshot",

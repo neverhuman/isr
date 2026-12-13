@@ -116,6 +116,9 @@ impl PromotionMemory {
                 existing.text = text.trim().to_owned();
             }
             existing.state = state;
+            if state == MemoryPromotionState::Expired {
+                existing.pinned = false;
+            }
             for ev_id in evidence_turn_ids {
                 if !existing.evidence_turn_ids.contains(ev_id) {
                     existing.evidence_turn_ids.push(ev_id.clone());
@@ -179,13 +182,20 @@ impl PromotionMemory {
     }
 
     pub fn set_pinned(&mut self, id: &str, pinned: bool) -> Result<(), String> {
+        self.replay_pin(id, pinned, Utc::now())
+    }
+
+    pub fn replay_pin(&mut self, id: &str, pinned: bool, at: DateTime<Utc>) -> Result<(), String> {
         let entry = self
             .entries
             .iter_mut()
             .find(|e| e.id == id)
             .ok_or_else(|| format!("memory entry '{id}' not found"))?;
+        if entry.state == MemoryPromotionState::Expired {
+            return Err("cannot pin expired memory".into());
+        }
         entry.pinned = pinned;
-        entry.updated_at = Utc::now();
+        entry.updated_at = at;
         Ok(())
     }
 

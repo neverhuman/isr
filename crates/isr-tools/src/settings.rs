@@ -194,10 +194,12 @@ fn validate_and_coerce(kind: &SettingKind, val: Value, key: &str) -> Result<Valu
             _ => Err(format!("setting '{key}' expects boolean")),
         },
         SettingKind::Float { min, max } => {
-            let num = val
-                .as_f64()
-                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
-                .ok_or_else(|| format!("setting '{key}' expects a number"))?;
+            let num = match &val {
+                Value::Number(n) => n.as_f64(),
+                Value::String(s) => s.trim().parse::<f64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| format!("setting '{key}' expects a number"))?;
             if !num.is_finite() || num < *min || num > *max {
                 return Err(format!(
                     "setting '{key}' value {num} out of range [{min}, {max}]"
@@ -206,10 +208,12 @@ fn validate_and_coerce(kind: &SettingKind, val: Value, key: &str) -> Result<Valu
             Ok(json!(num))
         }
         SettingKind::Int { min, max } => {
-            let num = val
-                .as_i64()
-                .or_else(|| val.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
-                .ok_or_else(|| format!("setting '{key}' expects an integer"))?;
+            let num = match &val {
+                Value::Number(n) => n.as_i64(),
+                Value::String(s) => s.trim().parse::<i64>().ok(),
+                _ => None,
+            }
+            .ok_or_else(|| format!("setting '{key}' expects an integer"))?;
             if num < *min || num > *max {
                 return Err(format!(
                     "setting '{key}' value {num} out of range [{min}, {max}]"

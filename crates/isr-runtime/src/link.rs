@@ -202,9 +202,10 @@ async fn http(
         }
         *cursor = Some(frame(rt, &e.name, &data, true, None)?);
     }
+    let after = cursor.as_deref().ok_or("snapshot returned no cursor")?;
     let mut r = client
         .get(format!("{base}/hub/v1/events"))
-        .query(&[("after", cursor.as_deref().unwrap_or_default())])
+        .query(&[("after", after)])
         .bearer_auth(token)
         .header("Accept", "text/event-stream")
         .send()

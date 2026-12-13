@@ -27,3 +27,13 @@ Mined answers begin in shadow. The library accepts independent factual compariso
 ## Extended qualification
 
 `bash ops/ci/replay.sh` exercises synthetic snapshots, replay, transport failures and the owner-operation scenario. It emits timings for the lab that ran it. Capture performance on an idle, representative host before claiming release qualification. The scheduled workflow has a 45-minute replay budget and a 15-minute audit budget. The paid inference budget is zero. Stop on any failed proof, missing evidence, changed head or mismatched owner. No model downloads, audio recording or production credentials are needed for this lane.
+
+## Prompt integrity
+
+The runtime stops before dispatch if it cannot serialize a prompt. The
+`ISR_PROMPT_ENCODING` diagnostic carries the purpose of the digest and the
+reason encoding failed. Its `docs_url` leads here. The `repair_hint` names
+the local test. Common fixes include restoring the previous ChatMessage
+representation and removing non-string map keys from new JSON fields.
+Run `cargo test --locked -p isr-mind` and compare the digest with the exact
+serialized messages. Keep personal transcripts out of reproduction cases.

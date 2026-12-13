@@ -55,10 +55,7 @@ pub fn build_teacher_user_prompt(turn: &TurnRecord) -> String {
             "e2e": turn.latencies.e2e_speech_to_audio_ms,
         }
     });
-    format!(
-        "Evaluate this voice turn and produce the structured JSON review:\n{}",
-        serde_json::to_string_pretty(&payload).unwrap_or_default()
-    )
+    format!("Evaluate this voice turn and produce the structured JSON review:\n{payload:#}")
 }
 
 /// Strict review schema (D6): missing `scores` fields or `train_worthy` fail validation rather

@@ -218,7 +218,8 @@ pub async fn run_bench(
     });
     println!(
         "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("cannot encode JSON report: {e}"))?
     );
     Ok(())
 }

@@ -184,19 +184,13 @@ pub fn parse_watch_op(op: &str, value: Option<&Value>) -> Result<isr_state::Watc
         }),
         "gt" | ">" | "above" => {
             let threshold = value
-                .and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
+                .and_then(isr_state::value_as_f64)
                 .ok_or_else(|| "watch op 'gt' requires a numeric 'value'".to_owned())?;
             Ok(isr_state::WatchOp::Gt { threshold })
         }
         "lt" | "<" | "below" => {
             let threshold = value
-                .and_then(|v| {
-                    v.as_f64()
-                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
-                })
+                .and_then(isr_state::value_as_f64)
                 .ok_or_else(|| "watch op 'lt' requires a numeric 'value'".to_owned())?;
             Ok(isr_state::WatchOp::Lt { threshold })
         }
@@ -217,6 +211,25 @@ pub fn parse_watch_op(op: &str, value: Option<&Value>) -> Result<isr_state::Watc
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn invalid_watch_thresholds_never_arm() {
+        for op in ["gt", "lt"] {
+            for bad in [
+                json!("NaN"),
+                json!("-inf"),
+                json!("1e1000"),
+                json!(null),
+                json!([]),
+            ] {
+                assert!(parse_watch_op(op, Some(&bad)).is_err());
+            }
+            assert_eq!(
+                parse_watch_op(op, Some(&json!("1.5"))),
+                parse_watch_op(op, Some(&json!(1.5)))
+            );
+        }
+    }
 
     #[test]
     fn arithmetic_handles_precedence_parens_and_div_by_zero() {

@@ -576,7 +576,8 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
     println!("{md_table}");
     println!(
         "{}",
-        serde_json::to_string_pretty(&summary_json).unwrap_or_default()
+        serde_json::to_string_pretty(&summary_json)
+            .map_err(|e| format!("cannot encode JSON report: {e}"))?
     );
     Ok(())
 }

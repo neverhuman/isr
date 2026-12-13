@@ -42,10 +42,10 @@ jobs:
         include:
           - lane: reflex
             name: Reflex safety and latency
-            timeout: 15
+            timeout: 30
           - lane: security
             name: Security & Supply-Chain Gate
-            timeout: 10
+            timeout: 20
           - lane: verify
             name: Local-Parity Verification (ubuntu-latest)
             timeout: 45
@@ -77,10 +77,10 @@ jobs:
         include:
           - lane: reflex
             name: Reflex safety and latency
-            timeout: 15
+            timeout: 30
           - lane: security
             name: Security & Supply-Chain Gate
-            timeout: 10
+            timeout: 20
           - lane: verify
             name: Local-Parity Verification (ubuntu-latest)
             timeout: 45

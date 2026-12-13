@@ -49,6 +49,11 @@ CREATE INDEX IF NOT EXISTS idx_events_conv ON events(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_lane ON events(lane, seq);
 CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, seq);
 
+CREATE INDEX IF NOT EXISTS idx_gateway_terminal
+  ON events(json_extract(raw_json, '$.payload.operation_id'))
+  WHERE src='isr-gateway' AND kind='tool.result'
+    AND json_extract(raw_json, '$.payload.outcome_unknown')=0;
+
 CREATE TABLE IF NOT EXISTS tombstones (
     target_id TEXT PRIMARY KEY,
     target_kind TEXT NOT NULL,
@@ -595,7 +600,27 @@ impl TapeStore {
 
     /// List all `memory.transition` events in chronological order for startup `PromotionMemory` hydration.
     pub fn list_memory_transitions(&self) -> Result<Vec<TapeEvent>, String> {
-        self.query_by_kind("memory.transition", 50_000, true)
+        self.query_by_kind("memory.transition", usize::MAX, true)
+    }
+
+    /// Include pins in the same ordered read as transitions. Truncating this
+    /// stream can resurrect a forgotten or quarantined fact after a restart.
+    pub fn replay_memory(
+        &self,
+        mut apply: impl FnMut(TapeEvent) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        let mut stmt = guard.conn.prepare(
+            "SELECT raw_json FROM events WHERE kind IN ('memory.transition','memory.pin') ORDER BY seq ASC"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            apply(serde_json::from_str(&raw).map_err(|e| format!("decode memory event: {e}"))?)?;
+        }
+        Ok(())
     }
 
     /// List recent `critic.review` events (newest first).
@@ -666,6 +691,12 @@ impl TapeStore {
             }
         }
         Ok(pending.into_values().collect())
+    }
+
+    /// Terminal outcomes include owner rejections. A lost reply remains recoverable.
+    pub fn gateway_resolved(&self, operation: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        gateway_resolved(&guard.conn, operation)
     }
 
     pub fn dispatched_plugins(&self) -> Result<std::collections::BTreeSet<String>, String> {
@@ -977,6 +1008,17 @@ impl TapeStore {
     }
 }
 
+fn gateway_resolved(conn: &Connection, operation: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE src='isr-gateway' AND kind='tool.result'
+         AND json_extract(raw_json, '$.payload.outcome_unknown')=0
+         AND json_extract(raw_json, '$.payload.operation_id')=?1)",
+        [operation],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_locked(
     guard: &mut TapeInner,
@@ -989,6 +1031,15 @@ fn append_locked(
     payload: TapePayload,
     batch: Option<&isr_core::feed::Batch>,
 ) -> Result<TapeEvent, String> {
+    // Check and append under the same writer lock. Overlapping recovery
+    // passes cannot journal conflicting terminal outcomes for one effect.
+    if src == "isr-gateway" {
+        if let TapePayload::ToolResult { operation_id, .. } = &payload {
+            if operation_id.len() == 64 && gateway_resolved(&guard.conn, operation_id)? {
+                return Err("operation already resolved".into());
+            }
+        }
+    }
     let seq = guard.next_seq;
     let prev = guard.last_sha256.clone();
     let t_mono_ns = guard.started_at.elapsed().as_nanos() as u64;
@@ -1031,6 +1082,8 @@ fn append_locked(
             | TapePayload::ToolCall { .. }
             | TapePayload::ToolResult { .. }
             | TapePayload::Consent { .. }
+            | TapePayload::MemoryTransition { .. }
+            | TapePayload::MemoryPin { .. }
             | TapePayload::StateSnapshot { .. }
     );
     if force_sync {

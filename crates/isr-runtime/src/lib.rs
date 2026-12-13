@@ -33,7 +33,7 @@ use isr_core::{
 use isr_floor::{evaluate_initiative, AgentTrack, FloorState, InitiativeInput, UserTrack};
 use isr_memory::{MemoryEntry, MemoryKind, PromotionMemory};
 use isr_mind::{
-    compile_prompt, CodecKind, CompiledPrompt, MindDelta, MindStreamFilter, PromptInput,
+    try_compile_prompt, CodecKind, CompiledPrompt, MindDelta, MindStreamFilter, PromptInput,
 };
 use isr_state::{CompiledStateDigest, StateLeaf, StateOp, WatchEngine, WatchSpec, WorldStateTree};
 use isr_tape::{TapeQuery, TapeStore};
@@ -269,8 +269,16 @@ fn import_legacy_memory(
         .as_array()
         .filter(|f| f.len() <= 200 && v["schema"] == "isr.memory/v1")
         .ok_or("Invalid legacy memory format")?;
-    for item in facts {
-        let text = item["fact"].as_str().ok_or("Invalid legacy fact")?.trim();
+    let validated = facts
+        .iter()
+        .map(|item| {
+            item["fact"]
+                .as_str()
+                .map(str::trim)
+                .ok_or("Invalid legacy fact")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    for text in validated {
         if text.is_empty()
             || memory
                 .all()
@@ -341,28 +349,29 @@ impl RuntimeHandle {
         }
 
         let mut memory = PromotionMemory::new();
-        {
-            let mem_events = tape.list_memory_transitions()?;
-            for ev in mem_events {
-                if let TapePayload::MemoryTransition {
+        tape.replay_memory(|ev| {
+            match ev.payload {
+                TapePayload::MemoryTransition {
                     item_id,
                     text,
                     state,
                     evidence_turn_ids,
                     proposer,
-                } = ev.payload
-                {
-                    memory.replay_transition(
-                        &item_id,
-                        &text,
-                        state,
-                        &evidence_turn_ids,
-                        &proposer,
-                        ev.t_wall,
-                    );
+                } => memory.replay_transition(
+                    &item_id,
+                    &text,
+                    state,
+                    &evidence_turn_ids,
+                    &proposer,
+                    ev.t_wall,
+                ),
+                TapePayload::MemoryPin { item_id, pinned } => {
+                    memory.replay_pin(&item_id, pinned, ev.t_wall)?
                 }
+                _ => return Err("unexpected memory event".into()),
             }
-        }
+            Ok(())
+        })?;
 
         import_legacy_memory(&data_dir, &tape, &mut memory, &session_id, &conversation_id)?;
 
@@ -898,7 +907,7 @@ impl RuntimeHandle {
         let catalog_sha = guard.tools.catalog_sha256();
         let mut persona = guard.persona.clone();
         persona.rules.extend(guard.profile_rules.iter().cloned());
-        let compiled = compile_prompt(&PromptInput {
+        let compiled = try_compile_prompt(&PromptInput {
             persona: &persona,
             tools: &always_on,
             retrieved_tools: &retrieved,
@@ -911,7 +920,8 @@ impl RuntimeHandle {
             low_conf_words,
             codec,
             max_history_turns: 12,
-        });
+        })
+        .map_err(|error| error.to_string())?;
         // A prompt is not evidence of delivery.
         Ok(ServedPrompt {
             binding: editor.binding(&guard.persona)?,
@@ -1254,7 +1264,18 @@ impl RuntimeHandle {
             let mut voice_cmds: Vec<LiveVoiceCommand> = Vec::new();
             let mut macro_steps_out: Option<Vec<MacroStep>> = None;
 
-            let receipt = execute_builtin_v1(
+            // Memory writes must be durable in dispatch order before success
+            // becomes observable. Never enqueue a second copy after unlocking.
+            let prior_memory = matches!(
+                tool_name,
+                "memory.save"
+                    | "memory.pin"
+                    | "memory.forget"
+                    | "lesson.promote"
+                    | "lesson.quarantine"
+            )
+            .then(|| guard.memory.clone());
+            let result = execute_builtin_v1(
                 tool_name,
                 &args,
                 actor,
@@ -1263,14 +1284,51 @@ impl RuntimeHandle {
                 &mut tape_payloads,
                 &mut voice_cmds,
                 &mut macro_steps_out,
-            )?;
+            );
+            let receipt = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    if let Some(previous) = prior_memory {
+                        guard.memory = previous;
+                    }
+                    guard.operations.transition(
+                        &op.operation_id,
+                        OperationState::Dispatching,
+                        OperationState::Failed,
+                        None,
+                    )?;
+                    return Err(error);
+                }
+            };
+            if let Some(previous) = prior_memory {
+                for payload in tape_payloads.drain(..) {
+                    if let Err(error) = self.tape.append(
+                        sid.clone(),
+                        cid.clone(),
+                        turn_id.map(str::to_owned),
+                        gen,
+                        new_trace_id(),
+                        actor,
+                        payload,
+                    ) {
+                        guard.memory = previous;
+                        guard.operations.transition(
+                            &op.operation_id,
+                            OperationState::Dispatching,
+                            OperationState::OutcomeUnknown,
+                            None,
+                        )?;
+                        return Err(error);
+                    }
+                }
+            }
 
             if was_read_only != guard.safety_read_only {
                 if let Some(e) = editor.as_mut() {
                     e.pause();
                 }
             }
-            let _ = guard.operations.transition(
+            guard.operations.transition(
                 &op.operation_id,
                 OperationState::Dispatching,
                 if receipt.ok {
@@ -1279,7 +1337,7 @@ impl RuntimeHandle {
                     OperationState::Failed
                 },
                 Some(receipt.data.clone()),
-            );
+            )?;
 
             (
                 sid,
@@ -3085,8 +3143,17 @@ fn execute_builtin_v1(
         }
         "memory.pin" => {
             let id = args.get("id").and_then(Value::as_str).unwrap_or("");
-            let pinned = args.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+            let pinned = match args.get("pinned") {
+                None => true,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or("memory.pin requires a boolean pinned flag")?,
+            };
             state.memory.set_pinned(id, pinned)?;
+            tape_out.push(TapePayload::MemoryPin {
+                item_id: id.to_owned(),
+                pinned,
+            });
             Ok(ActionReceipt {
                 ok: true,
                 tool_name: name.to_owned(),

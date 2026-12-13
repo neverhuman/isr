@@ -267,7 +267,18 @@ fn changed_head_single_use_and_restart_after_lost_reply() {
     receipt["status"] = json!("pending");
     assert!(lookup().finish(&rt, &receipt, 3.).is_err());
     receipt["status"] = json!("succeeded");
+    let concurrent = lookup();
     lookup().finish(&rt, &receipt, 3.).expect("reconciled");
+    assert!(!concurrent.can_lookup(&rt).expect("terminal"));
+    receipt["status"] = json!("failed");
+    assert!(!concurrent
+        .record_lookup(&rt, Ok(receipt), 4.)
+        .expect("duplicate"));
+    assert!(rt.tape().gateway_resolved(&op).expect("indexed receipt"));
+    rt.tape()
+        .rebuild_index()
+        .expect("restore from durable segment");
+    assert!(rt.tape().gateway_resolved(&op).expect("restored receipt"));
     drop(rt);
     let rt = runtime(&dir);
     assert!(rt

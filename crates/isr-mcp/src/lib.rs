@@ -41,10 +41,27 @@ impl McpServer {
         }
     }
 
+    fn handle_message(&self, bytes: &[u8]) -> Value {
+        match serde_json::from_slice(bytes) {
+            Ok(request) => self.handle_jsonrpc(&request),
+            Err(_) => {
+                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}})
+            }
+        }
+    }
+
     pub fn handle_jsonrpc(&self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"method must be a string"}});
+        };
+        let params = match req.get("params") {
+            Some(value) if value.is_object() => value,
+            None => &Value::Null,
+            Some(_) => {
+                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"MCP params must be an object"}})
+            }
+        };
 
         let result = match method {
             // 2025-11-25 compatibility handshake
@@ -79,11 +96,11 @@ impl McpServer {
                 "ttlMs": 60000,
                 "cacheScope": "private"
             })),
-            "tools/call" => self.dispatch_tool(&params),
+            "tools/call" => self.dispatch_tool(params),
             "resources/list" => Ok(json!({
                 "resources": outward_resource_definitions()
             })),
-            "resources/read" => self.read_resource(&params),
+            "resources/read" => self.read_resource(params),
             "prompts/list" => Ok(json!({
                 "prompts": [
                     { "name": "isr/voice-brain", "description": "Speak concisely through ISR (no markdown, front-loaded)." },
@@ -91,7 +108,7 @@ impl McpServer {
                     { "name": "isr/user-sim", "description": "Simulate realistic full-duplex user interruptions and backchannels." }
                 ]
             })),
-            "prompts/get" => self.get_prompt(&params),
+            "prompts/get" => self.get_prompt(params),
             other => Err((-32601, format!("method not found: {other}"))),
         };
 
@@ -130,26 +147,57 @@ impl McpServer {
         }))
     }
 
+    fn dispatch_reflex(&self, utt: &str) -> Result<Value, String> {
+        if isr_tools::match_reflex(utt).is_some_and(|action| {
+            matches!(
+                action.tool_name.as_str(),
+                "privacy.private_mode" | "safety.read_only"
+            ) && action.args.get("enabled").and_then(Value::as_bool) != Some(true)
+        }) {
+            return Err("unlocking privacy or writes requires the local owner".into());
+        }
+        match self.rt.try_reflex(utt, &self.caller_id, Some(1), None)? {
+            Some(rec) => serde_json::to_value(rec).map_err(|e| e.to_string()),
+            None => Ok(json!({
+                "matched_reflex": false,
+                "utterance": utt,
+                "hint": "No Tier-0 reflex matched; route to LLM or call a specific tool."
+            })),
+        }
+    }
+
     fn dispatch_tool(&self, params: &Value) -> Result<Value, (i32, String)> {
         let name = params
             .get("name")
             .and_then(Value::as_str)
             .ok_or((-32602, "missing tool name".to_owned()))?;
-        let args = params
-            .get("arguments")
-            .cloned()
-            .unwrap_or_else(|| json!({}));
+        let empty;
+        let args = match params.get("arguments") {
+            Some(value) if value.is_object() => value,
+            None => {
+                empty = json!({});
+                &empty
+            }
+            Some(_) => return Err((-32602, "tool arguments must be an object".into())),
+        };
+        let invalid = |key: &str| (-32602, format!("{name} requires a valid {key} argument"));
+        let text_arg = |key: &str| {
+            args.get(key)
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .ok_or_else(|| invalid(key))
+        };
 
         let payload: Result<Value, String> = match name {
             "isr_say" => {
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let text = text_arg("text")?;
                 let prio = parse_level(args.get("priority").and_then(Value::as_str));
                 self.rt
                     .say_external(&self.caller_id, text, prio)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_ask" => {
-                let question = args.get("question").and_then(Value::as_str).unwrap_or("");
+                let question = text_arg("question")?;
                 self.rt
                     .say_external(&self.caller_id, question, AttentionLevel::Info)
                     .map(|r| {
@@ -162,10 +210,7 @@ impl McpServer {
                     })
             }
             "isr_notify" => {
-                let title = args
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Notice");
+                let title = text_arg("title")?;
                 let level = parse_level(args.get("level").and_then(Value::as_str));
                 let allow_page = args
                     .get("allow_page")
@@ -186,12 +231,8 @@ impl McpServer {
             }
             "isr_state_get" => self.rt.get_state_map(),
             "isr_state_put" => {
-                let path = args
-                    .get("path")
-                    .and_then(Value::as_str)
-                    .unwrap_or("external/value")
-                    .to_owned();
-                let value = args.get("value").cloned().unwrap_or(Value::Null);
+                let path = text_arg("path")?.to_owned();
+                let value = args.get("value").ok_or_else(|| invalid("value"))?.clone();
                 let prio = parse_level(args.get("priority").and_then(Value::as_str));
                 let ttl_ms = args.get("ttl_ms").and_then(Value::as_u64);
                 self.rt
@@ -205,7 +246,7 @@ impl McpServer {
                     .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string()))
             }
             "isr_turn_get" => {
-                let tid = args.get("turn_id").and_then(Value::as_str).unwrap_or("");
+                let tid = text_arg("turn_id")?;
                 self.rt
                     .tape()
                     .project_turn(tid)
@@ -244,7 +285,7 @@ impl McpServer {
                 .list_memories()
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
             "isr_memory_propose" => {
-                let text = args.get("text").and_then(Value::as_str).unwrap_or("");
+                let text = text_arg("text")?;
                 let turn_id = args
                     .get("turn_id")
                     .and_then(Value::as_str)
@@ -254,13 +295,13 @@ impl McpServer {
                     .map(|id| json!({ "id": id, "state": "shadow" }))
             }
             "isr_memory_promote" => {
-                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let id = text_arg("id")?;
                 self.rt
                     .promote_memory(id, &self.caller_id)
                     .map(|()| json!({ "id": id, "state": "promoted" }))
             }
             "isr_memory_quarantine" => {
-                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let id = text_arg("id")?;
                 self.rt
                     .quarantine_memory(id, &self.caller_id)
                     .map(|()| json!({ "id": id, "state": "quarantined" }))
@@ -309,7 +350,7 @@ impl McpServer {
                     "ui.theme.adjust"
                 };
                 self.rt
-                    .execute_action(tool, args, &self.caller_id, Some(1), false, None)
+                    .execute_action(tool, args.clone(), &self.caller_id, Some(1), false, None)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_approvals_list" => self
@@ -317,11 +358,11 @@ impl McpServer {
                 .list_pending_approvals()
                 .and_then(|v| serde_json::to_value(v).map_err(|e| e.to_string())),
             "isr_approval_resolve" => {
-                let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                let id = text_arg("id")?;
                 let approve = args
                     .get("approve")
                     .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                    .ok_or_else(|| invalid("approve"))?;
                 if approve {
                     Err("approval requires a separate owner channel".into())
                 } else {
@@ -330,56 +371,29 @@ impl McpServer {
                         .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
                 }
             }
-            "isr_do" => (|| -> Result<Value, String> {
-                let utt = args.get("utterance").and_then(Value::as_str).unwrap_or("");
-                if isr_tools::match_reflex(utt).is_some_and(|action| {
-                    matches!(
-                        action.tool_name.as_str(),
-                        "privacy.private_mode" | "safety.read_only"
-                    ) && action.args.get("enabled").and_then(Value::as_bool) != Some(true)
-                }) {
-                    return Err("unlocking privacy or writes requires the local owner".into());
-                }
-                match self.rt.try_reflex(utt, &self.caller_id, Some(1), None)? {
-                    Some(rec) => serde_json::to_value(rec).map_err(|e| e.to_string()),
-                    None => Ok(json!({
-                        "matched_reflex": false,
-                        "utterance": utt,
-                        "hint": "No Tier-0 reflex matched; route to LLM or call a specific tool."
-                    })),
-                }
-            })(),
+            "isr_do" => self.dispatch_reflex(text_arg("utterance")?),
             "isr_decision_acquire" => {
-                let holder = args
-                    .get("holder")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&self.caller_id);
+                let holder = text_arg("holder")?;
                 self.rt
                     .acquire_decision_lease(holder)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_decision_submit" => {
-                let holder = args
-                    .get("holder")
-                    .and_then(Value::as_str)
-                    .unwrap_or(&self.caller_id);
+                let holder = text_arg("holder")?;
                 let epoch = args
                     .get("expected_epoch")
                     .and_then(Value::as_u64)
-                    .unwrap_or(0);
-                let user_text = args.get("user_text").and_then(Value::as_str).unwrap_or("");
-                let reply = args.get("reply").and_then(Value::as_str).unwrap_or("");
+                    .ok_or_else(|| invalid("expected_epoch"))?;
+                let user_text = text_arg("user_text")?;
+                let reply = text_arg("reply")?;
                 self.rt
                     .validate_decision_lease(holder, epoch)
                     .and_then(|()| self.rt.process_text_turn(user_text, reply, holder, holder))
                     .and_then(|tv| serde_json::to_value(tv).map_err(|e| e.to_string()))
             }
             "isr_feedback_record" => {
-                let turn_id = args.get("turn_id").and_then(Value::as_str).unwrap_or("");
-                let decision = args
-                    .get("decision")
-                    .and_then(Value::as_str)
-                    .unwrap_or("accepted");
+                let turn_id = text_arg("turn_id")?;
+                let decision = text_arg("decision")?;
                 let edited = args
                     .get("edited_text")
                     .and_then(Value::as_str)
@@ -481,14 +495,7 @@ pub fn serve_stdio(rt: RuntimeHandle) -> Result<(), String> {
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(req) = serde_json::from_str::<Value>(trimmed) else {
-            let err =
-                json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"parse error"}});
-            writeln!(stdout, "{err}").map_err(|e| e.to_string())?;
-            stdout.flush().map_err(|e| e.to_string())?;
-            continue;
-        };
-        let resp = server.handle_jsonrpc(&req);
+        let resp = server.handle_message(trimmed.as_bytes());
         if !resp.is_null() {
             writeln!(stdout, "{resp}").map_err(|e| e.to_string())?;
             stdout.flush().map_err(|e| e.to_string())?;
@@ -793,9 +800,7 @@ async fn handle_http_conn(
     }
 
     if method == "POST" && (path == "/mcp" || path == "/") {
-        let req_val: Value = serde_json::from_slice(&body)
-            .unwrap_or_else(|_| json!({"jsonrpc":"2.0","id":null,"method":""}));
-        let resp_val = server.handle_jsonrpc(&req_val);
+        let resp_val = server.handle_message(&body);
         let payload = resp_val.to_string();
         write_json_response(&mut stream, 200, &payload, cors_origin).await?;
         return Ok(());
@@ -905,6 +910,40 @@ mod tests {
     use super::*;
     use isr_config::LayeredConfig;
     use isr_core::PersonaConfig;
+
+    #[test]
+    fn malformed_arguments_cannot_select_a_mutation_or_deny_a_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.path().display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).unwrap();
+        let mcp = McpServer::new(rt.clone(), "mcp:http");
+        let before = rt.get_state_map().unwrap();
+        let parse_error = mcp.handle_message(br#"{"method":"tools/call","#);
+        assert_eq!(parse_error["error"]["code"], -32700);
+        assert!(parse_error["id"].is_null());
+        for (name, arguments) in [
+            ("isr_state_put", json!({"value": 1})),
+            ("isr_state_put", json!({"path": "external/value"})),
+            ("isr_state_put", json!({"path":"  ", "value":1})),
+            ("isr_approval_resolve", json!({"id":"req"})),
+            (
+                "isr_approval_resolve",
+                json!({"id":"req","approve":"false"}),
+            ),
+            ("isr_decision_acquire", json!({})),
+            ("isr_feedback_record", json!({"turn_id":"one"})),
+            ("isr_interrupt", json!([])),
+        ] {
+            let reply = mcp.handle_jsonrpc(&json!({"id":1,"method":"tools/call",
+                "params":{"name":name,"arguments":arguments}}));
+            assert_eq!(reply["error"]["code"], -32602, "{name}");
+        }
+        assert_eq!(rt.get_state_map().unwrap(), before);
+        let read = mcp.handle_jsonrpc(&json!({"id":2,"method":"tools/call",
+            "params":{"name":"isr_state_get"}}));
+        assert_eq!(read["result"]["isError"], false);
+    }
 
     #[test]
     fn ordinary_mcp_cannot_read_notes_or_unlock_private_editing() {
@@ -1050,6 +1089,12 @@ mod tests {
         let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).expect("start rt");
         let srv = McpServer::new(rt.clone(), "claude-code");
 
+        for (bad, code) in [
+            (json!({"id":1,"method":false}), -32600),
+            (json!({"id":1,"method":"tools/call","params":[]}), -32602),
+        ] {
+            assert_eq!(srv.handle_jsonrpc(&bad)["error"]["code"], code);
+        }
         let disc = srv.handle_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}));
         assert_eq!(disc["result"]["protocolVersion"], MCP_PROTOCOL_LATEST);
 
