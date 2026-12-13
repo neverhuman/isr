@@ -776,6 +776,77 @@ async fn handle_http_conn(
         }
     }
 
+    if method == "GET" && path == "/ui/events" {
+        let allow_orig = cors_origin
+            .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
+            .unwrap_or_default();
+        let hdr = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-store\r\n{allow_orig}\r\n"
+        );
+        stream
+            .write_all(hdr.as_bytes())
+            .await
+            .map_err(|e| e.to_string())?;
+        // Emit a non-private status ping; private owner draft text is strictly gated behind `/owner/editor`.
+        let status_panel = isr_core::SurfacePanel {
+            schema: isr_core::SURFACE_SCHEMA_VERSION.to_owned(),
+            panel_id: "hub_status".into(),
+            kind: "status".into(),
+            title: "ISR HUB".into(),
+            revision: rt
+                .health()
+                .map(|h| h.state_rev.to_string())
+                .unwrap_or_default(),
+            phase: "READY".into(),
+            badges: vec!["isr.surface/v1".into()],
+            token_delta: 0,
+            checks_status: "passed".into(),
+            regions: vec![],
+            actions: vec![],
+        };
+        if let Ok(line) = serde_json::to_string(&isr_core::UiEvent::PanelOpen {
+            panel: status_panel,
+        }) {
+            let frame = format!("data: {line}\n\n");
+            if stream.write_all(frame.as_bytes()).await.is_err() {
+                return Ok(());
+            }
+        }
+        let mut rx = rt.subscribe_tape();
+        while let Ok(ev) = rx.recv().await {
+            if matches!(
+                ev.payload,
+                isr_core::TapePayload::UiChange { .. }
+                    | isr_core::TapePayload::DocSessionEvent { .. }
+            ) {
+                let patch_panel = isr_core::SurfacePanel {
+                    schema: isr_core::SURFACE_SCHEMA_VERSION.to_owned(),
+                    panel_id: "hub_status".into(),
+                    kind: "status".into(),
+                    title: "ISR HUB".into(),
+                    revision: ev.seq.to_string(),
+                    phase: "UPDATED".into(),
+                    badges: vec![ev.payload.kind_name().to_owned()],
+                    token_delta: 0,
+                    checks_status: "passed".into(),
+                    regions: vec![],
+                    actions: vec![],
+                };
+                if let Ok(line) = serde_json::to_string(&isr_core::UiEvent::PanelPatch {
+                    panel_id: "hub_status".into(),
+                    revision: ev.seq.to_string(),
+                    panel: patch_panel,
+                }) {
+                    let frame = format!("data: {line}\n\n");
+                    if stream.write_all(frame.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
     if method == "GET" && path == "/events" {
         let allow_orig = cors_origin
             .map(|o| format!("Access-Control-Allow-Origin: {o}\r\nVary: Origin\r\n"))
@@ -1148,6 +1219,76 @@ mod tests {
             .contains("Plain spoken English"));
 
         drop(srv);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ui_events_sse_requires_loopback_and_never_leaks_private_drafts() {
+        let dir = std::env::temp_dir().join(format!("isr_ui_events_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).expect("rt");
+        rt.owner_edit("edit personality", true).expect("open draft");
+        rt.owner_edit("top secret private owner draft note", true)
+            .expect("draft note");
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let rt_srv = rt.clone();
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let _ = handle_http_conn(
+                        stream,
+                        McpServer::new(rt_srv.clone(), "studio"),
+                        rt_srv.clone(),
+                        None,
+                        None,
+                    )
+                    .await;
+                }
+            }
+        });
+
+        // External origin is blocked (403)
+        let mut bad = TcpStream::connect(addr).await.expect("connect bad");
+        bad.write_all(
+            format!(
+                "GET /ui/events HTTP/1.1\r\nHost: {addr}\r\nOrigin: https://evil.example\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut bad_buf = [0u8; 512];
+        let n = bad.read(&mut bad_buf).await.unwrap();
+        assert!(String::from_utf8_lossy(&bad_buf[..n]).starts_with("HTTP/1.1 403"));
+        drop(bad);
+
+        // Loopback SSE streams valid isr.surface/v1 event with zero private draft leakage
+        let mut ok = TcpStream::connect(addr).await.expect("connect ok");
+        ok.write_all(
+            format!("GET /ui/events HTTP/1.1\r\nHost: {addr}\r\nOrigin: http://{addr}\r\n\r\n")
+                .as_bytes(),
+        )
+        .await
+        .unwrap();
+        let mut ok_buf = [0u8; 2048];
+        let n = tokio::time::timeout(std::time::Duration::from_secs(2), ok.read(&mut ok_buf))
+            .await
+            .expect("read timeout")
+            .unwrap();
+        let resp = String::from_utf8_lossy(&ok_buf[..n]);
+        assert!(resp.contains("HTTP/1.1 200 OK"));
+        assert!(resp.contains("text/event-stream"));
+        assert!(resp.contains("isr.surface/v1"));
+        assert!(!resp.contains("top secret private owner draft note"));
+        drop(ok);
+        srv.abort();
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }

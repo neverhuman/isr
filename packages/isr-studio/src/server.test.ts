@@ -170,3 +170,27 @@ test("Studio renders shared isr.surface/v1 fixtures with full action and SSE pat
   assert.equal(store.get("doc_edit_mission"), undefined);
   assert.equal(store.list().length, 1);
 });
+
+test("Studio /ui/events route proxies loopback SSE stream cleanly", async (t) => {
+  const { createServer } = await import("node:http");
+  const daemon = createServer((req, res) => {
+    if (req.url === "/ui/events") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+      res.end('data: {"event":"panel_close","panel_id":"hub_status"}\n\n');
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((resolve) => daemon.listen(0, "127.0.0.1", resolve));
+  t.after(() => { daemon.close(); });
+  const daemonPort = (daemon.address() as AddressInfo).port;
+  const studio = createStudioServer({ isrdUrl: `http://127.0.0.1:${daemonPort}` });
+  await new Promise<void>((resolve) => studio.listen(0, "127.0.0.1", resolve));
+  t.after(() => { studio.close(); });
+  const studioPort = (studio.address() as AddressInfo).port;
+  const resp = await fetch(`http://127.0.0.1:${studioPort}/ui/events`);
+  assert.equal(resp.status, 200);
+  assert.ok((resp.headers.get("content-type") ?? "").includes("text/event-stream"));
+  const body = await resp.text();
+  assert.ok(body.includes('"event":"panel_close"'));
+});

@@ -4,9 +4,17 @@ All notable changes to ISR are documented in this file.
 
 ## [2.0.0] - Unreleased
 
-- Add authenticated project feeds, atomic replay, local recall and reviewed MCP catalogs.
-- Require owner confirmation and durable operation identities for supported external changes.
-- Add opt-in local acoustic evidence and an offline route comparison. See [hub limitations](docs/hub.md).
+### Added
+- **Engineering Hub & State Lane (`isr.feed/v1`):** Authenticated project feeds (Admiralty, Jeryu, Jankurai), atomic snapshot/delta replay, local rapid recall, reviewed SHA-256 pinned MCP catalogs, durable operation identities, and restart receipt reconciliation without write replay.
+- **Full `isr.instant/v1` Command & Answer Plane (`crates/isr-tools`):** Phrase grammar (`[optional]`, `(a|b)`, typed slots `{duration}`, `{number}`, `{ordinal}`, `{timeframe}`, `{setting}`, entity & tail slots), 5,000-row slot trie (`p99 <= 50 us`), scoped arbitration, `SideEffectClass` fire-mode capping, load-time confusability linter, S2 phonetic rescue for low-confidence reads/reversible commands, prefix-safe partial firing (zero speculative writes), fixed-reply clip cache, and persistent owner answer-review/canary-audit ledger (`isr answer list|review|approve|demote`).
+- **Living Documents & Unified Surface Protocol (`isr.mission/v1`, `isr.doc_patch/v1`, `isr.surface/v1`):** Pure Charter-guarded living personality/mission editor (50 adversarial Charter tests, `<= 80`-token mission card, persistent `0600` private drafts across pause/restart, single-step `"undo that"` rollback, zero private draft leakage) rendered identically across TUI (`crates/isr-cli/src/tui/panels/`) and Web Studio (`packages/isr-studio/src/{panels.ts,stream.ts}` + loopback `/ui/events` SSE) verified against shared `fixtures/surface/*.json` contracts.
+- **Rebuildable Temporal, FTS5 & Heard-Fact Memory (`crates/isr-tape`, `crates/isr-memory`):** Secondary SQLite tables strictly inside `isr-tape` (`ev_time`, `leaf_history` with explicit `StateRemove` tracking, `text_fts` FTS5 with redaction cascade, `ev_entity`, L2 `heard_fact` ledger, verified L3/L4 `memory_card` with `superseded_by` lineage), `isr memory reindex`, persistent ordered memory pins, deterministic temporal query planner with local-timezone *"yesterday"* resolution, and `<= 600`-token entity context packs.
+- **Checkpointed Idle Dream Engine & Critic v3 (`crates/isr-dream`, `crates/isr-critic`):** Idle/mains/thermal-gated Dream scheduler yielding in `< 300 ms` on wake, verified L3/L4 episode/timeline rollups, shadow answer-program mining (`>= 3` turns + 20 negative probes), Critic v3 Lexicographic Reward v2 (Tier 1 hard gates overriding brevity, position-aware barge-in, clarity lints, ungrounded-number detection), and complete `G1`–`G11` qualification checks with Wilson 95% lower bound.
+- **Deterministic Full-Duplex Policy & Benchmark (`isr.interrupt/v2`, `isr.duplex_bench/v1`):** Reversible `-6 dB` lean -> yield -> resume state machine, `D4` other-voice lean-only enforcement, dynamic acoustic tail, bounded 32-keyword spotter, PTT fallback, `NearEndDecision` Tape emission, and `isr bench-duplex` CLI suite (`p99 <= 100 us/hop`, zero self-stops, zero echo-only writes).
+- **Coalesced `self/*` Telemetry & Hardened Offline CI:** Off-UI coalesced `self/power/*` telemetry with 30 s persistent ceiling and honest `process_watts = null` provenance, fail-closed prompt/watch/shadow evidence, and `CARGO_NET_OFFLINE=true` CI isolation.
+
+### Limitations (Explicitly Opt-In)
+- Physical acoustic rig qualification (N5: multi-volume/room/300 h playback exposure), private macOS IOReport watts (`D1`), live production owner-server credentials, and consented audio-to-reasoning experiments (N6) remain explicitly opt-in and are not fabricated by offline CI fixtures. See [hub guide](docs/hub.md) and [testing guide](docs/testing.md).
 
 ## [1.0.2] - 2026-12-12
 

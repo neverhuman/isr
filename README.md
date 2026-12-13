@@ -10,6 +10,12 @@ A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constra
 
 Read the [hub operator guide](docs/hub.md) to inspect authenticated feeds, review a plugin catalog, try project recall and run the offline speech study.
 
+## What's New in v2.0.0
+- **Engineering Hub & Grounded Instant Plane (`isr.feed/v1`, `isr.instant/v1`):** Authenticated Admiralty/Jeryu/Jankurai feeds with atomic replay, full slot-grammar instant commands (`5,000`-row trie `p99 <= 50 us`), scoped arbitration, confusability lint, S2 phonetic rescue, fixed-reply clip cache, and persistent owner answer review (`isr answer list|review|approve|demote`).
+- **Living Personality & Mission Docs + Unified `isr.surface/v1` Protocol:** Immutable Charter-enforced editing (50 adversarial tests), `<= 80`-token mission card, persistent `0600` private drafts, single-step rollback, and identical panel/action parity across TUI (`crates/isr-cli/src/tui/panels/`) and Web Studio (`/ui/events` SSE + `fixtures/surface/*.json`).
+- **Temporal FTS5 Memory, Idle Dream Engine & Critic v3:** Rebuildable `isr-tape` SQLite indexes (`ev_time`, `leaf_history` with removals, `text_fts` FTS5 with redaction cascade, L2 `heard_fact`, verified L3/L4 `memory_card`), `isr memory reindex`, deterministic temporal query planner, idle/mains/thermal-gated `crates/isr-dream` (`<= 300 ms` wake yield), and Critic v3 Lexicographic Reward v2 + `G1`–`G11` gates.
+- **Deterministic Full-Duplex Policy & `isr bench-duplex` (`isr.interrupt/v2`, `isr.duplex_bench/v1`):** Reversible `-6 dB` lean -> yield -> resume, `D4` other-voice lean-only enforcement, bounded 32-keyword spotter, and offline replay suite (`p99 <= 100 us/hop`, zero self-stops, zero echo-only writes). Physical acoustic rig (N5) and consented speech experiments (N6) remain strictly opt-in.
+
 ## What's New in v1.0.2
 - **JSR `v6.2.0` & XSR `v6.2.0`-Ready (`main@f2357ba0`) + `v6.1.0` "Kestrel" Pins:** Upgraded pinned `neverhuman/jsr` crates and signed installer (`install.sh --version v6.2.0`) to `v6.2.0` (`00b38c75`), upgraded `neverhuman/xsr` crates to `main@f2357ba0` (full Pure-Rust support for `v6.1.0` Kestrel and `v6.2.0` `KESTREL_W480/W720/W960/W1440`) paired with the published `v6.1.0` 48 kHz bundle (`xsr-v6.1.0-jenny-48k.tar.gz`), and added SHA-256 verification and `--force` upgrade support for both bundles in `ops/install-models.sh`.
 - **Live Active JSR & XSR Version Readouts in TUI:** Runtime active-bundle detection now surfaces the actual loaded JSR and XSR versions (including `W1440` sub-hop vocoder geometry when a `v6.2.0` bundle is active) across the Header HUD, Zen Presence panel, and Studio `5:Hub` tab.
@@ -78,12 +84,15 @@ cargo run -p isr-cli -- tape verify
 cargo run -p isr-cli -- tape migrate-v1
 cargo run -p isr-cli -- tape redact --turn <TURN_ID>
 
-# Manage tools, themes, memory & personas
+# Manage tools, themes, memory, answers & personas
 cargo run -p isr-cli -- tool list
 cargo run -p isr-cli -- tool probe
 cargo run -p isr-cli -- theme explain
 cargo run -p isr-cli -- memory list
+cargo run -p isr-cli -- memory reindex
+cargo run -p isr-cli -- answer list
 cargo run -p isr-cli -- persona list
+cargo run -p isr-cli -- bench-duplex
 
 # Run Critic v2 signals, LoopOutcome rewards & Critic-Clean Rate (CCR) report
 cargo run -p isr-cli -- critic run
@@ -108,5 +117,5 @@ cargo run -p isr-cli -- schema-export --check
 | **Real-Time Speech & Floor** | `crates/isr-audio`, `crates/isr-asr`, `crates/isr-tts`, `crates/isr-floor` |
 | **Mind, State, Memory & Tools** | `crates/isr-mind`, `crates/isr-llm`, `crates/isr-state`, `crates/isr-memory`, `crates/isr-tools` |
 | **Headless Runtime & Bidirectional MCP** | `crates/isr-runtime`, `crates/isr-mcp`, `crates/isr-daemon` (`isrd`), `crates/isr-cli` (`isr`), `plugin/` |
-| **Critic v2 & Forge** | `crates/isr-critic`, `crates/isr-teacher`, `crates/isr-forge`, `python/isr_forge/` *(quarantined trainer boundary)* |
+| **Critic v3, Dream & Forge** | `crates/isr-critic`, `crates/isr-dream`, `crates/isr-teacher`, `crates/isr-forge`, `python/isr_forge/` *(quarantined trainer boundary)* |
 | **TypeScript SDK, Studio & 5 MCP Servers** | `packages/isr-ts-sdk`, `packages/isr-studio`, `packages/mcp-{macos-context,dev-workspace,fleet-monitor,calendar-reminders,web-research}` |

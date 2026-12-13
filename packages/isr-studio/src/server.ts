@@ -99,6 +99,7 @@ export function renderStudioHtml(isrdUrl: string): string {
   </header>
   <main role="main">
     ${editorPanel}
+    <section id="surface-panels" aria-label="Active surface panels" aria-live="polite" hidden></section>
     <section aria-labelledby="turns-heading">
       <h2 id="turns-heading">6-Lane Causal Turn Timeline (Click a turn to inspect / calibrate)</h2>
       <div id="turns-list" role="region" aria-live="polite">Connecting to isrd...</div>
@@ -505,6 +506,21 @@ export function createStudioServer(options: StudioOptions = {}): http.Server {
     res.setHeader("X-Frame-Options", "DENY");
     if (req.url === "/owner/editor") {
       void proxyEditor(req, res, isrdUrl);
+      return;
+    }
+    if (req.method === "GET" && req.url === "/ui/events") {
+      const upstream = http.get(isrdUrl + "/ui/events", (upRes) => {
+        res.writeHead(upRes.statusCode ?? 200, {
+          "Content-Type": "text/event-stream",
+          "Cache-Control": "no-store",
+        });
+        upRes.pipe(res);
+      });
+      upstream.on("error", () => {
+        if (!res.headersSent) res.writeHead(502);
+        res.end();
+      });
+      req.on("close", () => upstream.destroy());
       return;
     }
     if (req.url === "/health") {
