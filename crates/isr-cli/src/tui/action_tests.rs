@@ -272,6 +272,10 @@ async fn command_palette_filter_navigation_and_execution() {
         open_frame.contains("Command Palette") || open_frame.contains("Palette"),
         "rendered frame must show Command Palette overlay"
     );
+    send_str("unmatchedzzzzz", &mut orch, &mut app);
+    assert!(app.filtered_palette_commands().is_empty());
+    dispatch_key_event(key(KeyCode::Down), &mut orch, &mut app);
+    assert_eq!(app.palette_cursor, 0);
     dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
     assert!(!app.command_palette_open);
 

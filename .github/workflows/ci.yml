@@ -15,15 +15,24 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  CARGO_BUILD_JOBS: "2"
+  RUST_TEST_THREADS: "2"
 
 jobs:
   reflex:
     name: Reflex safety and latency
-    runs-on: ubuntu-latest
-    timeout-minutes: 6
-    env:
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    # Never route forks to the LAN. ISR_HOSTED_ONLY=true switches Linux back to hosted.
+    runs-on: >-
+      ${{ fromJSON(
+        vars.ISR_HOSTED_ONLY != 'true' &&
+        (github.event_name == 'push' ||
+         (github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
+        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
+        '"ubuntu-latest"') }}
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -43,7 +52,14 @@ jobs:
 
   security:
     name: Security & Supply-Chain Gate
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+        vars.ISR_HOSTED_ONLY != 'true' &&
+        (github.event_name == 'push' ||
+         (github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
+        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
+        '"ubuntu-latest"') }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -61,8 +77,15 @@ jobs:
 
   verify:
     name: Local-Parity Verification (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    runs-on: >-
+      ${{ fromJSON(
+        matrix.os == 'ubuntu-latest' && vars.ISR_HOSTED_ONLY != 'true' &&
+        (github.event_name == 'push' ||
+         (github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
+        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
+        format('"{0}"', matrix.os)) }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -80,19 +103,42 @@ jobs:
 
       - name: Install Linux audio headers (ALSA)
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+        run: |
+          if ! pkg-config --exists alsa; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          fi
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt, clippy
 
+      - name: Fingerprint compiler
+        id: compiler
+        run: echo "version=$(rustc -Vv | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git/db
+            target/debug
+          key: verify-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+
       - name: Run canonical quality gates
         run: bash ops/ci/quality-gates.sh
 
   jankurai:
     name: Jankurai Repository Quality Audit
-    runs-on: ubuntu-latest
+    runs-on: >-
+      ${{ fromJSON(
+        vars.ISR_HOSTED_ONLY != 'true' &&
+        (github.event_name == 'push' ||
+         (github.event.pull_request.head.repo.full_name == github.repository &&
+          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
+        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
+        '"ubuntu-latest"') }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
