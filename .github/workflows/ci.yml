@@ -21,14 +21,18 @@ env:
   RUST_TEST_THREADS: "2"
 
 jobs:
-  # Keep group membership explicit. Forks, non-members and ISR_HOSTED_ONLY use hosted Linux.
+  # A PR must come from this repository's own branch and be run by its human author.
+  # Do not rely on author_association, which may be absent from the event payload.
+  # Forks, automated submissions and ISR_HOSTED_ONLY use hosted Linux.
   lan:
     name: ${{ matrix.name }}
     if: >-
       vars.ISR_HOSTED_ONLY != 'true' &&
       (github.event_name == 'push' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
-         contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)))
+         github.event.pull_request.head.repo.id == github.event.repository.id &&
+         github.event.pull_request.user.type == 'User' &&
+         github.actor_id == github.event.pull_request.user.id))
     runs-on:
       group: neverhuman-lan
       labels: [self-hosted, Linux, X64, lan-ci, ubuntu24]
@@ -63,7 +67,9 @@ jobs:
       ${{ !(vars.ISR_HOSTED_ONLY != 'true' &&
       (github.event_name == 'push' ||
         (github.event.pull_request.head.repo.full_name == github.repository &&
-         contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)))) }}
+         github.event.pull_request.head.repo.id == github.event.repository.id &&
+         github.event.pull_request.user.type == 'User' &&
+         github.actor_id == github.event.pull_request.user.id))) }}
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
