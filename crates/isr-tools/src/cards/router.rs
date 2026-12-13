@@ -189,7 +189,22 @@ fn prefixes(s: &str) -> impl Iterator<Item = (&str, &str)> {
 }
 
 impl Index {
+    pub(super) fn occupied(&self, phrase: &str) -> bool {
+        self.exact.contains_key(phrase)
+            || self.negative.contains_key(phrase)
+            || self.slots.contains_key(phrase)
+            || prefixes(phrase).any(|(p, _)| self.slots.contains_key(p))
+    }
+
     pub fn insert(&mut self, programs: &[Program], card: &Program, n: usize) -> Result<(), String> {
+        if card.negatives.iter().any(|p| {
+            self.exact.contains_key(p) || card.exact.contains(p) || card.examples.contains(p)
+        }) {
+            return Err(format!(
+                "positive and negative phrase collision in {}",
+                card.id
+            ));
+        }
         for phrase in card.exact.iter().chain(&card.examples).chain(&card.slots) {
             if reserved(phrase) || crate::match_reflex(phrase).is_some() {
                 return Err(format!("{} conflicts with kernel: {phrase}", card.id));
@@ -197,6 +212,7 @@ impl Index {
             let existing = self
                 .exact
                 .get(phrase)
+                .or_else(|| self.negative.get(phrase))
                 .or_else(|| self.slots.get(phrase))
                 .or_else(|| prefixes(phrase).find_map(|(p, _)| self.slots.get(p)));
             if let Some(i) = existing {

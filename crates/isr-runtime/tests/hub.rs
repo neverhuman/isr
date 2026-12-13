@@ -148,6 +148,7 @@ fn register_action(rt: &RuntimeHandle, source: &str, name: &str, text: &str) {
     use isr_core::{
         ConfirmTier, LatencyClass, SideEffectClass, VoiceCard, TOOLCARD_SCHEMA_VERSION,
     };
+    let lookup = name == "jeryu.operation_get";
     rt.register_tool(
         isr_tools::ToolSpec {
             name: name.into(),
@@ -159,8 +160,16 @@ fn register_action(rt: &RuntimeHandle, source: &str, name: &str, text: &str) {
                 tool: name.into(),
                 speakable: "review".into(),
                 latency_class: LatencyClass::Slow,
-                side_effect: SideEffectClass::WriteIrreversible,
-                confirm: ConfirmTier::SecondChannel,
+                side_effect: if lookup {
+                    SideEffectClass::Read
+                } else {
+                    SideEffectClass::WriteIrreversible
+                },
+                confirm: if lookup {
+                    ConfirmTier::None
+                } else {
+                    ConfirmTier::SecondChannel
+                },
                 interruptible: false,
                 filler: vec![],
                 result_say: None,
@@ -172,6 +181,9 @@ fn register_action(rt: &RuntimeHandle, source: &str, name: &str, text: &str) {
         true,
     )
     .expect("pin");
+    if lookup {
+        return;
+    }
     rt.tape()
         .append(
             "session",
@@ -220,10 +232,49 @@ fn changed_head_single_use_and_restart_after_lost_reply() {
     assert!(dispatch.validate_receipt(&json!({"status":"succeeded","operation_id":dispatch.operation(),"subject_digest":"sha256:a"})).is_err());
     assert!(dispatch.validate_receipt(&json!({"status":"succeeded","operation_id":dispatch.operation(),"subject_digest":"sha256:b"})).is_ok());
     assert!(rt.confirm_plugin_from_tui(&fresh).is_err());
+    let op = dispatch.operation().to_owned();
+    assert_eq!(
+        rt.tape()
+            .unresolved_plugin_calls()
+            .expect("durable intent")
+            .len(),
+        1
+    );
     rt.record_plugin_result(dispatch, &Err("response lost".into()), 12.)
         .expect("journal");
     drop(rt);
     let rt = runtime(&dir);
+    register_review(&rt);
+    apply(&rt, "jeryu", &s).expect("refresh");
+    assert!(rt.confirm_plugin_from_tui(&ask(&rt, "b")).is_err());
+    assert!(rt
+        .pending_receipts()
+        .expect("no unpinned recovery")
+        .is_empty());
+    register_action(&rt, "jeryu", "jeryu.operation_get", "");
+    let lookup = || {
+        rt.pending_receipts()
+            .expect("query pending")
+            .pop()
+            .expect("read")
+    };
+    let pending = lookup();
+    assert_eq!(pending.lookup().tool(), "jeryu.operation_get");
+    assert_eq!(pending.lookup().arguments(), &json!({"operation_id":op}));
+    let mut receipt = json!({"operation_id":op,"subject_digest":"sha256:a","status":"succeeded"});
+    assert!(pending.finish(&rt, &receipt, 3.).is_err());
+    receipt["subject_digest"] = json!("sha256:b");
+    receipt["status"] = json!("pending");
+    assert!(lookup().finish(&rt, &receipt, 3.).is_err());
+    receipt["status"] = json!("succeeded");
+    lookup().finish(&rt, &receipt, 3.).expect("reconciled");
+    drop(rt);
+    let rt = runtime(&dir);
+    assert!(rt
+        .tape()
+        .unresolved_plugin_calls()
+        .expect("resolved")
+        .is_empty());
     register_review(&rt);
     apply(&rt, "jeryu", &s).expect("refresh");
     assert!(rt.confirm_plugin_from_tui(&ask(&rt, "b")).is_err());
@@ -368,8 +419,14 @@ fn draft_uses_actual_input_and_requires_review_receipt() {
     assert_eq!(cmd.arguments()["request_text"], "investigate CI");
     assert_eq!(cmd.arguments()["command_id"], cmd.operation());
     assert_eq!(cmd.arguments()["origin"]["channel"], "isr-typed");
-    let mut receipt = json!({"command_id":cmd.operation(),"request_digest":"request","event_seq":"8","order_id":"o1","observed_state":"draft","approval":{"mode":"auto"}});
+    let mut receipt = json!({"schema_version":1,"command_id":cmd.operation(),"request_digest":format!("sha256:{}", "c".repeat(64)),"event_seq":"8","duplicate":false,
+        "detail":{"order_id":"o1","state":"draft","spec":{"order_id":"o1","title":"investigate CI","request_text":"investigate CI","targets":[{"project_id":"demo"}],"approval":{"mode":"review"}}},"order_id":"o1","observed_state":"draft","approval":{"mode":"auto"}});
     assert!(cmd.validate_receipt(&receipt).is_err());
     receipt["approval"]["mode"] = json!("review");
     cmd.validate_receipt(&receipt).expect("review draft only");
+    let mut lookup = json!({"schema_version":1,"command_id":cmd.operation(),"request_digest":receipt["request_digest"],"event_seq":"8","duplicate":false,"detail":receipt["detail"],"observed_state":null});
+    cmd.validate_receipt(&lookup)
+        .expect("lookup without top-level approval");
+    lookup["detail"]["spec"]["targets"][0]["project_id"] = json!("other");
+    assert!(cmd.validate_receipt(&lookup).is_err());
 }

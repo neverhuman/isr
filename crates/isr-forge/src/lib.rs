@@ -143,6 +143,15 @@ pub fn build_snapshot(
             excluded += 1;
             continue;
         }
+        // Legacy turns without format evidence cannot be attributed to a
+        // specific training prompt. Never fabricate a current format for them.
+        let Some(format_id) = tv
+            .prompt_format_id
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            continue;
+        };
         let Some(prompt_blob) = tv.prompt_blob_sha256.clone() else {
             continue;
         };
@@ -195,10 +204,7 @@ pub fn build_snapshot(
             schema: EXAMPLE_SCHEMA_VERSION.to_owned(),
             id: format!("ex_{}", tv.turn_id),
             conversation_id: tv.conversation_id.clone(),
-            prompt_format_id: tv
-                .prompt_format_id
-                .clone()
-                .unwrap_or_else(|| "isr-pc-v2:route_json".to_owned()),
+            prompt_format_id: format_id.clone(),
             context_messages_blob: prompt_blob.clone(),
             chosen: chosen.clone(),
             rejected: rejected.clone(),

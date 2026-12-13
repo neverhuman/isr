@@ -57,6 +57,8 @@ async fn run() -> Result<(), String> {
     attached.extend(hub.attach_configured_servers(&cfg.mcp.server, &rt));
     if !attached.is_empty() {
         let leaves = hub.refresh_world_state(&rt);
+        let recovered = hub.reconcile_pending(&rt).await?;
+        eprintln!("[isrd] recovered {recovered} operation receipts");
         eprintln!(
             "[isrd] attached built-in TS MCP servers {:?} ({leaves} ambient state resources loaded)",
             attached

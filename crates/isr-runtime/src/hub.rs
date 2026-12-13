@@ -4,6 +4,15 @@ use isr_core::feed::{self, Batch, Delta, Entity, Op, Snapshot};
 use std::collections::BTreeSet;
 use std::time::Instant;
 
+pub(super) fn stale_audit(value: &Value) -> bool {
+    value
+        .get("score_freshness")
+        .is_some_and(|s| !matches!(s.as_str(), Some("current" | "fresh")))
+        || value.get("current_head_sha").is_some_and(|h| {
+            !h.as_str().is_some_and(|sha| !sha.trim().is_empty()) || h != &value["head_sha"]
+        })
+}
+
 #[derive(Default)]
 struct Link {
     generation: String,
@@ -288,14 +297,7 @@ impl Hub {
             world.remove(&path);
         }
         for (path, l) in b.puts {
-            let stale_evidence = l
-                .value
-                .get("score_freshness")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !matches!(s, "current" | "fresh"))
-                || l.value
-                    .get("current_head_sha")
-                    .is_some_and(|h| !h.is_string() || h != &l.value["head_sha"]);
+            let stale_evidence = stale_audit(&l.value);
             if l.actions.is_empty() || l.unknown || stale_evidence {
                 link.actions.remove(&path);
             } else {
@@ -822,5 +824,25 @@ impl Hub {
             return Err("ambiguous or changed subject".into());
         }
         Ok(a.digest.clone())
+    }
+}
+
+#[cfg(test)]
+mod audit_tests {
+    use super::*;
+
+    #[test]
+    fn stale_heads_and_malformed_scores_never_authorize_a_shortcut_or_action() {
+        for invalid in [
+            json!({"head_sha":"a","current_head_sha":"b","score_freshness":"current"}),
+            json!({"score_freshness":null}),
+            json!({"head_sha":"","current_head_sha":""}),
+            json!({"score_freshness":"expired"}),
+        ] {
+            assert!(stale_audit(&invalid));
+        }
+        assert!(!stale_audit(
+            &json!({"head_sha":"a","current_head_sha":"a","score_freshness":"fresh"})
+        ));
     }
 }

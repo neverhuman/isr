@@ -80,6 +80,7 @@ pub(super) struct Program {
     pub readings: Vec<String>,
     pub misses: u8,
     pub clean: u8,
+    pub comparisons: super::review::Comparisons,
     pub variant: usize,
     reads: Vec<String>,
     max_age: u64,
@@ -131,6 +132,9 @@ impl Program {
             "demoted" | "quarantined" => Status::Quarantined,
             _ => return Err("invalid reflex lifecycle".into()),
         };
+        if spec.id.starts_with("faq.mined.") && status == Status::Active {
+            return Err("mined answers require independent review".into());
+        }
         let m = spec.matching;
         let min_score = m.min_score.unwrap_or(0.88);
         let min_margin = m.min_margin.unwrap_or(0.12);
@@ -217,6 +221,7 @@ impl Program {
             readings: Vec::new(),
             misses: 0,
             clean: 0,
+            comparisons: Default::default(),
             variant: 0,
             reads,
             max_age: binding.max_staleness_ms,

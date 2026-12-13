@@ -27,14 +27,40 @@ function tryExec(bin: string, args: readonly string[], timeoutMs = 2000): string
   }
 }
 
+function isRecord(row: unknown): row is Record<string, unknown> {
+  return typeof row === "object" && row !== null && !Array.isArray(row);
+}
+
+function count(n: unknown): n is number {
+  return typeof n === "number" && Number.isSafeInteger(n) && n >= 0;
+}
+
+function isRun(row: unknown): row is FleetRunStatus {
+  return isRecord(row) && typeof row["run_id"] === "string" && row["run_id"].length > 0 &&
+    typeof row["node"] === "string" && typeof row["phase"] === "string" &&
+    count(row["completed"]) && count(row["total"]) && row["completed"] <= row["total"] &&
+    count(row["revision"]) && typeof row["updated_at"] === "string" &&
+    Number.isFinite(Date.parse(row["updated_at"]));
+}
+
+export function parseRuns(raw: unknown): Map<string, FleetRunStatus> | null {
+  if (!isRecord(raw)) return null;
+  const runs = new Map<string, FleetRunStatus>();
+  for (const [key, value] of Object.entries(raw)) {
+    const node = key.trim().toLowerCase();
+    if (!node || runs.has(node) || !isRun(value) || value.node.toLowerCase() !== node) return null;
+    runs.set(node, value);
+  }
+  return runs;
+}
+
 function loadRunsFromDisk(): Map<string, FleetRunStatus> | null {
   const dataDir = process.env["ISR_DATA_DIR"];
   if (dataDir === undefined || dataDir.trim().length === 0) return null;
   const runsPath = path.join(dataDir, "fleet-runs.json");
   if (!fs.existsSync(runsPath)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(runsPath, "utf8")) as Record<string, FleetRunStatus>;
-    return new Map(Object.entries(raw).map(([k, v]) => [k.toLowerCase(), v]));
+    return parseRuns(JSON.parse(fs.readFileSync(runsPath, "utf8")));
   } catch {
     return null;
   }

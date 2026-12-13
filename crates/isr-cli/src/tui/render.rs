@@ -98,7 +98,11 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
 
     // Protected Second-Channel Approval Card Modal (if an approval awaits owner confirmation)
     if let Some(appr) = app.pending_approvals.first() {
-        render_approval_modal(f, area, appr, p);
+        if appr.id.starts_with("plugin_") {
+            render_plugin_review(f, area, appr, p);
+        } else {
+            render_approval_modal(f, area, appr, p);
+        }
     }
 
     // Command Palette Modal (Ctrl+P or '/')
@@ -237,8 +241,10 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         Span::raw("   "),
         Span::styled(
             format!(
-                "Sleep {:2.0}% · CPU {:.1}% · {:.0}MB · {}Hz",
-                pw.sleep_duty_pct, pw.cpu_pct, pw.rss_mb, pw.current_fps
+                "Sleep {:2.0}% · {} · {}Hz",
+                pw.sleep_duty_pct,
+                pw.display_usage(),
+                pw.current_fps
             ),
             Style::default().fg(p.user),
         ),
@@ -380,8 +386,10 @@ fn render_zen_presence(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette
         )),
         Line::from(Span::styled(
             format!(
-                "Sleep {:2.0}% · Wakes {} · CPU {:.1}% · {:.0} MB",
-                app.power.sleep_duty_pct, app.power.wake_count, app.power.cpu_pct, app.power.rss_mb
+                "Sleep {:2.0}% · Wakes {} · {}",
+                app.power.sleep_duty_pct,
+                app.power.wake_count,
+                app.power.display_usage()
             ),
             Style::default().fg(p.user),
         )),
@@ -932,13 +940,70 @@ fn render_command_palette(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pale
     );
 }
 
+// Use the same bounded, untruncated layout for rendering and arming consent.
+// Escape control and non-ASCII characters so an argument cannot reorder the UI.
+fn plugin_lines(area: Rect, appr: &isr_runtime::PendingApproval) -> Option<Vec<String>> {
+    let width = usize::from(area.width.min(100).saturating_sub(2));
+    if width < 40 || area.height < 6 {
+        return None;
+    }
+    let encoded = serde_json::to_string_pretty(&appr.args).ok()?;
+    if encoded.len() > 4096 {
+        return None;
+    }
+    let mut lines = Vec::new();
+    for line in std::iter::once(appr.tool_name.as_str()).chain(encoded.lines()) {
+        let literal: String = line.chars().flat_map(|c| c.escape_default()).collect();
+        for part in literal.as_bytes().chunks(width) {
+            lines.push(std::str::from_utf8(part).ok()?.to_owned());
+        }
+    }
+    lines.push("Shift+A to approve, Shift+D to deny".into());
+    (lines.len() + 2 <= usize::from(area.height)).then_some(lines)
+}
+
+pub(super) fn displayed_plugin(area: Rect, app: &AppState) -> Option<String> {
+    let appr = app.pending_approvals.first()?;
+    if app.command_palette_open || !appr.id.starts_with("plugin_") {
+        return None;
+    }
+    plugin_lines(area, appr).map(|_| appr.id.clone())
+}
+
+fn render_plugin_review(
+    f: &mut Frame<'_>,
+    area: Rect,
+    appr: &isr_runtime::PendingApproval,
+    p: Palette,
+) {
+    let lines = plugin_lines(area, appr).unwrap_or_else(|| {
+        vec![
+            "Approval blocked. Enlarge the terminal.".into(),
+            "Shift+D to deny".into(),
+        ]
+    });
+    let w = area.width.min(100);
+    let h = area.height.min(lines.len() as u16 + 2);
+    let rect = Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    );
+    let block = Block::bordered()
+        .title(" Review owner action ")
+        .style(Style::default().fg(p.warn).bg(p.panel));
+    f.render_widget(Clear, rect);
+    f.render_widget(Paragraph::new(lines.join("\n")).block(block), rect);
+}
+
 fn render_approval_modal(
     f: &mut Frame<'_>,
     area: Rect,
     appr: &isr_runtime::PendingApproval,
     p: Palette,
 ) {
-    let w = area.width.clamp(50, 74);
+    let w = area.width.min(74);
     let h = 8u16.min(area.height);
     let rect = Rect {
         x: area.x + area.width.saturating_sub(w) / 2,

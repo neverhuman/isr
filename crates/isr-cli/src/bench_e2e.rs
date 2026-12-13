@@ -97,7 +97,7 @@ pub struct TurnE2eRecord {
     pub tts_underrun_count: usize,
     pub tts_min_headroom_ms: f64,
     pub output_audio_s: f64,
-    pub peak_rss_mb: f64,
+    pub peak_rss_mb: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -535,7 +535,7 @@ pub async fn run_bench_e2e(cfg: IsrConfig, opts: BenchE2eOptions) -> Result<(), 
                 0.0
             },
             output_audio_s,
-            peak_rss_mb: read_peak_rss_mb(),
+            peak_rss_mb: crate::power::peak_rss_mb(),
         };
 
         if let Some(w) = jsonl_writer.as_mut() {
@@ -697,25 +697,6 @@ fn percentile(sorted: &[f64], p: f64) -> f64 {
     sorted[lo] * (1.0 - frac) + sorted[hi] * frac
 }
 
-fn read_peak_rss_mb() -> f64 {
-    // SAFETY: `libc::rusage` is a plain C POD struct where all-zero bits are a valid value.
-    let mut ru: libc::rusage = unsafe { std::mem::zeroed() };
-    // SAFETY: `getrusage(RUSAGE_SELF, ...)` writes into a valid aligned `rusage` struct.
-    let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) };
-    if rc != 0 {
-        return 0.0;
-    }
-    let maxrss = ru.ru_maxrss.max(0) as f64;
-    #[cfg(target_os = "macos")]
-    {
-        maxrss / (1024.0 * 1024.0)
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        maxrss / 1024.0
-    }
-}
-
 fn build_summary_json(
     cfg: &IsrConfig,
     opts: &BenchE2eOptions,
@@ -754,10 +735,7 @@ fn build_summary_json(
         .iter()
         .filter(|r| r.terminal_status != "ok" && !r.premature_cutoff)
         .count();
-    let peak_rss = all
-        .iter()
-        .map(|r| r.peak_rss_mb)
-        .fold(0.0f64, |a, b| a.max(b));
+    let peak_rss = all.iter().filter_map(|r| r.peak_rss_mb).reduce(f64::max);
 
     serde_json::json!({
         "config": {

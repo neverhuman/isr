@@ -337,9 +337,10 @@ fn run_loop(
         let (draw_interval, _fps) =
             AdaptiveCadence::poll_interval(app.state, app.input_mode || app.command_palette_open);
         if last_draw.elapsed() >= draw_interval {
-            terminal
+            let frame = terminal
                 .draw(|f| render::draw(f, app))
                 .map_err(|e| e.to_string())?;
+            app.displayed_plugin = render::displayed_plugin(frame.area, app);
             last_draw = Instant::now();
         }
 
@@ -417,8 +418,8 @@ pub fn run_smoke_render() -> Result<(), String> {
         app.dataset_reviewed = 11;
         app.dataset_interrupted = 3;
         app.power = PowerSnapshot {
-            cpu_pct: 0.4,
-            rss_mb: 168.0,
+            cpu_pct: Some(0.4),
+            rss_mb: Some(168.0),
             sleep_duty_pct: 88.5,
             current_fps: 4,
             wake_count: 7,

@@ -12,8 +12,9 @@ mod finality;
 pub use finality::Finality;
 mod gateway;
 mod hub;
+mod memory;
 mod shortcuts;
-pub use gateway::Dispatch;
+pub use gateway::{Dispatch, PendingReceipt};
 mod link;
 pub use link::local_endpoint;
 
@@ -930,7 +931,9 @@ impl RuntimeHandle {
         cited_seq: Option<u64>,
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
-        let Some(action) = match_reflex(utterance) else {
+        let action =
+            match_reflex(utterance).or_else(|| self.state.lock().ok()?.cards.command(utterance));
+        let Some(action) = action else {
             let Some(answer) = self.local_answer(utterance, turn_id, cited_seq)? else {
                 return Ok(None);
             };
@@ -1197,6 +1200,7 @@ impl RuntimeHandle {
                 | PolicyDecision::RequireSecondChannel { ref prompt } => {
                     let is_second = matches!(decision, PolicyDecision::RequireSecondChannel { .. });
                     let appr_id = format!("appr_{}", &Uuid::new_v4().simple().to_string()[..8]);
+                    guard.reserve_approval()?;
                     guard.pending_approvals.insert(
                         appr_id.clone(),
                         PendingApproval {
@@ -1344,11 +1348,14 @@ impl RuntimeHandle {
     }
 
     pub fn list_pending_approvals(&self) -> Result<Vec<PendingApproval>, String> {
-        let guard = self
+        let mut guard = self
             .state
             .lock()
             .map_err(|_| "runtime mutex poisoned".to_owned())?;
-        Ok(guard.pending_approvals.values().cloned().collect())
+        guard.expire_plugin_approvals();
+        let mut items: Vec<_> = guard.pending_approvals.values().cloned().collect();
+        items.sort_by_key(|a| a.created_at);
+        Ok(items)
     }
 
     pub fn resolve_approval(
@@ -1902,177 +1909,6 @@ impl RuntimeHandle {
             ));
         }
         Ok(())
-    }
-
-    pub fn propose_memory(
-        &self,
-        text: &str,
-        proposer: &str,
-        turn_id: &str,
-        user_explicit: bool,
-    ) -> Result<String, String> {
-        let (id, state, sid, cid, gen) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "runtime mutex poisoned".to_owned())?;
-            let id = guard
-                .memory
-                .propose(MemoryKind::Fact, text, proposer, turn_id, user_explicit);
-            let st = guard
-                .memory
-                .get(&id)
-                .map(|m| m.state)
-                .unwrap_or(MemoryPromotionState::Shadow);
-            (
-                id,
-                st,
-                guard.session_id.clone(),
-                guard.conversation_id.clone(),
-                guard.generation_id,
-            )
-        };
-        self.tape.append(
-            sid,
-            cid,
-            Some(turn_id.to_owned()),
-            gen,
-            new_trace_id(),
-            proposer,
-            TapePayload::MemoryTransition {
-                item_id: id.clone(),
-                text: text.to_owned(),
-                state,
-                evidence_turn_ids: vec![turn_id.to_owned()],
-                proposer: proposer.to_owned(),
-            },
-        )?;
-        Ok(id)
-    }
-
-    pub fn promote_memory(&self, id: &str, actor: &str) -> Result<(), String> {
-        let (text, evidence, sid, cid, gen) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "runtime mutex poisoned".to_owned())?;
-            guard.memory.promote(id, actor)?;
-            let entry = guard
-                .memory
-                .get(id)
-                .ok_or_else(|| format!("memory '{id}' missing"))?;
-            (
-                entry.text.clone(),
-                entry.evidence_turn_ids.clone(),
-                guard.session_id.clone(),
-                guard.conversation_id.clone(),
-                guard.generation_id,
-            )
-        };
-        self.tape.append(
-            sid,
-            cid,
-            None,
-            gen,
-            new_trace_id(),
-            actor,
-            TapePayload::MemoryTransition {
-                item_id: id.to_owned(),
-                text,
-                state: MemoryPromotionState::Promoted,
-                evidence_turn_ids: evidence,
-                proposer: actor.to_owned(),
-            },
-        )?;
-        Ok(())
-    }
-
-    pub fn quarantine_memory(&self, id: &str, actor: &str) -> Result<(), String> {
-        let (text, evidence, sid, cid, gen) = {
-            let mut guard = self
-                .state
-                .lock()
-                .map_err(|_| "runtime mutex poisoned".to_owned())?;
-            guard.memory.quarantine(id, actor)?;
-            let entry = guard
-                .memory
-                .get(id)
-                .ok_or_else(|| format!("memory '{id}' missing"))?;
-            (
-                entry.text.clone(),
-                entry.evidence_turn_ids.clone(),
-                guard.session_id.clone(),
-                guard.conversation_id.clone(),
-                guard.generation_id,
-            )
-        };
-        self.tape.append(
-            sid,
-            cid,
-            None,
-            gen,
-            new_trace_id(),
-            actor,
-            TapePayload::MemoryTransition {
-                item_id: id.to_owned(),
-                text,
-                state: MemoryPromotionState::Quarantined,
-                evidence_turn_ids: evidence,
-                proposer: actor.to_owned(),
-            },
-        )?;
-        Ok(())
-    }
-
-    pub fn list_memories(&self) -> Result<Vec<MemoryEntry>, String> {
-        let guard = self
-            .state
-            .lock()
-            .map_err(|_| "runtime mutex poisoned".to_owned())?;
-        Ok(guard.memory.all().to_vec())
-    }
-
-    pub fn search_memory(&self, query: &str, limit: usize) -> Result<Vec<MemoryEntry>, String> {
-        let mut guard = self
-            .state
-            .lock()
-            .map_err(|_| "runtime mutex poisoned".to_owned())?;
-        Ok(guard.memory.retrieve_facts(query, limit))
-    }
-
-    pub fn record_human_label(
-        &self,
-        target_turn_id: &str,
-        decision: &str,
-        edited_text: Option<String>,
-        blind_pair_choice: Option<String>,
-        actor: &str,
-    ) -> Result<TapeEvent, String> {
-        let (sid, cid, gen) = {
-            let guard = self
-                .state
-                .lock()
-                .map_err(|_| "runtime mutex poisoned".to_owned())?;
-            (
-                guard.session_id.clone(),
-                guard.conversation_id.clone(),
-                guard.generation_id,
-            )
-        };
-        self.tape.append(
-            sid,
-            cid,
-            Some(target_turn_id.to_owned()),
-            gen,
-            new_trace_id(),
-            actor,
-            TapePayload::HumanLabel {
-                target_turn_id: target_turn_id.to_owned(),
-                decision: decision.to_owned(),
-                edited_text,
-                blind_pair_choice,
-            },
-        )
     }
 
     pub fn query_tape(&self, q: &TapeQuery) -> Result<Vec<TapeEvent>, String> {
@@ -3555,6 +3391,7 @@ fn execute_builtin_v1(
             })
         }
         "hub.approvals" => {
+            state.expire_plugin_approvals();
             let items: Vec<&PendingApproval> = state.pending_approvals.values().collect();
             let spoken = if items.is_empty() {
                 "No pending approvals.".to_owned()

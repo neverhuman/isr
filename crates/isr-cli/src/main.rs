@@ -347,10 +347,11 @@ async fn run() -> Result<(), String> {
             bench_interrupt::run_bench_interrupt(cfg, &wav)
         }
         "inspect-interrupts" => {
-            let log_path = get_opt("--log")
-                .map(PathBuf::from)
-                .or(cfg.interrupt_log_path.clone())
-                .unwrap_or_else(|| cfg.data_dir.join("logs/interrupts.jsonl"));
+            let log_path = match (get_opt("--log"), cfg.interrupt_log_path) {
+                (Some(path), _) => PathBuf::from(path),
+                (None, Some(configured)) => configured,
+                (None, None) => cfg.data_dir.join("logs/interrupts.jsonl"),
+            };
             let last_n = get_opt("--last")
                 .map(|s| s.parse::<usize>().map_err(|e| format!("--last: {e}")))
                 .transpose()?

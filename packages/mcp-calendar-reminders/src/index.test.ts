@@ -74,3 +74,20 @@ test("mcp-calendar-reminders persists events & reminders durably and supports up
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("a corrupt or ambiguous calendar is never replaced by empty state", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "isr-calendar-invalid-"));
+  const store = path.join(dir, "calendar.json");
+  const event = { id: "same", title: "Lunch", start: "noon" };
+  try {
+    for (const data of ["{", "null", JSON.stringify({ events: [event, event], reminders: [] }),
+      JSON.stringify({ events: [null], reminders: [] }),
+      JSON.stringify({ events: [], reminders: [{ id: "a", text: "call", done: 0 }] })]) {
+      fs.writeFileSync(store, data);
+      assert.throws(() => buildCalendarServer(store));
+      assert.equal(fs.readFileSync(store, "utf8"), data);
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true });
+  }
+});

@@ -92,8 +92,8 @@ pub struct VoiceOrchestrator {
     runtime: Option<RuntimeHandle>,
     voice_rx: Option<tokio::sync::broadcast::Receiver<LiveVoiceCommand>>,
     mcp_hub: McpClientHub,
-    pending_mcp_tx: tokio::sync::mpsc::UnboundedSender<PendingMcpResult>,
-    pending_mcp_rx: tokio::sync::mpsc::UnboundedReceiver<PendingMcpResult>,
+    pending_mcp_tx: mpsc::Sender<PendingMcpResult>,
+    pending_mcp_rx: mpsc::Receiver<PendingMcpResult>,
     last_hub_sync: Instant,
     last_power_publish: Instant,
     edit_gate: isr_runtime::Finality,
@@ -396,6 +396,13 @@ impl VoiceOrchestrator {
                             .extend(mcp_hub.attach_configured_servers(&configured_servers, &rt));
                         if !attached.is_empty() {
                             let _ = mcp_hub.refresh_world_state(&rt);
+                            let recovery = mcp_hub.clone();
+                            let runtime = rt.clone();
+                            tokio::spawn(async move {
+                                if recovery.reconcile_pending(&runtime).await.is_err() {
+                                    eprintln!("Unable to read pending tool receipts");
+                                }
+                            });
                         }
                         app.connected_mcp_servers = attached;
                     }
@@ -425,7 +432,7 @@ impl VoiceOrchestrator {
                 None
             }
         };
-        let (pending_mcp_tx, pending_mcp_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (pending_mcp_tx, pending_mcp_rx) = mpsc::channel(32);
 
         let orch = Self {
             cfg,
@@ -619,16 +626,27 @@ impl VoiceOrchestrator {
         let mut to_speak: Option<String> = None;
         if let Some(rt) = &self.runtime {
             if approve && first.id.starts_with("plugin_") {
+                if app.command_palette_open || app.displayed_plugin.as_ref() != Some(&first.id) {
+                    app.status_toast =
+                        Some("Review the complete owner action before approving.".into());
+                    return;
+                }
+                app.displayed_plugin = None;
+                // Reserve before consuming consent. Both running calls and queued replies
+                // count toward the same limit, without blocking an audio tick.
+                let Ok(slot) = self.pending_mcp_tx.clone().try_reserve_owned() else {
+                    app.status_toast = Some("Tool queue busy. Approval still pending.".into());
+                    return;
+                };
                 match rt.confirm_plugin_from_tui(&first.id) {
                     Ok(dispatch) => {
                         let hub = self.mcp_hub.clone();
                         let runtime = rt.clone();
-                        let tx = self.pending_mcp_tx.clone();
                         let generation = self.sink.begin_turn();
                         tokio::spawn(async move {
                             let t = Instant::now();
                             let res = hub.call_namespaced_async(&runtime, dispatch, 4000).await;
-                            let _ = tx.send((
+                            slot.send((
                                 first.turn_id.unwrap_or_default(),
                                 first.tool_name,
                                 generation,
@@ -999,7 +1017,8 @@ impl VoiceOrchestrator {
         if self.last_power_publish.elapsed() >= Duration::from_millis(500) {
             if let Some(rt) = &self.runtime {
                 let p = app.power;
-                let _ = rt.publish_power(p.cpu_pct, p.rss_mb, p.sleep_duty_pct, p.wake_count);
+                let _ =
+                    rt.publish_process_sample(p.cpu_pct, p.rss_mb, p.sleep_duty_pct, p.wake_count);
             }
             self.last_power_publish = Instant::now();
         }
@@ -2223,11 +2242,12 @@ impl VoiceOrchestrator {
                                             format!("err:{other}")
                                         }
                                     }
-                                } else {
+                                } else if let Ok(slot) =
+                                    self.pending_mcp_tx.clone().try_reserve_owned()
+                                {
                                     // Non-blocking async MCP call with 4s timeout (never stalls 50Hz audio/TUI!)
                                     let runtime = rt.clone();
                                     let hub = self.mcp_hub.clone();
-                                    let tx = self.pending_mcp_tx.clone();
                                     let tid = act.turn_id.clone();
                                     let gen_id = act.gen;
                                     let tname = other.to_owned();
@@ -2245,12 +2265,16 @@ impl VoiceOrchestrator {
                                             Err(e) => Err(e),
                                         };
                                         let ms = t0.elapsed().as_secs_f64() * 1000.0;
-                                        let _ = tx.send((tid, tname, gen_id, res, ms));
+                                        slot.send((tid, tname, gen_id, res, ms));
                                     });
                                     format!("mcp:{other}")
+                                } else {
+                                    app.status_toast =
+                                        Some("Tool queue busy. Request not sent.".into());
+                                    format!("busy:{other}")
                                 }
                             } else {
-                                format!("mcp:{other}")
+                                format!("unavailable:{other}")
                             }
                         }
                         other => other.to_owned(),
@@ -2859,9 +2883,11 @@ fn format_mcp_tool_speech(tool_name: &str, ok: bool, val: &serde_json::Value) ->
                 format!("You have {count} upcoming events on your schedule.")
             }
         }
-        "jeryu.review" | "jeryu.pr_review" | "admiralty.order_approve" => match payload["status"]
-            .as_str()
-        {
+        "admiralty.order_approve" if payload["detail"]["state"] == "running" => {
+            "Admiralty confirmed the plan approval.".into()
+        }
+        "admiralty.order_approve" => "The outcome is still unknown.".into(),
+        "jeryu.review" | "jeryu.pr_review" => match payload["status"].as_str() {
             Some("succeeded") => "The owner service confirmed the requested action.".into(),
             Some("failed" | "rejected") => "The owner service did not accept the action.".into(),
             _ => "The outcome is still unknown.".into(),
