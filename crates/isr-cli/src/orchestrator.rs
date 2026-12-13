@@ -99,6 +99,7 @@ pub struct VoiceOrchestrator {
     last_hub_sync: Instant,
     last_power_publish: Instant,
     edit_gate: isr_runtime::Finality,
+    edit_nonce: String,
     private_mode: bool,
     last_dropped_chunks: u64,
 }
@@ -436,6 +437,7 @@ impl VoiceOrchestrator {
             last_hub_sync: Instant::now(),
             last_power_publish: Instant::now(),
             edit_gate: Default::default(),
+            edit_nonce: String::new(),
             private_mode: false,
             last_dropped_chunks: 0,
         };
@@ -886,7 +888,7 @@ impl VoiceOrchestrator {
                     if ok {
                         if let Some(rt) = &self.runtime {
                             app.status_toast = rt
-                                .confirmed_dictation(&refinement.commit_text)
+                                .confirmed_dictation(&self.edit_nonce, &refinement.commit_text)
                                 .unwrap_or_else(Some);
                             app.editor = rt.editor_view();
                         }
@@ -1609,6 +1611,7 @@ impl VoiceOrchestrator {
                         | "undo sentence"
                 );
                 if editing && samples.is_some() && !control {
+                    self.edit_nonce = rt.editor_view().map(|v| v.nonce).unwrap_or_default();
                     self.edit_gate.stage(
                         &self.session_id,
                         &turn_id,

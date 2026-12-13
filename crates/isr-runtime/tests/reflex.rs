@@ -94,3 +94,24 @@ fn fresh_telemetry_bypasses_without_inventing_watts() {
         Ok(Decision::Hit { .. })
     ));
 }
+
+#[test]
+fn two_owner_clients_cannot_overwrite_the_same_revision() {
+    let dir = tempfile::tempdir().expect("dir");
+    let rt = start(&dir);
+    let v = rt.editor_request(None, None).expect("read");
+    let next = rt
+        .editor_request(v["revision"].as_str(), Some("edit mission"))
+        .expect("edit");
+    assert!(rt
+        .editor_request(v["revision"].as_str(), Some("other"))
+        .is_err());
+    rt.owner_edit("test", true).expect("local");
+    assert!(rt
+        .editor_request(next["revision"].as_str(), Some("save"))
+        .is_err());
+    assert_eq!(
+        rt.editor_request(None, None).expect("refresh")["additions"],
+        "test\n"
+    );
+}

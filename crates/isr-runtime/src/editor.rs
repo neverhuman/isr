@@ -84,6 +84,7 @@ struct Draft {
     mirrors: [Option<String>; 2],
 }
 pub(super) struct Editor {
+    nonce: String,
     root: PathBuf,
     pair: Pair,
     draft: Option<Draft>,
@@ -124,6 +125,7 @@ impl Editor {
             root,
             pair: Pair::default(),
             draft: None,
+            nonce: Uuid::new_v4().to_string(),
         };
         if let Some(hash) = this.current()? {
             this.pair = this.revision(&hash)?;
@@ -223,6 +225,8 @@ impl Editor {
         Ok(format!("{} saved.", doc.file().trim_end_matches(".md")))
     }
     fn handle(&mut self, text: &str, final_key: bool) -> Result<Option<String>, String> {
+        self.nonce = Uuid::new_v4().to_string();
+
         let q = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
         let doc = match q.as_str() {
             "edit personality" | "update personality" | "edit style" => Some(Doc::Personality),
@@ -388,6 +392,7 @@ impl RuntimeHandle {
 
 #[derive(Clone, Debug)]
 pub struct EditorView {
+    pub nonce: String,
     pub document: String,
     pub revision: String,
     pub current: String,
@@ -402,6 +407,7 @@ impl RuntimeHandle {
         let editor = self.editor.lock().ok()?;
         let draft = editor.draft.as_ref()?;
         Some(EditorView {
+            nonce: editor.nonce.clone(),
             document: draft.doc.file().into(),
             revision: draft.base[..10].into(),
             current: editor.pair.text(draft.doc).into(),
@@ -437,18 +443,19 @@ impl RuntimeHandle {
     }
     pub fn suspend_editor(&self) {
         if let Ok(mut editor) = self.editor.lock() {
+            editor.nonce = Uuid::new_v4().to_string();
             if let Some(d) = editor.draft.as_mut() {
                 d.reviewed = None
             }
         }
     }
     // Voice can supply a clause after live and committed text agree. It cannot save or discard.
-    pub fn confirmed_dictation(&self, text: &str) -> Result<Option<String>, String> {
+    pub fn confirmed_dictation(&self, nonce: &str, text: &str) -> Result<Option<String>, String> {
         if self.is_private_mode()? {
             return Err("Editor paused.".into());
         }
         let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
-        if editor.draft.is_none() {
+        if editor.nonce != nonce || editor.draft.is_none() {
             return Err("No active editor.".into());
         }
         let command = text.trim().trim_end_matches(['.', '!', '?']).to_lowercase();
@@ -459,5 +466,44 @@ impl RuntimeHandle {
             return editor.handle(text, false);
         }
         editor.handle(text, true)
+    }
+}
+
+impl RuntimeHandle {
+    /// Only available to an independently authenticated owner surface. Every event
+    /// consumes the previous revision token, including discard and reopen.
+    pub fn editor_request(
+        &self,
+        revision: Option<&str>,
+        text: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
+        if self.is_private_mode()? {
+            return Err("Editor paused.".into());
+        }
+        let reply = if let Some(input) = text {
+            if revision != Some(editor.nonce.as_str()) {
+                return Err("Editor conflict. Refresh the draft.".into());
+            }
+            if input.trim().is_empty() || input.len() > 16384 {
+                return Err("Invalid edit.".into());
+            }
+            let msg = editor
+                .handle(input, true)?
+                .ok_or("Unsupported editor request.")?;
+            self.state.lock().map_err(|_| "runtime lock")?.profile_rules = editor.rules();
+            Some(msg)
+        } else {
+            None
+        };
+        let draft = editor.draft.as_ref();
+        Ok(json!({
+            "revision":editor.nonce,
+            "document":draft.map(|d|d.doc.file()),
+            "current":draft.map(|d|editor.pair.text(d.doc)).unwrap_or_default(),
+            "additions":draft.map(|d|d.notes.concat()).unwrap_or_default(),
+            "review":draft.is_some_and(|d|d.reviewed.is_some()),
+            "reply":reply
+        }))
     }
 }
