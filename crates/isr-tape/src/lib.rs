@@ -49,6 +49,11 @@ CREATE INDEX IF NOT EXISTS idx_events_conv ON events(conversation_id, seq);
 CREATE INDEX IF NOT EXISTS idx_events_lane ON events(lane, seq);
 CREATE INDEX IF NOT EXISTS idx_events_kind ON events(kind, seq);
 
+CREATE INDEX IF NOT EXISTS idx_gateway_terminal
+  ON events(json_extract(raw_json, '$.payload.operation_id'))
+  WHERE src='isr-gateway' AND kind='tool.result'
+    AND json_extract(raw_json, '$.payload.outcome_unknown')=0;
+
 CREATE TABLE IF NOT EXISTS tombstones (
     target_id TEXT PRIMARY KEY,
     target_kind TEXT NOT NULL,
@@ -668,6 +673,12 @@ impl TapeStore {
         Ok(pending.into_values().collect())
     }
 
+    /// Terminal outcomes include owner rejections. A lost reply remains recoverable.
+    pub fn gateway_resolved(&self, operation: &str) -> Result<bool, String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        gateway_resolved(&guard.conn, operation)
+    }
+
     pub fn dispatched_plugins(&self) -> Result<std::collections::BTreeSet<String>, String> {
         Ok(self
             .query_by_kind("tool.call", i64::MAX as usize, true)?
@@ -977,6 +988,17 @@ impl TapeStore {
     }
 }
 
+fn gateway_resolved(conn: &Connection, operation: &str) -> Result<bool, String> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM events WHERE src='isr-gateway' AND kind='tool.result'
+         AND json_extract(raw_json, '$.payload.outcome_unknown')=0
+         AND json_extract(raw_json, '$.payload.operation_id')=?1)",
+        [operation],
+        |r| r.get(0),
+    )
+    .map_err(|e| e.to_string())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn append_locked(
     guard: &mut TapeInner,
@@ -989,6 +1011,15 @@ fn append_locked(
     payload: TapePayload,
     batch: Option<&isr_core::feed::Batch>,
 ) -> Result<TapeEvent, String> {
+    // Check and append under the same writer lock. Overlapping recovery
+    // passes cannot journal conflicting terminal outcomes for one effect.
+    if src == "isr-gateway" {
+        if let TapePayload::ToolResult { operation_id, .. } = &payload {
+            if operation_id.len() == 64 && gateway_resolved(&guard.conn, operation_id)? {
+                return Err("operation already resolved".into());
+            }
+        }
+    }
     let seq = guard.next_seq;
     let prev = guard.last_sha256.clone();
     let t_mono_ns = guard.started_at.elapsed().as_nanos() as u64;

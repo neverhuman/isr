@@ -7,6 +7,7 @@ pub struct Dispatch {
     tool: String,
     args: Value,
     operation: String,
+    card_sha256: String,
     turn: String,
 }
 /// A recovery handle exposes only the read. The original effect cannot be sent again.
@@ -21,13 +22,15 @@ impl PendingReceipt {
     }
 
     pub fn can_lookup(&self, rt: &RuntimeHandle) -> Result<bool, String> {
-        if rt.tape.is_tombstoned(&self.original.turn)? {
+        if rt.tape.is_tombstoned(&self.original.turn)?
+            || rt.tape.gateway_resolved(self.original.operation())?
+        {
             return Ok(false);
         }
         let state = rt.state.lock().map_err(|_| "runtime poisoned")?;
         Ok(!state.private_mode
-            && state.tools.is_pin_valid(self.original.tool())
-            && state.tools.is_pin_valid(self.read.tool())
+            && self.original.still_pinned(&state.tools)
+            && self.read.still_pinned(&state.tools)
             && state
                 .tools
                 .get(self.read.tool())
@@ -61,6 +64,13 @@ impl PendingReceipt {
 }
 
 impl Dispatch {
+    fn still_pinned(&self, tools: &isr_tools::ToolRegistry) -> bool {
+        tools.is_pin_valid(&self.tool)
+            && tools
+                .get(&self.tool)
+                .is_some_and(|spec| spec.definition_sha256() == self.card_sha256)
+    }
+
     pub fn tool(&self) -> &str {
         &self.tool
     }
@@ -68,6 +78,15 @@ impl Dispatch {
         &self.args
     }
     pub fn recovery_request(&self, rt: &RuntimeHandle) -> Result<Dispatch, String> {
+        {
+            let state = rt.state.lock().map_err(|_| "runtime poisoned")?;
+            if !self.still_pinned(&state.tools) || state.private_mode {
+                return Err("operation authority changed".into());
+            }
+        }
+        if rt.tape.is_tombstoned(&self.turn)? || rt.tape.gateway_resolved(&self.operation)? {
+            return Err("operation erased or already resolved".into());
+        }
         let source = self.tool.split_once('.').ok_or("missing namespace")?.0;
         if self.operation.len() != 64 || !matches!(source, "admiralty" | "jeryu") {
             return Err("no recoverable effect".into());
@@ -227,6 +246,7 @@ impl RuntimeHandle {
                 }
             }
             let original = Dispatch {
+                card_sha256,
                 tool: tool_name,
                 args,
                 operation: operation_id,
@@ -416,6 +436,7 @@ impl RuntimeHandle {
         }
         Ok(Dispatch {
             tool: name.into(),
+            card_sha256: spec.definition_sha256(),
             args,
             operation,
             turn: turn.into(),
@@ -474,6 +495,7 @@ mod tests {
     #[test]
     fn approval_lookup_requires_exact_approved_order_plan_and_next_revision() {
         let dispatch = Dispatch {
+            card_sha256: String::new(),
             tool: "admiralty.order_approve".into(),
             args: json!({"order_id":"o1","expected_revision":"7","plan_revision":3}),
             operation: "a".repeat(64),

@@ -43,8 +43,16 @@ impl McpServer {
 
     pub fn handle_jsonrpc(&self, req: &Value) -> Value {
         let id = req.get("id").cloned().unwrap_or(Value::Null);
-        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-        let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
+        let Some(method) = req.get("method").and_then(Value::as_str) else {
+            return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32600,"message":"method must be a string"}});
+        };
+        let params = match req.get("params") {
+            Some(value) if value.is_object() => value,
+            None => &Value::Null,
+            Some(_) => {
+                return json!({"jsonrpc":"2.0","id":id,"error":{"code":-32602,"message":"MCP params must be an object"}})
+            }
+        };
 
         let result = match method {
             // 2025-11-25 compatibility handshake
@@ -79,11 +87,11 @@ impl McpServer {
                 "ttlMs": 60000,
                 "cacheScope": "private"
             })),
-            "tools/call" => self.dispatch_tool(&params),
+            "tools/call" => self.dispatch_tool(params),
             "resources/list" => Ok(json!({
                 "resources": outward_resource_definitions()
             })),
-            "resources/read" => self.read_resource(&params),
+            "resources/read" => self.read_resource(params),
             "prompts/list" => Ok(json!({
                 "prompts": [
                     { "name": "isr/voice-brain", "description": "Speak concisely through ISR (no markdown, front-loaded)." },
@@ -91,7 +99,7 @@ impl McpServer {
                     { "name": "isr/user-sim", "description": "Simulate realistic full-duplex user interruptions and backchannels." }
                 ]
             })),
-            "prompts/get" => self.get_prompt(&params),
+            "prompts/get" => self.get_prompt(params),
             other => Err((-32601, format!("method not found: {other}"))),
         };
 
@@ -1050,6 +1058,12 @@ mod tests {
         let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).expect("start rt");
         let srv = McpServer::new(rt.clone(), "claude-code");
 
+        for (bad, code) in [
+            (json!({"id":1,"method":false}), -32600),
+            (json!({"id":1,"method":"tools/call","params":[]}), -32602),
+        ] {
+            assert_eq!(srv.handle_jsonrpc(&bad)["error"]["code"], code);
+        }
         let disc = srv.handle_jsonrpc(&json!({"jsonrpc":"2.0","id":1,"method":"server/discover"}));
         assert_eq!(disc["result"]["protocolVersion"], MCP_PROTOCOL_LATEST);
 
