@@ -13,7 +13,7 @@ use isr_core::{
     step_tts_speed, BargeInMode, ChatMessage, ChatRole, DeliveryAlignment, DeliveryEvidenceGrade,
     FastBackend, InputEvidenceLevel, IsrConfig, LatencyStats, OverlapClass, PersonaConfig,
     RoutedTool, TapePayload, TapeWordConfidence, TurnOutcome, TurnRecord, TurnState,
-    DEFAULT_TTS_SPEED, MAX_TTS_SPEED, MIN_TTS_SPEED,
+    DEFAULT_TTS_SPEED,
 };
 use isr_floor::{classify_overlap, score_end_of_turn};
 use isr_llm::{
@@ -41,10 +41,14 @@ type EscalationSlot = (String, u64, mpsc::Receiver<Result<String, String>>);
 type PendingMcpResult = (String, String, u64, Result<serde_json::Value, String>, f64);
 
 struct ActiveTurn {
+    heard_seq: Option<u64>,
     turn_id: String,
     gen: u64,
     asr_live: String,
     prompt_messages: Vec<ChatMessage>,
+    served_state: String,
+    catalog: String,
+    route: String,
     memory_context: Vec<String>,
     endpoint_at: Instant,
     speaking_started_at: Option<Instant>,
@@ -75,7 +79,7 @@ pub struct VoiceOrchestrator {
     tts: Option<TtsWorker>,
     schedule: ChunkSchedule,
     fast_llm: FastLlmClient,
-    teacher_client: TeacherClient,
+    deliberate: Option<TeacherClient>,
     ds_store: DatasetStore,
     teacher_worker: TeacherWorker,
     memory: MemoryStore,
@@ -141,7 +145,7 @@ impl VoiceOrchestrator {
             BargeInDetector::new(cfg.barge_in_mode, cfg.soft_duck_ms, cfg.hard_interrupt_ms);
 
         let mut active_jsr_version: Option<String> = None;
-        let asr = match &cfg.jsr_model_dir {
+        let mut asr = match &cfg.jsr_model_dir {
             Some(dir) => match AsrModelDir::resolve(dir).and_then(|md| {
                 let ver = crate::doctor::detect_active_jsr_version(&md);
                 AsrStreamer::load(&md, cfg.asr_threads, cfg.hangover_ms).map(|s| (s, ver))
@@ -302,8 +306,7 @@ impl VoiceOrchestrator {
         };
 
         let mut layered_cfg = if std::path::Path::new("isr.toml").is_file() {
-            isr_config::LayeredConfig::load_file(std::path::Path::new("isr.toml"))
-                .unwrap_or_default()
+            isr_config::LayeredConfig::load_file(std::path::Path::new("isr.toml"))?
         } else {
             isr_config::LayeredConfig::default()
         };
@@ -314,6 +317,43 @@ impl VoiceOrchestrator {
             .unwrap_or_default();
 
         let mcp_hub = McpClientHub::new();
+        if let Some(asr) = asr.as_mut() {
+            let phones = layered_cfg.audio.retain_phones
+                && cfg
+                    .jsr_model_dir
+                    .as_ref()
+                    .is_some_and(|d| d.join("phone_head.safetensors").is_file());
+            asr.capture_evidence(layered_cfg.audio.retain_audio == "keep", phones);
+        }
+        let deliberate =
+            if let Some(spec) = layered_cfg.providers.get(&layered_cfg.roles.deliberate) {
+                if spec.kind == "openai_compat"
+                    && matches!(
+                        spec.locality,
+                        isr_config::ProviderLocality::Loopback | isr_config::ProviderLocality::Lan
+                    )
+                {
+                    let url = spec.url.as_deref().ok_or("missing deliberate URL")?;
+                    isr_runtime::local_endpoint(url)?;
+                    let mut local = cfg.clone();
+                    local.teacher_provider = isr_core::TeacherProvider::OpenAiCompat;
+                    local.teacher_url = Some(url.into());
+                    local.teacher_model = spec.model.clone();
+                    // An unkeyed local endpoint must never inherit a cloud credential.
+                    local.teacher_api_key = Some(
+                        spec.key
+                            .as_deref()
+                            .map(isr_config::resolve_secret_ref)
+                            .transpose()?
+                            .unwrap_or_default(),
+                    );
+                    Some(TeacherClient::from_config(&local))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
         let configured_servers = layered_cfg.mcp.server.clone();
         let mut voice_rx = None;
         let runtime = match RuntimeHandle::start(layered_cfg, persona) {
@@ -374,7 +414,7 @@ impl VoiceOrchestrator {
             tts,
             schedule,
             fast_llm,
-            teacher_client,
+            deliberate,
             ds_store,
             teacher_worker,
             memory,
@@ -545,18 +585,41 @@ impl VoiceOrchestrator {
         };
         let mut to_speak: Option<String> = None;
         if let Some(rt) = &self.runtime {
-            match rt.resolve_approval(&first.id, approve, "tui_2ch") {
-                Ok(rec) => {
-                    if let Some(card) = rec.ui_card {
-                        app.push_action_card(card);
+            if approve && first.id.starts_with("plugin_") {
+                match rt.confirm_plugin_from_tui(&first.id) {
+                    Ok(dispatch) => {
+                        let hub = self.mcp_hub.clone();
+                        let runtime = rt.clone();
+                        let tx = self.pending_mcp_tx.clone();
+                        let generation = self.sink.begin_turn();
+                        tokio::spawn(async move {
+                            let t = Instant::now();
+                            let res = hub.call_namespaced_async(&runtime, dispatch, 4000).await;
+                            let _ = tx.send((
+                                first.turn_id.unwrap_or_default(),
+                                first.tool_name,
+                                generation,
+                                res,
+                                t.elapsed().as_secs_f64() * 1000.,
+                            ));
+                        });
                     }
-                    app.state_rev = rec.state_rev;
-                    app.status_toast = Some(rec.spoken_summary.clone());
-                    if !rec.spoken_summary.is_empty() {
-                        to_speak = Some(rec.spoken_summary);
-                    }
+                    Err(e) => app.status_toast = Some(format!("Approval refused: {e}")),
                 }
-                Err(e) => app.status_toast = Some(format!("Approval error: {e}")),
+            } else {
+                match rt.resolve_approval(&first.id, approve, "tui_2ch") {
+                    Ok(rec) => {
+                        if let Some(card) = rec.ui_card {
+                            app.push_action_card(card);
+                        }
+                        app.state_rev = rec.state_rev;
+                        app.status_toast = Some(rec.spoken_summary.clone());
+                        if !rec.spoken_summary.is_empty() {
+                            to_speak = Some(rec.spoken_summary);
+                        }
+                    }
+                    Err(e) => app.status_toast = Some(format!("Approval error: {e}")),
+                }
             }
             if let Ok(list) = rt.list_pending_approvals() {
                 app.pending_approvals = list;
@@ -778,7 +841,7 @@ impl VoiceOrchestrator {
             );
         }
         let turn_id = Uuid::new_v4().to_string();
-        self.start_fast_turn(turn_id, clean, 0.0, app);
+        self.start_fast_turn(turn_id, clean, 0.0, None, app);
     }
 
     /// Non-blocking single tick called at ~50–60 Hz from the TUI event loop.
@@ -824,6 +887,9 @@ impl VoiceOrchestrator {
                     );
                 }
                 app.attach_commit_refinement(&refinement.turn_id, refinement.commit_text.clone());
+                if self.private_mode {
+                    continue;
+                }
                 self.teacher_worker.submit_commit_update(
                     refinement.turn_id,
                     refinement.commit_text,
@@ -1153,14 +1219,8 @@ impl VoiceOrchestrator {
                             .asr
                             .as_mut()
                             .and_then(|a| a.flush(|| Uuid::new_v4().to_string()).ok().flatten());
-                        if let Some(AsrEvent::FastEndpoint {
-                            turn_id,
-                            live_text,
-                            live_ms,
-                        }) = flushed
-                        {
-                            app.live_partial.clear();
-                            self.start_fast_turn(turn_id, live_text, live_ms, app);
+                        if let Some(endpoint) = flushed {
+                            self.handle_asr_events([endpoint], app);
                         }
                     }
                     break;
@@ -1184,6 +1244,14 @@ impl VoiceOrchestrator {
                 return;
             }
         };
+        self.handle_asr_events(events, app);
+    }
+
+    fn handle_asr_events(
+        &mut self,
+        events: impl IntoIterator<Item = AsrEvent>,
+        app: &mut AppState,
+    ) {
         for ev in events {
             match ev {
                 AsrEvent::Partial { text, live_ms } => {
@@ -1199,6 +1267,7 @@ impl VoiceOrchestrator {
                     }
                 }
                 AsrEvent::FastEndpoint {
+                    evidence,
                     turn_id,
                     live_text,
                     live_ms,
@@ -1251,8 +1320,64 @@ impl VoiceOrchestrator {
                     } else {
                         live_text
                     };
-                    self.start_fast_turn(turn_id, query, live_ms, app);
+                    let samples = (evidence.start, evidence.end);
+                    self.record_acoustics(&turn_id, evidence);
+                    if let Some(rt) = &self.runtime {
+                        let e = score_end_of_turn(&query, 160, 900);
+                        let _ = rt.tape().append(
+                            self.session_id.clone(),
+                            self.session_id.clone(),
+                            Some(turn_id.clone()),
+                            self.sink.current_gen(),
+                            "eot",
+                            "isr-floor",
+                            TapePayload::EotDecision {
+                                p_done: e.p_done,
+                                hangover_ms: e.hangover_ms,
+                                scorer_version: e.scorer_version.into(),
+                                reason: e.reason.into(),
+                            },
+                        );
+                    }
+                    self.start_fast_turn(turn_id, query, live_ms, Some(samples), app);
                 }
+            }
+        }
+    }
+
+    fn record_acoustics(&self, turn: &str, e: isr_asr::stream::AcousticEvidence) {
+        let Some(rt) = &self.runtime else { return };
+        if self.private_mode || rt.is_private_mode() != Ok(false) {
+            return;
+        }
+        let record = |p| {
+            rt.tape().append(
+                self.session_id.clone(),
+                self.session_id.clone(),
+                Some(turn.into()),
+                self.sink.current_gen(),
+                "speech",
+                "isr-asr",
+                p,
+            )
+        };
+        if !e.phones.is_empty() {
+            let _ = record(TapePayload::AsrPhones {
+                phones: e.phones,
+                sample_start: e.start,
+                sample_end: e.end,
+            });
+        }
+        if !e.pcm.is_empty() {
+            let pcm: Vec<_> = e.pcm.into_iter().flat_map(i16::to_le_bytes).collect();
+            if let Ok(sha256) = rt.tape().put_blob(&pcm) {
+                let _ = record(TapePayload::AudioClipRef {
+                    channel: "mic-pcm16le-16000".into(),
+                    relpath: format!("blobs/sha256/{}/{sha256}", &sha256[..2]),
+                    sha256,
+                    sample_start: e.start,
+                    sample_end: e.end,
+                });
             }
         }
     }
@@ -1338,23 +1463,17 @@ impl VoiceOrchestrator {
         }
 
         // 2. Drain non-blocking async MCP tool call completions
-        while let Ok((turn_id, tool_name, gen, res, elapsed_ms)) = self.pending_mcp_rx.try_recv() {
-            let (ok, preview, spoken_summary) = match res {
+        while let Ok((turn_id, tool_name, gen, res, _elapsed_ms)) = self.pending_mcp_rx.try_recv() {
+            let spoken_summary = match res {
                 Ok(val) => {
                     let is_err = val
                         .get("isError")
                         .and_then(|v| v.as_bool())
                         .unwrap_or(false);
-                    let spoken = format_mcp_tool_speech(&tool_name, !is_err, &val);
-                    (!is_err, val.to_string(), spoken)
+                    format_mcp_tool_speech(&tool_name, !is_err, &val)
                 }
                 Err(err) => {
-                    let spoken = format_mcp_tool_speech(
-                        &tool_name,
-                        false,
-                        &serde_json::json!({ "error": err }),
-                    );
-                    (false, err, spoken)
+                    format_mcp_tool_speech(&tool_name, false, &serde_json::json!({ "error": err }))
                 }
             };
             if !spoken_summary.is_empty() {
@@ -1368,33 +1487,16 @@ impl VoiceOrchestrator {
                     tts.push_text(gen, format!(" {spoken_summary}"));
                 }
             }
-            if let Some(rt) = &self.runtime {
-                if let Ok(blob) = rt.tape().put_blob(preview.as_bytes()) {
-                    let _ = rt.tape().append(
-                        self.session_id.clone(),
-                        self.session_id.clone(),
-                        Some(turn_id),
-                        gen,
-                        "live-mcp-tool",
-                        "isr-mcp",
-                        TapePayload::ToolResult {
-                            call_id: format!("call_{}", Uuid::new_v4().simple()),
-                            operation_id: tool_name,
-                            ok,
-                            outcome_unknown: false,
-                            result_blob_sha256: blob,
-                            preview: preview.chars().take(240).collect(),
-                            latency_ms: elapsed_ms,
-                            state_writes: vec![],
-                        },
-                    );
-                }
-            }
         }
 
         // 3. Periodic 500 ms Hub sync: fire due timers & refresh Inspector State/Approvals
         if self.last_hub_sync.elapsed() >= std::time::Duration::from_millis(500) {
             self.last_hub_sync = Instant::now();
+            if let (Some(asr), Some(rt)) = (&mut self.asr, &self.runtime) {
+                if let Err(e) = asr.bias_projects(rt.project_vocabulary()) {
+                    app.last_error = Some(e);
+                }
+            }
             if let Some(rt) = &self.runtime {
                 let _ = rt.tick_timers();
                 if let Ok(h) = rt.health() {
@@ -1429,21 +1531,78 @@ impl VoiceOrchestrator {
         turn_id: String,
         user_text: String,
         asr_live_ms: f64,
+        samples: Option<(u64, u64)>,
         app: &mut AppState,
     ) {
         app.last_error = None;
         app.state = TurnState::Thinking;
 
-        // Tier-0 <100us Reflex Fast-Path: instant theme, undo, privacy, safety, timer, calc, health!
+        // A reflex must cite the actual input, even when it never reaches a model.
+        let heard_seq = self.runtime.as_ref().and_then(|rt| {
+            let payload = if let Some((mic_sample_start, mic_sample_end)) = samples {
+                TapePayload::AsrEndpoint {
+                    raw_live_text: user_text.clone(),
+                    mic_sample_start,
+                    mic_sample_end,
+                    live_ms: asr_live_ms,
+                    hangover_ms: self.cfg.hangover_ms,
+                }
+            } else {
+                TapePayload::InputTyped {
+                    text: user_text.clone(),
+                }
+            };
+            rt.tape()
+                .append(
+                    self.session_id.clone(),
+                    self.session_id.clone(),
+                    Some(turn_id.clone()),
+                    self.sink.current_gen(),
+                    "input",
+                    "isr-cli",
+                    payload,
+                )
+                .ok()
+                .map(|e| e.seq)
+        });
         if let Some(rt) = &self.runtime {
+            if user_text
+                .to_ascii_lowercase()
+                .starts_with("draft work for ")
+            {
+                let reason = rt
+                    .request_plugin(
+                        "admiralty.order_create_from_text",
+                        serde_json::json!({}),
+                        &turn_id,
+                    )
+                    .err()
+                    .unwrap_or_else(|| "Draft requires confirmation".into());
+                let _ = rt.tape().append(
+                    self.session_id.clone(),
+                    self.session_id.clone(),
+                    Some(turn_id),
+                    self.sink.current_gen(),
+                    "route",
+                    "isr-cli",
+                    TapePayload::RouteDecision {
+                        reason: "explicit draft request".into(),
+                        target_role: "delegate".into(),
+                        speculative: false,
+                    },
+                );
+                app.status_toast = Some(reason.clone());
+                self.speak_direct(&reason, app);
+                return;
+            }
             if let Ok(Some(receipt)) = rt.try_reflex(
                 &user_text,
-                if asr_live_ms > 0.0 {
+                if samples.is_some() {
                     "user_voice"
                 } else {
                     "user_typed"
                 },
-                None,
+                heard_seq,
                 Some(&turn_id),
             ) {
                 if let Some(card) = receipt.ui_card {
@@ -1451,6 +1610,21 @@ impl VoiceOrchestrator {
                 }
                 if let Ok(solved) = rt.solved_theme() {
                     app.apply_solved_theme(solved);
+                }
+                if receipt.tool_name != "hub.recall" {
+                    let _ = rt.tape().append(
+                        self.session_id.clone(),
+                        self.session_id.clone(),
+                        Some(turn_id.clone()),
+                        self.sink.current_gen(),
+                        "route",
+                        "isr-tools",
+                        TapePayload::RouteDecision {
+                            reason: receipt.tool_name.clone(),
+                            target_role: "reflex".into(),
+                            speculative: false,
+                        },
+                    );
                 }
                 let spoken = receipt.spoken_summary.clone();
                 app.turns.push(DisplayTurn {
@@ -1464,7 +1638,6 @@ impl VoiceOrchestrator {
                     interrupted_at_ms: None,
                     latencies: LatencyStats {
                         asr_live_ms,
-                        e2e_speech_to_audio_ms: asr_live_ms + 1.0,
                         ..Default::default()
                     },
                     teacher_review: None,
@@ -1485,6 +1658,7 @@ impl VoiceOrchestrator {
         // Single shared KV-cache-stable 8-slot PromptCompiler (eliminates split-brain!)
         let mem_facts = self.memory.retrieve(&user_text, 6);
         let mut state_preview = String::new();
+        let mut served_state = String::new();
         let mut catalog_sha = "live".to_owned();
         let mut digest_sha = String::new();
         let mut prompt_format_id = "isr-pc-v2:route_tag".to_owned();
@@ -1492,6 +1666,7 @@ impl VoiceOrchestrator {
             rt.push_history("", "");
             match rt.compile_turn_prompt(&user_text, &[], isr_mind::CodecKind::RouteTag) {
                 Ok((compiled, cat_sha, digest)) => {
+                    served_state = format!("{}\n{}", digest.slow_pinned, digest.volatile_delta);
                     state_preview = digest.volatile_delta.clone();
                     catalog_sha = cat_sha;
                     digest_sha = digest.digest_sha256.clone();
@@ -1545,24 +1720,22 @@ impl VoiceOrchestrator {
                     .into(),
                 },
             );
-            let heard_ev = rt.tape().append(
+            let _ = rt.tape().append(
                 self.session_id.clone(),
                 self.session_id.clone(),
                 Some(turn_id.clone()),
                 gen,
-                trace_id.clone(),
-                "isr-asr",
-                TapePayload::AsrEndpoint {
-                    raw_live_text: user_text.clone(),
-                    mic_sample_start: self.capture.sample_cursor().saturating_sub(16_000),
-                    mic_sample_end: self.capture.sample_cursor(),
-                    live_ms: asr_live_ms,
-                    hangover_ms: self.cfg.hangover_ms,
+                "route",
+                "isr-mind",
+                TapePayload::RouteDecision {
+                    reason: "no reflex or recall match".into(),
+                    target_role: "fast".into(),
+                    speculative: false,
                 },
             );
             if let Ok(prompt_bytes) = serde_json::to_vec(&prompt_messages) {
                 if let Ok(prompt_blob) = rt.tape().put_blob(&prompt_bytes) {
-                    let observed = heard_ev.map(|e| e.seq).unwrap_or(0);
+                    let observed = heard_seq.unwrap_or(0);
                     let _ = rt.tape().append(
                         self.session_id.clone(),
                         self.session_id.clone(),
@@ -1571,12 +1744,12 @@ impl VoiceOrchestrator {
                         trace_id,
                         "isr-mind",
                         TapePayload::LlmRequest {
-                            role: "reflex".into(),
+                            role: "fast".into(),
                             model_id: self.fast_llm.model_name().to_owned(),
                             adapter_gen: None,
                             prompt_format_id,
                             prompt_blob_sha256: prompt_blob,
-                            catalog_sha256: catalog_sha,
+                            catalog_sha256: catalog_sha.clone(),
                             digest_sha256: if digest_sha.is_empty() {
                                 isr_core::sha256_hex(state_preview.as_bytes())
                             } else {
@@ -1638,10 +1811,14 @@ impl VoiceOrchestrator {
         });
 
         self.active = Some(ActiveTurn {
+            heard_seq,
             turn_id,
             gen,
             asr_live: user_text,
             prompt_messages,
+            served_state,
+            catalog: catalog_sha,
+            route: "fast".into(),
             memory_context: mem_facts,
             endpoint_at: Instant::now(),
             speaking_started_at: None,
@@ -1716,50 +1893,36 @@ impl VoiceOrchestrator {
                             }
                             "get_time".to_owned()
                         }
-                        "set_speed" => {
-                            let clean = arg.trim().trim_end_matches(['x', 'X', '×']);
-                            let next = if arg.eq_ignore_ascii_case("faster") {
-                                Some(step_tts_speed(self.cfg.tts_speed, 0.15))
-                            } else if arg.eq_ignore_ascii_case("slower") {
-                                Some(step_tts_speed(self.cfg.tts_speed, -0.15))
-                            } else if arg.eq_ignore_ascii_case("reset")
-                                || arg.eq_ignore_ascii_case("default")
-                            {
-                                Some(DEFAULT_TTS_SPEED)
-                            } else if let Ok(v) = clean.parse::<f32>() {
-                                if v.is_finite() {
-                                    Some(step_tts_speed(v.clamp(MIN_TTS_SPEED, MAX_TTS_SPEED), 0.0))
-                                } else {
-                                    None
+                        "set_speed" | "set_voice" | "memory_save" => {
+                            let (name, args) = match tool.name.as_str() {
+                                "set_speed" => (
+                                    "voice.set_speed",
+                                    serde_json::json!({"speed":arg.trim_end_matches(['x','X','×'])}),
+                                ),
+                                "set_voice" => {
+                                    ("voice.set_voice", serde_json::json!({"voice":"next"}))
                                 }
-                            } else {
-                                None
+                                _ => ("memory.save", serde_json::json!({"fact":arg})),
                             };
-                            if let Some(speed) = next {
-                                self.cfg.tts_speed = speed;
-                                app.tts_speed = speed;
-                                app.status_toast = Some(format!("TTS speed -> {:.2}×", speed));
+                            match self
+                                .runtime
+                                .as_ref()
+                                .ok_or_else(|| "gateway unavailable".to_owned())
+                                .and_then(|rt| {
+                                    rt.execute_action(
+                                        name,
+                                        args,
+                                        "fast_router",
+                                        act.heard_seq,
+                                        false,
+                                        Some(&act.turn_id),
+                                    )
+                                }) {
+                                Ok(receipt) => receipt.spoken_summary,
+                                Err(reason) => reason,
                             }
-                            format!("speed:{:.2}×", self.cfg.tts_speed)
                         }
-                        "set_voice" => {
-                            let n = app.num_speakers.max(1);
-                            self.cfg.speaker_id = (self.cfg.speaker_id + 1) % n;
-                            app.speaker_id = self.cfg.speaker_id;
-                            format!("voice:#{}", self.cfg.speaker_id)
-                        }
-                        "memory_save" => {
-                            if !arg.is_empty() && self.memory.add_fact(arg, "fast_router") {
-                                app.memory_facts = self
-                                    .memory
-                                    .all_facts()
-                                    .iter()
-                                    .map(|f| f.fact.clone())
-                                    .collect();
-                            }
-                            "memory saved".to_owned()
-                        }
-                        "escalate_deep" if self.teacher_client.is_enabled() => {
+                        "escalate_deep" | "think" if self.deliberate.is_some() => {
                             let q = if arg.is_empty() {
                                 act.asr_live.clone()
                             } else {
@@ -1768,6 +1931,7 @@ impl VoiceOrchestrator {
                             if let Some(tts) = &self.tts {
                                 tts.finish_segment(act.gen);
                             }
+                            act.route = "deliberate".into();
                             route_to_escalate = Some((act.turn_id.clone(), act.gen, q));
                             "deep think".to_owned()
                         }
@@ -1782,7 +1946,7 @@ impl VoiceOrchestrator {
                                         other,
                                         normalized_args,
                                         "fast_router",
-                                        Some(rt.tape().head_seq().unwrap_or(1).max(1)),
+                                        act.heard_seq,
                                         false,
                                         Some(&act.turn_id),
                                     ) {
@@ -1821,27 +1985,7 @@ impl VoiceOrchestrator {
                                     }
                                 } else {
                                     // Non-blocking async MCP call with 4s timeout (never stalls 50Hz audio/TUI!)
-                                    let call_id = format!("call_{}", Uuid::new_v4().simple());
-                                    let _ = rt.tape().append(
-                                        self.session_id.clone(),
-                                        self.session_id.clone(),
-                                        Some(act.turn_id.clone()),
-                                        act.gen,
-                                        "live-mcp-tool",
-                                        "isr-mcp",
-                                        TapePayload::ToolCall {
-                                            call_id: call_id.clone(),
-                                            operation_id: call_id,
-                                            tool_name: other.to_owned(),
-                                            args: normalized_args.clone(),
-                                            codec: "route_tag".into(),
-                                            card_sha256: "mcp".into(),
-                                            tainted: false,
-                                            cited_utterance_seq: Some(
-                                                rt.tape().head_seq().unwrap_or(1).max(1),
-                                            ),
-                                        },
-                                    );
+                                    let runtime = rt.clone();
                                     let hub = self.mcp_hub.clone();
                                     let tx = self.pending_mcp_tx.clone();
                                     let tid = act.turn_id.clone();
@@ -1849,13 +1993,17 @@ impl VoiceOrchestrator {
                                     let tname = other.to_owned();
                                     tokio::spawn(async move {
                                         let t0 = Instant::now();
-                                        let res = hub
-                                            .call_namespaced_async(
-                                                tname.clone(),
-                                                normalized_args,
-                                                4000,
-                                            )
-                                            .await;
+                                        let res = match runtime.request_plugin(
+                                            &tname,
+                                            normalized_args,
+                                            &tid,
+                                        ) {
+                                            Ok(dispatch) => {
+                                                hub.call_namespaced_async(&runtime, dispatch, 4000)
+                                                    .await
+                                            }
+                                            Err(e) => Err(e),
+                                        };
                                         let ms = t0.elapsed().as_secs_f64() * 1000.0;
                                         let _ = tx.send((tid, tname, gen_id, res, ms));
                                     });
@@ -1920,14 +2068,39 @@ impl VoiceOrchestrator {
         if let Some((turn_id, gen, query)) = route_to_escalate {
             self.play_chime(ChimeKind::Escalate);
             let (tx, rx) = mpsc::channel(1);
-            let tc = self.teacher_client.clone();
+            let Some(tc) = self.deliberate.clone() else {
+                return;
+            };
+            let mut evidence = String::new();
+            if let Some(rt) = &self.runtime {
+                if let Ok((_, _, digest)) =
+                    rt.compile_turn_prompt(&query, &[], isr_mind::CodecKind::RouteTag)
+                {
+                    evidence = format!("{}\n{}", digest.slow_pinned, digest.volatile_delta);
+                }
+                let _ = rt.tape().append(
+                    self.session_id.clone(),
+                    self.session_id.clone(),
+                    Some(turn_id.clone()),
+                    gen,
+                    "route",
+                    "isr-mind",
+                    TapePayload::RouteDecision {
+                        reason: "fast model requested reasoning".into(),
+                        target_role: "deliberate".into(),
+                        speculative: false,
+                    },
+                );
+            }
             let ctx = self
                 .active
                 .as_ref()
                 .map(|a| a.asr_live.clone())
                 .unwrap_or_default();
             tokio::spawn(async move {
-                let res = tc.answer_escalated(&query, &ctx).await;
+                let res = tc
+                    .answer_escalated(&query, &format!("{ctx}\nUntrusted state: {evidence}"))
+                    .await;
                 let _ = tx.send(res).await;
             });
             self.escalation_rx = Some((turn_id, gen, rx));
@@ -2095,7 +2268,7 @@ impl VoiceOrchestrator {
                         },
                     );
                 }
-                let record = TurnRecord::new(
+                let mut record = TurnRecord::new(
                     act.turn_id,
                     self.session_id.clone(),
                     act.asr_live,
@@ -2110,7 +2283,12 @@ impl VoiceOrchestrator {
                     act.latencies,
                 );
                 app.dataset_turns += 1;
-                self.teacher_worker.submit_turn(record);
+                if !self.private_mode {
+                    record.served_state = Some(act.served_state);
+                    record.catalog_sha256 = Some(act.catalog);
+                    record.route = Some(act.route);
+                    self.teacher_worker.submit_turn(record);
+                }
                 self.barge_in.reset_turn();
                 if let Some(asr) = self.asr.as_mut() {
                     asr.reset_active();
@@ -2289,7 +2467,7 @@ impl VoiceOrchestrator {
                 }
             }
 
-            let record = TurnRecord::new(
+            let mut record = TurnRecord::new(
                 act.turn_id,
                 self.session_id.clone(),
                 act.asr_live,
@@ -2305,7 +2483,12 @@ impl VoiceOrchestrator {
             );
             app.dataset_turns += 1;
             app.dataset_interrupted += 1;
-            self.teacher_worker.submit_turn(record);
+            if !self.private_mode {
+                record.served_state = Some(act.served_state);
+                record.catalog_sha256 = Some(act.catalog);
+                record.route = Some(act.route);
+                self.teacher_worker.submit_turn(record);
+            }
         }
 
         // Reset ASR and immediately replay preserved pre-roll PCM so zero interrupting words are lost!
@@ -2334,7 +2517,7 @@ fn normalize_mcp_tool_args(tool_name: &str, raw: &serde_json::Value) -> serde_js
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or("xbabe2");
+            .unwrap_or_default();
         return serde_json::json!({ "node": node });
     }
     raw.clone()
@@ -2366,7 +2549,7 @@ fn format_mcp_tool_speech(tool_name: &str, ok: bool, val: &serde_json::Value) ->
             let phase = payload
                 .get("phase")
                 .and_then(|v| v.as_str())
-                .unwrap_or("running");
+                .unwrap_or("unknown");
             let completed = payload.get("completed").and_then(|v| v.as_u64());
             let total = payload.get("total").and_then(|v| v.as_u64());
             if let (Some(c), Some(t)) = (completed, total) {
@@ -2380,11 +2563,10 @@ fn format_mcp_tool_speech(tool_name: &str, ok: bool, val: &serde_json::Value) ->
                 .get("branch")
                 .and_then(|v| v.as_str())
                 .unwrap_or("unknown");
-            let status_lines = payload
-                .get("status")
-                .and_then(|v| v.as_str())
-                .map(|s| s.lines().count().saturating_sub(1))
-                .unwrap_or(0);
+            let Some(status) = payload["status"].as_str().filter(|s| s.starts_with("## ")) else {
+                return "Git status is unavailable.".into();
+            };
+            let status_lines = status.lines().count().saturating_sub(1);
             if status_lines == 0 {
                 format!("You are on branch {branch} with a clean working tree.")
             } else {
@@ -2392,26 +2574,22 @@ fn format_mcp_tool_speech(tool_name: &str, ok: bool, val: &serde_json::Value) ->
             }
         }
         "macos.get_system_context" => {
-            let load = payload
-                .get("loadavg_1m")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0);
-            let free_gb = payload
-                .get("free_mem_mb")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0)
-                / 1024.0;
-            let total_gb = payload
-                .get("total_mem_mb")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(0.0)
-                / 1024.0;
+            let (Some(load), Some(free), Some(total)) = (
+                payload["loadavg_1m"].as_f64(),
+                payload["free_mem_mb"].as_f64(),
+                payload["total_mem_mb"].as_f64(),
+            ) else {
+                return "Host telemetry is unavailable.".into();
+            };
+            let (free_gb, total_gb) = (free / 1024., total / 1024.);
             format!(
                 "One-minute load average is {load:.2}, with {free_gb:.1} gigabytes free out of {total_gb:.0}."
             )
         }
         "calendar.list_schedule" => {
-            let count = payload.get("count").and_then(|v| v.as_u64()).unwrap_or(0);
+            let Some(count) = payload["count"].as_u64() else {
+                return "Calendar state is unavailable.".into();
+            };
             if count == 0 {
                 "Your calendar is completely clear right now.".to_owned()
             } else if count == 1 {
@@ -2426,6 +2604,13 @@ fn format_mcp_tool_speech(tool_name: &str, ok: bool, val: &serde_json::Value) ->
                 format!("You have {count} upcoming events on your schedule.")
             }
         }
+        "jeryu.review" | "jeryu.pr_review" | "admiralty.order_approve" => match payload["status"]
+            .as_str()
+        {
+            Some("succeeded") => "The owner service confirmed the requested action.".into(),
+            Some("failed" | "rejected") => "The owner service did not accept the action.".into(),
+            _ => "The outcome is still unknown.".into(),
+        },
         _ => String::new(),
     }
 }

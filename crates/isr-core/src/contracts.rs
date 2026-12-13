@@ -292,7 +292,8 @@ pub struct AgentError {
 
 /// Deterministic JSON Schema artifacts exported into `contracts/schemas/`.
 pub fn canonical_json_schemas() -> Vec<(&'static str, serde_json::Value)> {
-    vec![
+    let mut schemas = vec![
+        ("isr.feed.v1.schema.json", crate::feed::schema()),
         (
             "isr.tape.v1.schema.json",
             serde_json::json!({
@@ -392,7 +393,12 @@ pub fn canonical_json_schemas() -> Vec<(&'static str, serde_json::Value)> {
                 }
             }),
         ),
-    ]
+    ];
+    let mut v2 = schemas[1].1.clone();
+    v2["$id"] = serde_json::json!("https://neverhuman.dev/schemas/isr.tape.v2.schema.json");
+    v2["properties"]["schema"]["const"] = serde_json::json!(crate::TAPE_SCHEMA_VERSION);
+    schemas.push(("isr.tape.v2.schema.json", v2));
+    schemas
 }
 
 /// Deterministic TypeScript definitions + runtime guards exported into `packages/isr-contracts/src/generated/index.ts`.
@@ -400,7 +406,7 @@ pub fn canonical_typescript_contracts() -> String {
     r#"// GENERATED FILE — DO NOT HAND-EDIT (agent/generated-zones.toml, HLT-002 / HLT-007).
 // Regenerate via: cargo run -p isr-cli -- schema-export
 
-export const TAPE_SCHEMA_VERSION = "isr.tape/v1" as const;
+export const TAPE_SCHEMA_VERSION = "isr.tape/v2" as const;
 export const TURN_V2_SCHEMA_VERSION = "isr.turn/v2" as const;
 export const TOOLCARD_SCHEMA_VERSION = "isr.toolcard/v1" as const;
 export const PERSONA_SCHEMA_VERSION = "isr.persona/v1" as const;
@@ -469,7 +475,7 @@ export interface TapePayloadBase {
 }
 
 export interface TapeEvent {
-  readonly schema: typeof TAPE_SCHEMA_VERSION;
+  readonly schema: typeof TAPE_SCHEMA_VERSION | "isr.tape/v1";
   readonly seq: number;
   readonly prev_sha256: string;
   readonly entry_sha256: string;

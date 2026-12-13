@@ -6,7 +6,7 @@
 //! - Includes per-server circuit breaker protection so dead servers never stall turns.
 
 use std::collections::BTreeMap;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -40,58 +40,76 @@ impl Drop for ConnIo {
 pub struct McpClientConnection {
     name: String,
     state_uris: Vec<String>,
-    io: Mutex<ConnIo>,
+    io: Mutex<Transport>,
+    wire_names: Mutex<BTreeMap<String, String>>,
+    trusted_reads: Vec<String>,
+    pin: Option<String>,
     next_id: AtomicU64,
     consecutive_failures: AtomicU32,
 }
 
+enum Transport {
+    Stdio(ConnIo),
+    Http(crate::http_client::Http),
+}
 impl McpClientConnection {
     pub fn connect(entry: &McpServerEntry) -> Result<Self, String> {
-        let (bin, args) = entry
-            .command
-            .split_first()
-            .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
+        let io = if let Some(url) = &entry.url {
+            if !entry.command.is_empty() {
+                return Err("choose exactly one MCP transport".into());
+            }
+            Transport::Http(crate::http_client::Http::new(url, entry.token.as_deref())?)
+        } else {
+            let (bin, args) = entry
+                .command
+                .split_first()
+                .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
 
-        let mut env_map = BTreeMap::new();
-        if let Ok(path_val) = std::env::var("PATH") {
-            env_map.insert("PATH".to_owned(), path_val);
-        }
-        for (k, v) in &entry.env {
-            let resolved = if v.starts_with('@') {
-                resolve_secret_ref(v)?
-            } else {
-                v.clone()
-            };
-            env_map.insert(k.clone(), resolved);
-        }
+            let mut env_map = BTreeMap::new();
+            if let Ok(path_val) = std::env::var("PATH") {
+                env_map.insert("PATH".to_owned(), path_val);
+            }
+            for (k, v) in &entry.env {
+                let resolved = if v.starts_with('@') {
+                    resolve_secret_ref(v)?
+                } else {
+                    v.clone()
+                };
+                env_map.insert(k.clone(), resolved);
+            }
 
-        let mut child = Command::new(bin)
-            .args(args)
-            .env_clear()
-            .envs(&env_map)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("spawn MCP server '{}' ({bin}): {e}", entry.name))?;
+            let mut child = Command::new(bin)
+                .args(args)
+                .env_clear()
+                .envs(&env_map)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("spawn MCP server '{}' ({bin}): {e}", entry.name))?;
 
-        let stdin = child
-            .stdin
-            .take()
-            .ok_or_else(|| format!("MCP server '{}' stdin unavailable", entry.name))?;
-        let stdout = child
-            .stdout
-            .take()
-            .ok_or_else(|| format!("MCP server '{}' stdout unavailable", entry.name))?;
+            let stdin = child
+                .stdin
+                .take()
+                .ok_or_else(|| format!("MCP server '{}' stdin unavailable", entry.name))?;
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| format!("MCP server '{}' stdout unavailable", entry.name))?;
 
-        let conn = Self {
-            name: entry.name.clone(),
-            state_uris: entry.state.clone(),
-            io: Mutex::new(ConnIo {
+            Transport::Stdio(ConnIo {
                 child,
                 stdin,
                 stdout: BufReader::new(stdout),
-            }),
+            })
+        };
+        let conn = Self {
+            name: entry.name.clone(),
+            state_uris: entry.state.clone(),
+            io: Mutex::new(io),
+            wire_names: Mutex::default(),
+            trusted_reads: entry.trusted_reads.clone(),
+            pin: entry.pin_sha256.clone(),
             next_id: AtomicU64::new(1),
             consecutive_failures: AtomicU32::new(0),
         };
@@ -105,6 +123,9 @@ impl McpClientConnection {
                 "clientInfo": { "name": "isr-mcp-hub", "version": env!("CARGO_PKG_VERSION") }
             }),
         )?;
+        if let Transport::Http(h) = &mut *conn.io.lock().map_err(|_| "MCP lock")? {
+            h.rpc(&json!({"jsonrpc":"2.0","method":"notifications/initialized","params":{}}))?;
+        }
         Ok(conn)
     }
 
@@ -116,7 +137,7 @@ impl McpClientConnection {
         self.consecutive_failures.load(Ordering::Relaxed) >= CIRCUIT_BREAKER_LIMIT
     }
 
-    pub fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
+    fn rpc(&self, method: &str, params: Value) -> Result<Value, String> {
         if self.is_circuit_open() {
             return Err(format!(
                 "MCP server '{}' circuit breaker open after {} consecutive failures",
@@ -135,6 +156,10 @@ impl McpClientConnection {
                 .io
                 .lock()
                 .map_err(|_| format!("MCP server '{}' mutex poisoned", self.name))?;
+            let guard = match &mut *guard {
+                Transport::Stdio(s) => s,
+                Transport::Http(h) => return h.rpc(&req),
+            };
             writeln!(guard.stdin, "{req}")
                 .map_err(|e| format!("MCP '{}' write failed: {e}", self.name))?;
             guard
@@ -143,15 +168,15 @@ impl McpClientConnection {
                 .map_err(|e| format!("MCP '{}' flush failed: {e}", self.name))?;
 
             let mut line = String::new();
+            let mut replies = (&mut guard.stdout).take(4 * 1024 * 1024);
             loop {
                 line.clear();
-                let n = guard
-                    .stdout
+                let n = replies
                     .read_line(&mut line)
                     .map_err(|e| format!("MCP '{}' read failed: {e}", self.name))?;
-                if n == 0 {
+                if n == 0 || !line.ends_with('\n') {
                     return Err(format!(
-                        "MCP server '{}' closed stdout unexpectedly",
+                        "MCP server '{}' closed stdout or exceeded reply budget",
                         self.name
                     ));
                 }
@@ -188,6 +213,12 @@ impl McpClientConnection {
         }
     }
 
+    /// Review only. This performs discovery without registering or trusting any tools.
+    pub fn inspect_catalog(&self) -> Result<Value, String> {
+        let result = self.rpc("tools/list", json!({}))?;
+        let pin = isr_core::sha256_hex(result.to_string().as_bytes());
+        Ok(json!({"pin_sha256":pin,"catalog":result}))
+    }
     pub fn list_tools(&self, allowlist: &[String]) -> Result<Vec<ToolSpec>, String> {
         let result = self.rpc("tools/list", json!({}))?;
         let arr = result
@@ -195,6 +226,13 @@ impl McpClientConnection {
             .and_then(Value::as_array)
             .cloned()
             .unwrap_or_default();
+        let pin = isr_core::sha256_hex(result.to_string().as_bytes());
+        if self.pin.as_deref().is_some_and(|p| p != pin) {
+            return Err("MCP catalog pin mismatch".into());
+        }
+        if arr.len() > 512 || result.get("nextCursor").is_some_and(|v| !v.is_null()) {
+            return Err("incomplete MCP catalog".into());
+        }
         let mut out = Vec::new();
         for t in arr {
             let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
@@ -211,7 +249,16 @@ impl McpClientConnection {
             {
                 continue;
             }
-            let namespaced = format!("{}.{}", self.name, raw_name);
+            let prefix = format!("{}.", self.name);
+            let short = raw_name.strip_prefix(&prefix).unwrap_or(raw_name);
+            let namespaced = format!("{prefix}{short}");
+            if short.is_empty() || short.contains(char::is_control) {
+                return Err("invalid MCP tool name".into());
+            }
+            self.wire_names
+                .lock()
+                .map_err(|_| "MCP mapping lock")?
+                .insert(short.into(), raw_name.into());
             let desc = t
                 .get("description")
                 .and_then(Value::as_str)
@@ -221,17 +268,22 @@ impl McpClientConnection {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object"}));
-            let is_read_like = raw_name.starts_with("get_")
-                || raw_name.starts_with("list_")
-                || raw_name.starts_with("read_")
-                || raw_name.starts_with("git_status")
-                || raw_name.starts_with("admiralty_")
-                || raw_name.starts_with("jeryu_")
-                || raw_name.starts_with("fetch_");
-            let (side_effect, confirm) = if is_read_like {
+            let (side_effect, confirm) = if self.pin.is_some()
+                && !matches!(
+                    namespaced.as_str(),
+                    "admiralty.order_create_from_text"
+                        | "admiralty.order_approve"
+                        | "jeryu.review"
+                        | "jeryu.pr_review"
+                )
+                && self.trusted_reads.iter().any(|n| n == raw_name)
+            {
                 (SideEffectClass::Read, ConfirmTier::None)
             } else {
-                (SideEffectClass::WriteReversible, ConfirmTier::Readback)
+                (
+                    SideEffectClass::WriteIrreversible,
+                    ConfirmTier::SecondChannel,
+                )
             };
             out.push(ToolSpec {
                 name: namespaced.clone(),
@@ -257,7 +309,7 @@ impl McpClientConnection {
         Ok(out)
     }
 
-    pub fn call_tool(&self, raw_tool_name: &str, args: Value) -> Result<Value, String> {
+    fn call_tool(&self, raw_tool_name: &str, args: Value) -> Result<Value, String> {
         let result = self.rpc(
             "tools/call",
             json!({
@@ -281,7 +333,7 @@ impl McpClientConnection {
         Ok(result)
     }
 
-    pub fn read_resource(&self, uri: &str) -> Result<Value, String> {
+    fn read_resource(&self, uri: &str) -> Result<Value, String> {
         let result = self.rpc("resources/read", json!({ "uri": uri }))?;
         if let Some(txt) = result
             .get("contents")
@@ -313,15 +365,59 @@ impl McpClientHub {
         entry: &McpServerEntry,
         rt: &RuntimeHandle,
     ) -> Result<Vec<ToolSpec>, String> {
+        self.attach(entry, rt, false)
+    }
+    fn attach(
+        &self,
+        entry: &McpServerEntry,
+        rt: &RuntimeHandle,
+        builtin: bool,
+    ) -> Result<Vec<ToolSpec>, String> {
+        if entry.name.is_empty() || entry.name.contains('.') {
+            return Err("invalid MCP namespace".into());
+        }
+        if !builtin && !entry.state.is_empty() && entry.pin_sha256.is_none() {
+            return Err("MCP state subscriptions require a catalog pin".into());
+        }
         let conn = Arc::new(McpClientConnection::connect(entry)?);
-        let tools = conn.list_tools(&entry.allow)?;
-        for spec in &tools {
-            let _ = rt.register_tool(spec.clone(), true)?;
+        let mut tools = conn.list_tools(&entry.allow)?;
+        let existing = rt.list_tools()?;
+        let mut seen = std::collections::BTreeSet::new();
+        for spec in &mut tools {
+            if !seen.insert(spec.name.clone()) || existing.iter().any(|t| t.name == spec.name) {
+                return Err("duplicate MCP tool".into());
+            }
+            if builtin
+                && matches!(
+                    spec.name.as_str(),
+                    "fleet.get_run_status"
+                        | "fleet.node_health"
+                        | "fleet.disk_gpu_telemetry"
+                        | "dev.git_status_diff"
+                        | "dev.read_file_lines"
+                        | "dev.git_log_recent"
+                        | "dev.code_search"
+                        | "dev.repo_pulse"
+                        | "macos.get_system_context"
+                        | "macos.get_active_window"
+                        | "macos.system_appearance_get"
+                        | "calendar.list_schedule"
+                )
+            {
+                spec.card.side_effect = SideEffectClass::Read;
+                spec.card.confirm = ConfirmTier::None;
+            }
         }
         let mut guard = self
             .conns
             .lock()
             .map_err(|_| "MCP hub mutex poisoned".to_owned())?;
+        if guard.contains_key(&entry.name) {
+            return Err("duplicate MCP namespace".into());
+        }
+        for spec in &tools {
+            rt.register_tool(spec.clone(), builtin || entry.pin_sha256.is_some())?;
+        }
         guard.insert(entry.name.clone(), conn);
         Ok(tools)
     }
@@ -336,10 +432,7 @@ impl McpClientHub {
             (
                 "fleet",
                 "packages/mcp-fleet-monitor/dist/index.js",
-                vec![
-                    "fleet://runs/active".to_owned(),
-                    "admiralty://inbox".to_owned(),
-                ],
+                vec!["fleet://runs/active".to_owned()],
             ),
             (
                 "macos",
@@ -387,9 +480,11 @@ impl McpClientHub {
                 events: vec![],
                 allow: vec![],
                 allow_page: false,
+                token: None,
+                trusted_reads: vec![],
                 pin_sha256: None,
             };
-            if self.attach_server(&entry, rt).is_ok() {
+            if self.attach(&entry, rt, true).is_ok() {
                 attached.push(name.to_owned());
             }
         }
@@ -404,7 +499,7 @@ impl McpClientHub {
     ) -> Vec<String> {
         let mut attached = Vec::new();
         for entry in entries {
-            if entry.command.is_empty() {
+            if entry.command.is_empty() && entry.url.is_none() {
                 continue;
             }
             if self.attach_server(entry, rt).is_ok() {
@@ -425,10 +520,35 @@ impl McpClientHub {
     /// block live audio or TUI ticks.
     pub async fn call_namespaced_async(
         &self,
-        namespaced_tool: String,
-        args: Value,
+        rt: &RuntimeHandle,
+        dispatch: isr_runtime::Dispatch,
         timeout_ms: u64,
     ) -> Result<Value, String> {
+        let began = std::time::Instant::now();
+        let mut result = self.send(&dispatch, timeout_ms).await;
+        if dispatch.operation().len() == 64 {
+            result = result.and_then(|v| dispatch.validate_receipt(&v).map(|()| v));
+            // Only a pinned read on the same server may reconcile an uncertain effect.
+            if result.is_err() {
+                if let Ok(read) = dispatch.recovery_request(rt) {
+                    let time = std::time::Instant::now();
+                    let receipt = self.send(&read, timeout_ms).await;
+                    rt.record_plugin_result(read, &receipt, time.elapsed().as_secs_f64() * 1000.)?;
+                    result = receipt.and_then(|v| dispatch.validate_receipt(&v).map(|()| v));
+                }
+            }
+        }
+        rt.record_plugin_result(dispatch, &result, began.elapsed().as_secs_f64() * 1000.)?;
+        result
+    }
+    async fn send(
+        &self,
+        dispatch: &isr_runtime::Dispatch,
+        timeout_ms: u64,
+    ) -> Result<Value, String> {
+        let namespaced_tool = dispatch.tool().to_owned();
+        let args = dispatch.arguments().clone();
+
         let hub = self.clone();
         let tool_for_err = namespaced_tool.clone();
         let handle =
@@ -450,7 +570,7 @@ impl McpClientHub {
     }
 
     /// Call a namespaced tool (`"<server>.<tool>"`) on the corresponding persistent MCP server.
-    pub fn call_namespaced(&self, namespaced_tool: &str, args: Value) -> Result<Value, String> {
+    fn call_namespaced(&self, namespaced_tool: &str, args: Value) -> Result<Value, String> {
         let (server_name, raw_tool) = namespaced_tool
             .split_once('.')
             .ok_or_else(|| format!("tool '{namespaced_tool}' is not namespaced as server.tool"))?;
@@ -464,7 +584,14 @@ impl McpClientHub {
                 .cloned()
                 .ok_or_else(|| format!("MCP server '{server_name}' is not connected"))?
         };
-        conn.call_tool(raw_tool, args)
+        let wire = conn
+            .wire_names
+            .lock()
+            .map_err(|_| "MCP mapping lock")?
+            .get(raw_tool)
+            .cloned()
+            .ok_or("tool not offered")?;
+        conn.call_tool(&wire, args)
     }
 
     /// Poll all subscribed `state` resource URIs from connected MCP servers into `RuntimeHandle`
@@ -530,35 +657,36 @@ mod tests {
             name: "fleet".into(),
             url: None,
             command: vec!["node".into(), script.display().to_string()],
-            env: BTreeMap::new(),
+            env: BTreeMap::from([("ISR_DATA_DIR".into(), dir.display().to_string())]),
             state: vec!["fleet://runs/active".into()],
             events: vec![],
             allow: vec![],
             allow_page: false,
+            token: None,
+            trusted_reads: vec![],
             pin_sha256: None,
         };
 
         let tools = hub
-            .attach_server(&entry, &rt)
+            .attach(&entry, &rt, true)
             .expect("attach TS fleet server");
         assert!(tools.iter().any(|t| t.name == "fleet.get_run_status"));
 
+        assert!(hub
+            .call_namespaced("fleet.get_run_status", json!({"node":"worker"}))
+            .is_err());
+        std::fs::write(dir.join("fleet-runs.json"), r#"{"worker":{"node":"worker","completed":2,"total":5,"phase":"running","revision":1,"updated_at":"2026-01-01T00:00:00Z","run_id":"sample"}}"#).expect("write fixture");
         let run = hub
-            .call_namespaced("fleet.get_run_status", json!({ "node": "xbabe2" }))
+            .call_namespaced("fleet.get_run_status", json!({ "node": "worker" }))
             .expect("call get_run_status");
-        assert_eq!(run["completed"], 417);
-        assert_eq!(run["total"], 600);
-
-        // Scrubbed env has no JERYU_URL -> honest error surfaced cleanly!
-        let jeryu_err =
-            hub.call_namespaced("fleet.jeryu_workflow_status", json!({ "repo": "isr" }));
-        assert!(jeryu_err.is_err());
+        assert_eq!(run["completed"], 2);
+        assert_eq!(run["total"], 5);
 
         // Refresh world state from MCP resources into The Tape's known lane.
         let count = hub.refresh_world_state(&rt);
         assert_eq!(count, 1);
         let state = rt.get_state_map().expect("state map");
-        assert_eq!(state["fleet/runs/active"]["xbabe2"]["completed"], 417);
+        assert_eq!(state["fleet/runs/active"]["worker"]["completed"], 2);
 
         drop(hub);
         drop(rt);

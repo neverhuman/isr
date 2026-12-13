@@ -5,6 +5,7 @@ pub mod contracts;
 pub mod dataset;
 pub mod error;
 pub mod events;
+pub mod feed;
 pub mod tape;
 
 pub use config::{

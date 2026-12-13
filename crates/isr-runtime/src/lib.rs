@@ -6,6 +6,11 @@
 //! (`isr-floor`), and KV-Stable PromptCompiler / ToolCallCodec (`isr-mind`).
 
 pub mod actions;
+mod gateway;
+mod hub;
+pub use gateway::Dispatch;
+mod link;
+pub use link::local_endpoint;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -177,6 +182,8 @@ pub struct VoiceMacro {
 }
 
 struct RuntimeState {
+    hub: hub::Hub,
+    dispatched: std::collections::BTreeSet<String>,
     cfg: LayeredConfig,
     persona: PersonaConfig,
     session_id: String,
@@ -208,6 +215,8 @@ struct RuntimeState {
 /// Shared handle to the headless ISR conversation runtime.
 #[derive(Clone)]
 pub struct RuntimeHandle {
+    feed_writer: Arc<Mutex<()>>,
+    feeds: Option<tokio::sync::watch::Sender<()>>,
     tape: TapeStore,
     state: Arc<Mutex<RuntimeState>>,
     voice_tx: broadcast::Sender<LiveVoiceCommand>,
@@ -374,7 +383,11 @@ impl RuntimeHandle {
 
         let (voice_tx, _) = broadcast::channel(128);
 
+        let entries = cfg.feed.clone();
+        let hub = hub::Hub::hydrate(&tape, &mut world, &data_dir)?;
         let state = RuntimeState {
+            hub,
+            dispatched: tape.dispatched_plugins()?,
             cfg,
             persona,
             session_id,
@@ -403,11 +416,15 @@ impl RuntimeHandle {
             last_unspoken_text: String::new(),
         };
 
-        Ok(Self {
+        let mut runtime = Self {
+            feed_writer: Arc::default(),
+            feeds: None,
             tape,
             state: Arc::new(Mutex::new(state)),
             voice_tx,
-        })
+        };
+        runtime.feeds = link::start(runtime.clone(), entries)?;
+        Ok(runtime)
     }
 
     pub fn tape(&self) -> &TapeStore {
@@ -577,6 +594,13 @@ impl RuntimeHandle {
         priority: AttentionLevel,
         ttl_ms: Option<u64>,
     ) -> Result<TapeEvent, String> {
+        if ["proj/", "forge/", "attn/", "link/", "universe/"]
+            .iter()
+            .any(|prefix| path.starts_with(prefix))
+            || source.starts_with("feed:")
+        {
+            return Err("reserved hub path or source".into());
+        }
         let (sid, cid, gen, watch_hits) = {
             let mut guard = self
                 .state
@@ -710,12 +734,19 @@ impl RuntimeHandle {
             .state
             .lock()
             .map_err(|_| "runtime mutex poisoned".to_owned())?;
-        let digest = guard.world.compile_digest_v2(
+        let mut pins = guard.cfg.state.pins.clone();
+        pins.extend(guard.hub.focus_paths());
+        let digest = guard.world.compile_filtered_digest(
             utterance,
             Utc::now(),
-            &guard.cfg.state.pins,
+            &pins,
             guard.cfg.state.digest_tokens,
             false,
+            |leaf| {
+                leaf.source
+                    .strip_prefix("feed:")
+                    .is_none_or(|src| guard.hub.status(src) == "live")
+            },
         );
         let facts: Vec<String> = guard
             .memory
@@ -762,13 +793,39 @@ impl RuntimeHandle {
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
         let Some(action) = match_reflex(utterance) else {
-            return Ok(None);
+            let Some(answer) = self.recall(utterance) else {
+                return Ok(None);
+            };
+            let (sid, cid, generation) = self.current_ids()?;
+            self.tape.append(
+                sid,
+                cid,
+                turn_id.map(str::to_owned),
+                generation,
+                new_trace_id(),
+                "isr-recall",
+                TapePayload::RouteDecision {
+                    reason: "project or fleet query".into(),
+                    target_role: "recall".into(),
+                    speculative: false,
+                },
+            )?;
+            return Ok(Some(ActionReceipt {
+                ok: true,
+                tool_name: "hub.recall".into(),
+                spoken_summary: answer,
+                undo_token: None,
+                ui_card: None,
+                state_rev: self.health()?.state_rev,
+                pending_approval_id: None,
+                data: Value::Null,
+            }));
         };
         let receipt = self.execute_action(
             &action.tool_name,
             action.args,
             actor,
-            cited_seq.or(Some(self.tape.head_seq()?.max(1))),
+            cited_seq,
             false,
             turn_id,
         )?;
@@ -942,10 +999,10 @@ impl RuntimeHandle {
             let decision = evaluate_policy(&PolicyInput {
                 spec: &spec,
                 args: &args,
-                tainted: false,
+                tainted: actor == "fast_router" || actor.starts_with("mcp:"),
                 cited_utterance_seq,
                 owner_channel_approved,
-                asr_confidence: Some(1.0),
+                asr_confidence: None,
                 safety_read_only: guard.safety_read_only,
             });
 

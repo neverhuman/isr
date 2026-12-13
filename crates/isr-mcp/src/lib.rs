@@ -8,18 +8,14 @@
 //!   `tools/list`, and registers tools with catalog SHA-256 pinning.
 
 pub mod client;
+mod http_client;
 
 pub use client::{McpClientConnection, McpClientHub};
 
-use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, Stdio};
 
-use isr_config::{resolve_secret_ref, McpServerEntry};
-use isr_core::{
-    AttentionLevel, ConfirmTier, LatencyClass, SideEffectClass, TapeLane, VoiceCard,
-    TOOLCARD_SCHEMA_VERSION,
-};
+use isr_config::McpServerEntry;
+use isr_core::{AttentionLevel, TapeLane};
 use isr_runtime::RuntimeHandle;
 use isr_tape::TapeQuery;
 use isr_tools::ToolSpec;
@@ -282,7 +278,7 @@ impl McpServer {
                     None => json!({}),
                 };
                 self.rt
-                    .execute_action("act.undo", call_args, &self.caller_id, Some(1), true, None)
+                    .execute_action("act.undo", call_args, &self.caller_id, Some(1), false, None)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_theme_get" => (|| -> Result<Value, String> {
@@ -310,7 +306,7 @@ impl McpServer {
                     "ui.theme.adjust"
                 };
                 self.rt
-                    .execute_action(tool, args, &self.caller_id, Some(1), true, None)
+                    .execute_action(tool, args, &self.caller_id, Some(1), false, None)
                     .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
             }
             "isr_approvals_list" => self
@@ -323,9 +319,13 @@ impl McpServer {
                     .get("approve")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                self.rt
-                    .resolve_approval(id, approve, &self.caller_id)
-                    .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+                if approve {
+                    Err("approval requires a separate owner channel".into())
+                } else {
+                    self.rt
+                        .resolve_approval(id, false, &self.caller_id)
+                        .and_then(|r| serde_json::to_value(r).map_err(|e| e.to_string()))
+                }
             }
             "isr_do" => (|| -> Result<Value, String> {
                 let utt = args.get("utterance").and_then(Value::as_str).unwrap_or("");
@@ -740,112 +740,7 @@ async fn write_json_response(
 /// Probe a downstream stdio MCP server with a scrubbed environment (`env_clear()` + allowlisted
 /// `secret_refs`) and convert its discovered tools into pinned `ToolSpec`s (§9.1 / HLT-024).
 pub fn discover_stdio_server_tools(entry: &McpServerEntry) -> Result<Vec<ToolSpec>, String> {
-    let (bin, args) = entry
-        .command
-        .split_first()
-        .ok_or_else(|| format!("MCP server '{}' missing command", entry.name))?;
-
-    let mut env_map = BTreeMap::new();
-    if let Ok(path_val) = std::env::var("PATH") {
-        env_map.insert("PATH".to_owned(), path_val);
-    }
-    for (k, v) in &entry.env {
-        let resolved = if v.starts_with('@') {
-            resolve_secret_ref(v)?
-        } else {
-            v.clone()
-        };
-        env_map.insert(k.clone(), resolved);
-    }
-
-    let mut child = Command::new(bin)
-        .args(args)
-        .env_clear()
-        .envs(&env_map)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|e| format!("spawn MCP server '{}': {e}", entry.name))?;
-
-    let mut stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| format!("MCP server '{}' stdin unavailable", entry.name))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| format!("MCP server '{}' stdout unavailable", entry.name))?;
-
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":MCP_PROTOCOL_COMPAT,"capabilities":{},"clientInfo":{"name":"isr-mcp","version":env!("CARGO_PKG_VERSION")}}})
-    )
-    .map_err(|e| e.to_string())?;
-    writeln!(
-        stdin,
-        "{}",
-        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}})
-    )
-    .map_err(|e| e.to_string())?;
-    stdin.flush().map_err(|e| e.to_string())?;
-    drop(stdin);
-
-    let mut specs = Vec::new();
-    for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-        let Ok(val) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        if val.get("id").and_then(Value::as_i64) == Some(2) {
-            if let Some(arr) = val
-                .get("result")
-                .and_then(|r| r.get("tools"))
-                .and_then(Value::as_array)
-            {
-                for t in arr {
-                    let raw_name = t.get("name").and_then(Value::as_str).unwrap_or("");
-                    if raw_name.is_empty() {
-                        continue;
-                    }
-                    let namespaced = format!("{}.{}", entry.name, raw_name);
-                    let desc = t
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .to_owned();
-                    let schema = t
-                        .get("inputSchema")
-                        .cloned()
-                        .unwrap_or_else(|| json!({"type":"object"}));
-                    specs.push(ToolSpec {
-                        name: namespaced.clone(),
-                        server: format!("mcp:{}", entry.name),
-                        description: desc,
-                        input_schema: schema,
-                        card: VoiceCard {
-                            schema: TOOLCARD_SCHEMA_VERSION.into(),
-                            tool: namespaced,
-                            speakable: raw_name.replace('_', " "),
-                            latency_class: LatencyClass::Slow,
-                            side_effect: SideEffectClass::WriteIrreversible,
-                            confirm: ConfirmTier::Readback,
-                            interruptible: true,
-                            filler: vec![],
-                            result_say: None,
-                            state_writes: vec![],
-                            examples: vec![],
-                            enabled_when: "awake".into(),
-                        },
-                    });
-                }
-            }
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(specs)
+    McpClientConnection::connect(entry)?.list_tools(&entry.allow)
 }
 
 fn parse_level(s: Option<&str>) -> AttentionLevel {
@@ -870,7 +765,7 @@ fn parse_lane(s: &str) -> Option<TapeLane> {
 
 fn outward_tool_definitions() -> Value {
     json!([
-        { "name": "isr_approval_resolve", "description": "Approve or deny a pending readback/second-channel tool approval.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "approve": { "type": "boolean" } }, "required": ["id", "approve"] } },
+        { "name": "isr_approval_resolve", "description": "Deny a pending request. Approval requires an independent owner channel.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" }, "approve": { "type": "boolean" } }, "required": ["id", "approve"] } },
         { "name": "isr_approvals_list", "description": "List pending tool approvals waiting for owner confirmation.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_ask", "description": "Speak a question and await one user turn.", "inputSchema": { "type": "object", "properties": { "question": { "type": "string" } }, "required": ["question"] } },
         { "name": "isr_conversation_recent", "description": "Read recent TurnViews (heard, known, did, said).", "inputSchema": { "type": "object", "properties": { "limit": { "type": "integer" } } } },

@@ -7,7 +7,8 @@ tools_dir = "tools"
 
 [audio]
 barge_in = "auto"                 # auto | headphones | strict | ptt
-retain_audio = "rolling:7d"       # off | rolling:<days> | keep
+retain_audio = "off"             # keep opts in to local PCM retention
+retain_phones = false
 
 [floor]
 hangover_min_ms = 160
@@ -64,11 +65,28 @@ always_on = [
 retrieved_slots = 8
 max_hops = 3
 
-[[mcp.server]]
-name = "fleet"
-command = ["node", "packages/mcp-fleet-monitor/dist/index.js"]
-state = ["fleet://xbabe/health", "fleet://runs/active", "admiralty://inbox"]
-allow = ["get_run_status", "get_mlx_health", "admiralty_task_context", "jeryu_workflow_status"]
+# Optional state feeds. The built-in fleet monitor attaches automatically when built.
+# [[feed]]
+# name = "admiralty"
+# url = "http://127.0.0.1:18890"
+# token = "@env:ISR_ADMIRALTY_READ"
+#
+# [[feed]]
+# name = "jeryu"
+# url = "http://127.0.0.1:8787"
+# token = "@env:ISR_JERYU_READ"
+#
+# [[feed]]
+# name = "jankurai"
+# command = ["jankurai", "fleet", "--mode", "cached", "--watch", "--format", "feed"]
+#
+# [[mcp.server]]
+# name = "jeryu"
+# url = "http://127.0.0.1:8787/mcp"
+# token = "@env:ISR_JERYU_OPERATOR"
+# allow = ["operation_get", "pr_review"]
+# trusted_reads = ["operation_get"]
+# Set pin_sha256 to the reviewed tools/list result digest before enabling calls.
 
 [mcp.serve]
 unix = true

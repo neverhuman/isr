@@ -27,6 +27,12 @@ pub struct TurnRecord {
     pub asr_words: Vec<AsrWordInfo>,
     /// Prompt messages sent to the fast model (excluding final assistant reply).
     pub prompt_messages: Vec<ChatMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub catalog_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
     /// Active memory facts injected for this turn.
     pub memory_context: Vec<String>,
     pub fast_model: String,
@@ -65,6 +71,9 @@ impl TurnRecord {
             asr_commit: None,
             asr_words: Vec::new(),
             prompt_messages,
+            served_state: None,
+            catalog_sha256: None,
+            route: None,
             memory_context,
             fast_model,
             fast_response_full,

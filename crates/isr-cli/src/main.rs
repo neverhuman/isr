@@ -5,9 +5,11 @@ mod bench;
 mod bench_e2e;
 mod bench_interrupt;
 mod doctor;
+mod feed;
 mod interrupt_log;
 mod orchestrator;
 mod power;
+mod speech_study;
 mod tui;
 mod ws_bridge;
 
@@ -36,12 +38,14 @@ fn usage() {
            isr memory         <SUBCMD>    list | promote <ID> | quarantine <ID>\n  \
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
-           isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | redact --turn ID\n  \
+           isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | redact --turn ID\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
            isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
            isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
-           isr tool           <SUBCMD>    list | probe | approve <NAME>\n  \
+           isr tool           <SUBCMD>    list | probe | catalog <SERVER> | approve <NAME>\n  \
            isr mcp            [--stdio]   Serve MCP 2026-07-28 over stdio or HTTP (127.0.0.1:18910)\n  \
+           isr feed status|tail --config FILE   Inspect feed links or tail cursors\n  \
+           isr feed check --snapshot FILE [--ask TEXT]   Replay fixtures in isolation\n  \
            isr schema-export  [--check]   Export/verify JSON Schemas & TypeScript contracts\n  \
            isr bench --wav F  [OPTIONS]   End-to-end WAV -> ASR -> Fast LLM -> XSR TTS benchmark\n  \
            isr bench-e2e      [OPTIONS]   Single-clock M0–M8 E2E S2S benchmark (--corpus DIR | --wav F)\n  \
@@ -266,6 +270,7 @@ async fn run() -> Result<(), String> {
             let smoke_render = has_flag("--smoke-render");
             tui::run_tui(cfg, theme, mode_override, smoke_render)
         }
+        "feed" => feed::run(rest).await,
         "do" => run_do_cmd(rest, &cfg.data_dir),
         "theme" => run_theme_cmd(rest, &cfg.data_dir),
         "memory" => run_memory_cmd(rest, &cfg.data_dir),
@@ -435,6 +440,7 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             println!("OK: Rebuilt index.sqlite with {n} events");
             Ok(())
         }
+        "speech-study" => { println!("{}",speech_study::evaluate(&store)?); Ok(()) },
         "migrate-v1" => {
             let legacy = data_dir.join("dataset/turns.jsonl");
             let n = store.migrate_legacy_v1(&legacy)?;
@@ -452,7 +458,7 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|redact)"
+            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|redact)"
         )),
     }
 }
@@ -641,6 +647,26 @@ fn run_tool_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             }
             Ok(())
         }
+        "catalog" => {
+            let name = rest
+                .get(1)
+                .ok_or("usage: isr tool catalog SERVER --config FILE")?;
+            let file = rest
+                .windows(2)
+                .find(|w| w[0] == "--config")
+                .map(|w| w[1].as_str())
+                .unwrap_or("isr.toml");
+            let cfg = isr_config::LayeredConfig::load_file(std::path::Path::new(file))?;
+            let entry = cfg
+                .mcp
+                .server
+                .iter()
+                .find(|s| s.name == *name)
+                .ok_or("unknown MCP server")?;
+            let report = isr_mcp::McpClientConnection::connect(entry)?.inspect_catalog()?;
+            println!("{report}");
+            Ok(())
+        }
         "probe" => {
             let mut cfg = isr_config::LayeredConfig::default();
             cfg.paths.data_dir = data_dir.display().to_string();
@@ -668,7 +694,7 @@ fn run_tool_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown `isr tool` subcommand '{other}' (expected list|probe|approve)"
+            "unknown `isr tool` subcommand '{other}' (expected list|probe|catalog|approve)"
         )),
     }
 }
@@ -697,7 +723,20 @@ fn run_do_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String>
     let mut cfg = isr_config::LayeredConfig::default();
     cfg.paths.data_dir = data_dir.display().to_string();
     let rt = isr_runtime::RuntimeHandle::start(cfg, isr_core::PersonaConfig::default())?;
-    match rt.try_reflex(&utterance, "cli_do", Some(1), None)? {
+    let (sid, cid, gen) = rt.current_ids()?;
+    let id = uuid::Uuid::new_v4().to_string();
+    let heard = rt.tape().append(
+        sid,
+        cid,
+        Some(id.clone()),
+        gen,
+        "input",
+        "isr-cli",
+        isr_core::TapePayload::InputTyped {
+            text: utterance.clone(),
+        },
+    )?;
+    match rt.try_reflex(&utterance, "cli_do", Some(heard.seq), Some(&id))? {
         Some(rec) => {
             println!("{}", rec.spoken_summary);
             if let Some(tok) = rec.undo_token {

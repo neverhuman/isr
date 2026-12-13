@@ -15,7 +15,7 @@ Rules:
   - [[ROUTE:set_voice|next]] when asked to change your voice.
   - [[ROUTE:memory_save|concise fact]] when the user shares a durable preference or personal fact to remember.
   - [[ROUTE:dev.git_status_diff|]] when asked about git branch, workspace status, or modified files.
-  - [[ROUTE:fleet.get_run_status|{\"node\":\"xbabe2\"}]] when asked about a fleet training or evaluation run (replace node name if specified).
+  - [[ROUTE:fleet.get_run_status|{\"node\":\"<named node>\"}]] when asked about a fleet training or evaluation run (only with an explicit node, otherwise ask).
   - [[ROUTE:macos.get_system_context|]] when asked about Mac CPU load, free memory, or uptime.
   - [[ROUTE:calendar.list_schedule|]] when asked what is on the calendar or schedule.
   - [[ROUTE:escalate_deep|brief query]] only when a question genuinely needs deep multi-step reasoning.";

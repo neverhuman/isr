@@ -7,7 +7,7 @@ import {
   parseTurnView
 } from "./index.js";
 
-test("parseTapeEvent accepts valid isr.tape/v1 and rejects invalid schema", () => {
+test("parseTapeEvent accepts both Tape versions and rejects invalid schema", () => {
   const valid = parseTapeEvent({
     schema: TAPE_SCHEMA_VERSION,
     seq: 1,
@@ -25,6 +25,7 @@ test("parseTapeEvent accepts valid isr.tape/v1 and rejects invalid schema", () =
     payload: { kind: "asr_endpoint", raw_live_text: "hello" }
   });
   assert.equal(valid.lane, "heard");
+  assert.equal(parseTapeEvent({ ...valid, schema: "isr.tape/v1" }).seq, 1);
   assert.throws(() => parseTapeEvent({ schema: "bad/v0" }));
 });
 

@@ -26,7 +26,7 @@ export function parseTapeEvent(raw: unknown): TapeEvent {
   if (!isRecord(raw)) {
     throw new Error("TapeEvent must be an object");
   }
-  if (raw["schema"] !== TAPE_SCHEMA_VERSION) {
+  if (raw["schema"] !== TAPE_SCHEMA_VERSION && raw["schema"] !== "isr.tape/v1") {
     throw new Error(`Unexpected TapeEvent schema: ${String(raw["schema"])}`);
   }
   if (typeof raw["seq"] !== "number" || !Number.isSafeInteger(raw["seq"]) || raw["seq"] < 0) {

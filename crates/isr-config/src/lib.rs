@@ -87,13 +87,15 @@ pub struct AudioSection {
     pub barge_in: String,
     #[serde(default = "default_retain_audio")]
     pub retain_audio: String,
+    #[serde(default)]
+    pub retain_phones: bool,
 }
 
 fn default_barge_in() -> String {
     "auto".to_owned()
 }
 fn default_retain_audio() -> String {
-    "rolling:7d".to_owned()
+    "off".to_owned()
 }
 
 impl Default for AudioSection {
@@ -101,6 +103,7 @@ impl Default for AudioSection {
         Self {
             barge_in: default_barge_in(),
             retain_audio: default_retain_audio(),
+            retain_phones: false,
         }
     }
 }
@@ -254,6 +257,10 @@ impl Default for ToolsSection {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct McpServerEntry {
+    pub token: Option<String>,
+    /// Owner-reviewed raw tool names. Only accepted with a matching catalog pin.
+    #[serde(default)]
+    pub trusted_reads: Vec<String>,
     pub name: String,
     pub url: Option<String>,
     #[serde(default)]
@@ -428,6 +435,16 @@ impl Default for ForgeSection {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FeedEntry {
+    pub name: String,
+    pub url: Option<String>,
+    pub token: Option<String>,
+    #[serde(default)]
+    pub command: Vec<String>,
+}
+
 /// Root layered configuration document (`isr.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayeredConfig {
@@ -447,6 +464,8 @@ pub struct LayeredConfig {
     pub tools: ToolsSection,
     #[serde(default)]
     pub mcp: McpSection,
+    #[serde(default)]
+    pub feed: Vec<FeedEntry>,
     #[serde(default)]
     pub state: StateSection,
     #[serde(default)]
@@ -499,6 +518,7 @@ impl Default for LayeredConfig {
             roles: RolesSection::default(),
             tools: ToolsSection::default(),
             mcp: McpSection::default(),
+            feed: Vec::new(),
             state: StateSection::default(),
             initiative: InitiativeSection::default(),
             critic: CriticSection::default(),

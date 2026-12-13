@@ -1,4 +1,4 @@
-//! Canonical 6-lane causal interaction log (`isr.tape/v1`): Heard · Known · Thought · Did · Said · Meta.
+//! Canonical 6-lane causal interaction log (`isr.tape/v2`): Heard · Known · Thought · Did · Said · Meta.
 //!
 //! Pure data contracts with deterministic SHA-256 hash chaining and `TurnView` (`isr.turn/v2`) projection.
 
@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 
 use crate::events::{AsrWordInfo, LatencyStats};
 
-pub const TAPE_SCHEMA_VERSION: &str = "isr.tape/v1";
+pub const TAPE_SCHEMA_VERSION: &str = "isr.tape/v2";
 pub const TURN_V2_SCHEMA_VERSION: &str = "isr.turn/v2";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -222,6 +222,11 @@ pub enum TapePayload {
     InputTyped {
         text: String,
     },
+    AsrPhones {
+        phones: String,
+        sample_start: u64,
+        sample_end: u64,
+    },
     AudioClipRef {
         channel: String,
         relpath: String,
@@ -234,6 +239,13 @@ pub enum TapePayload {
     StateSnapshot {
         blob_sha256: String,
         leaf_count: usize,
+    },
+    StateBatch {
+        source: String,
+        cursor: String,
+        put_count: usize,
+        del_count: usize,
+        blob_sha256: String,
     },
     StateDelta {
         path: String,
@@ -470,8 +482,10 @@ impl TapePayload {
             | Self::HeardAddressed { .. }
             | Self::HeardOverlap { .. }
             | Self::InputTyped { .. }
+            | Self::AsrPhones { .. }
             | Self::AudioClipRef { .. } => TapeLane::Heard,
             Self::StateSnapshot { .. }
+            | Self::StateBatch { .. }
             | Self::StateDelta { .. }
             | Self::ToolCatalog { .. }
             | Self::MemoryContext { .. }
@@ -536,8 +550,10 @@ impl TapePayload {
             Self::HeardAddressed { .. } => "heard.addressed",
             Self::HeardOverlap { .. } => "heard.overlap",
             Self::InputTyped { .. } => "input.typed",
+            Self::AsrPhones { .. } => "asr.phones",
             Self::AudioClipRef { .. } => "audio.clip_ref",
             Self::StateSnapshot { .. } => "state.snapshot",
+            Self::StateBatch { .. } => "state.batch",
             Self::StateDelta { .. } => "state.delta",
             Self::ToolCatalog { .. } => "tool.catalog",
             Self::MemoryContext { .. } => "memory.context",

@@ -1,10 +1,14 @@
-# ISR v1.0.2 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
+# ISR v2.0.0 candidate — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
 [![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
 
 > Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md) · Roadmap (`v1.1+`): [`docs/roadmap.md`](docs/roadmap.md)
 
 A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v6.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`main@f2357ba0`, `v6.2.0` `W1440`-ready engine + `v6.1.0` "Kestrel" 48 kHz bundle), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+
+## Engineering hub
+
+Read the [hub operator guide](docs/hub.md) to inspect authenticated feeds, review a plugin catalog, try project recall and run the offline speech study.
 
 ## What's New in v1.0.2
 - **JSR `v6.2.0` & XSR `v6.2.0`-Ready (`main@f2357ba0`) + `v6.1.0` "Kestrel" Pins:** Upgraded pinned `neverhuman/jsr` crates and signed installer (`install.sh --version v6.2.0`) to `v6.2.0` (`00b38c75`), upgraded `neverhuman/xsr` crates to `main@f2357ba0` (full Pure-Rust support for `v6.1.0` Kestrel and `v6.2.0` `KESTREL_W480/W720/W960/W1440`) paired with the published `v6.1.0` 48 kHz bundle (`xsr-v6.1.0-jenny-48k.tar.gz`), and added SHA-256 verification and `--force` upgrade support for both bundles in `ops/install-models.sh`.
