@@ -26,7 +26,6 @@ use isr_core::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ToolSpec {
@@ -189,7 +188,7 @@ impl OperationJournal {
                 return Ok(existing.clone());
             }
         }
-        let op_id = format!("op_{}", Uuid::new_v4().simple());
+        let op_id = format!("op_{idempotency_key}");
         let rec = OperationRecord {
             operation_id: op_id.clone(),
             idempotency_key: idempotency_key.to_owned(),

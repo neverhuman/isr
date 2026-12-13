@@ -231,6 +231,10 @@ pub struct RuntimeHandle {
     voice_tx: broadcast::Sender<LiveVoiceCommand>,
 }
 
+fn builtin_key(turn: &str, tool: &str, args: &Value) -> String {
+    isr_core::sha256_hex(json!([turn, tool, args]).to_string().as_bytes())
+}
+
 pub struct ServedPrompt {
     pub compiled: CompiledPrompt,
     pub catalog_sha: String,
@@ -1121,6 +1125,15 @@ impl RuntimeHandle {
 
         // Check Policy Gate + Catalog Pin + Operation Journal under lock.
         let (sid, cid, gen, tape_events_to_emit, voice_cmds_to_emit, receipt, macro_steps) = {
+            // Serialize settings changes and undo with the same lock order as editor saves.
+            let mut editor = if matches!(
+                tool_name,
+                "settings.set" | "settings.reset" | "safety.read_only" | "act.undo" | "act.redo"
+            ) {
+                Some(self.editor.lock().map_err(|_| "editor lock")?)
+            } else {
+                None
+            };
             let mut guard = self
                 .state
                 .lock()
@@ -1129,6 +1142,20 @@ impl RuntimeHandle {
             let cid = guard.conversation_id.clone();
             let gen = guard.generation_id;
 
+            let was_read_only = guard.safety_read_only;
+            if matches!(tool_name, "settings.set" | "settings.reset") {
+                let key = args.get("key").and_then(Value::as_str);
+                let changes_safety = (key.is_none() && tool_name == "settings.reset")
+                    || matches!(
+                        key.and_then(|k| guard.settings.resolve_key(k)).as_deref(),
+                        Some("safety.read_only" | "privacy.private_mode")
+                    );
+                if changes_safety
+                    && (macro_depth != 0 || !matches!(actor, "tui_key" | "user_typed"))
+                {
+                    return Err("Safety settings require local owner controls.".into());
+                }
+            }
             let Some(spec) = guard.tools.get(tool_name).cloned() else {
                 return Err(format!("unknown tool '{tool_name}'"));
             };
@@ -1207,22 +1234,17 @@ impl RuntimeHandle {
                 PolicyDecision::Allow | PolicyDecision::Announce => {}
             }
 
-            let op = guard.operations.request(
-                &format!(
-                    "act:{}:{}:{}",
-                    turn_id.unwrap_or("direct"),
-                    tool_name,
-                    Uuid::new_v4().simple()
-                ),
-                tool_name,
-                &args,
-            )?;
-            let _ = guard.operations.transition(
+            let request_id = turn_id
+                .map(str::to_owned)
+                .unwrap_or_else(|| Uuid::new_v4().to_string());
+            let key = builtin_key(&request_id, tool_name, &args);
+            let op = guard.operations.request(&key, tool_name, &args)?;
+            guard.operations.transition(
                 &op.operation_id,
                 OperationState::Requested,
                 OperationState::Dispatching,
                 None,
-            );
+            )?;
 
             let mut tape_payloads: Vec<TapePayload> = Vec::new();
             let mut voice_cmds: Vec<LiveVoiceCommand> = Vec::new();
@@ -1239,6 +1261,11 @@ impl RuntimeHandle {
                 &mut macro_steps_out,
             )?;
 
+            if was_read_only != guard.safety_read_only {
+                if let Some(e) = editor.as_mut() {
+                    e.pause();
+                }
+            }
             let _ = guard.operations.transition(
                 &op.operation_id,
                 OperationState::Dispatching,
@@ -1539,6 +1566,8 @@ impl RuntimeHandle {
                 MindDelta::Call(call) => {
                     tool_hops += 1;
                     let call_id = format!("call_{}", Uuid::new_v4().simple());
+                    let operation_id =
+                        format!("op_{}", builtin_key(&turn_id, &call.name, &call.args));
                     let card_sha = self
                         .list_tools()
                         .ok()
@@ -1558,7 +1587,7 @@ impl RuntimeHandle {
                         "isr-tools",
                         TapePayload::ToolCall {
                             call_id: call_id.clone(),
-                            operation_id: format!("op_{call_id}"),
+                            operation_id: operation_id.clone(),
                             tool_name: call.name.clone(),
                             args: call.args.clone(),
                             codec: call.codec.as_str().to_owned(),
@@ -1568,6 +1597,7 @@ impl RuntimeHandle {
                         },
                     )?;
 
+                    let started = std::time::Instant::now();
                     let (ok, preview) = match self.execute_action(
                         &call.name,
                         call.args,
@@ -1585,6 +1615,7 @@ impl RuntimeHandle {
                         Err(e) => (false, e),
                     };
 
+                    let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
                     let res_blob = self.tape.put_blob(preview.as_bytes())?;
                     self.tape.append(
                         sid.clone(),
@@ -1595,12 +1626,12 @@ impl RuntimeHandle {
                         "isr-tools",
                         TapePayload::ToolResult {
                             call_id: call_id.clone(),
-                            operation_id: format!("op_{call_id}"),
+                            operation_id,
                             ok,
                             outcome_unknown: false,
                             result_blob_sha256: res_blob,
                             preview,
-                            latency_ms: 0.4,
+                            latency_ms,
                             state_writes: vec![],
                         },
                     )?;
