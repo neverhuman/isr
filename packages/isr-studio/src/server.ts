@@ -1,6 +1,8 @@
 import { proxyEditor } from "./editor.js";
 import { editorPanel, mountEditor } from "./panels.js";
 import http from "node:http";
+import https from "node:https";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 
 export interface StudioOptions {
@@ -164,6 +166,17 @@ export function renderStudioHtml(isrdUrl: string): string {
       </section>
     </div>
   </main>
+  <script type="module">
+    import { mountHubStatus } from "/ui/stream.js";
+    const container = document.getElementById("surface-panels");
+    if (container && typeof EventSource === "function") {
+      let stop = mountHubStatus(container);
+      window.addEventListener("pagehide", () => stop());
+      window.addEventListener("pageshow", event => {
+        if (event.persisted) stop = mountHubStatus(container);
+      });
+    }
+  </script>
   <script type="module">
     const lockEditor = (${mountEditor.toString()})();
     const ISRD = ${JSON.stringify(safeUrl)};
@@ -499,6 +512,7 @@ export function createStudioServer(options: StudioOptions = {}): http.Server {
       target.pathname !== "/" || target.search || target.hash) throw new Error("Expected a daemon origin");
   const isrdUrl = target.origin;
   const html = renderStudioHtml(isrdUrl);
+  const streamModule = readFileSync(new URL("./stream.js", import.meta.url));
 
   return http.createServer((req, res) => {
     res.setHeader("Cache-Control", "no-store");
@@ -508,19 +522,26 @@ export function createStudioServer(options: StudioOptions = {}): http.Server {
       void proxyEditor(req, res, isrdUrl);
       return;
     }
+    if (req.method === "GET" && req.url === "/ui/stream.js") {
+      res.writeHead(200, { "Content-Type": "text/javascript; charset=utf-8", "X-Content-Type-Options": "nosniff" });
+      res.end(streamModule);
+      return;
+    }
     if (req.method === "GET" && req.url === "/ui/events") {
-      const upstream = http.get(isrdUrl + "/ui/events", (upRes) => {
+      const transport = target.protocol === "https:" ? https : http;
+      const upstream = transport.get(isrdUrl + "/ui/events", (upRes) => {
         res.writeHead(upRes.statusCode ?? 200, {
           "Content-Type": "text/event-stream",
           "Cache-Control": "no-store",
         });
+        upRes.on("error", () => res.destroy());
         upRes.pipe(res);
       });
       upstream.on("error", () => {
         if (!res.headersSent) res.writeHead(502);
         res.end();
       });
-      req.on("close", () => upstream.destroy());
+      res.on("close", () => upstream.destroy());
       return;
     }
     if (req.url === "/health") {
