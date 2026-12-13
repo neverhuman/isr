@@ -1,8 +1,115 @@
 //! Local owner review of mined, single-leaf FAQs. Only explicit independent
 //! comparisons count. A fresh file load always starts the candidate in shadow.
 use super::{normalize, Catalog, Decision, Status};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::Write;
+use std::path::Path;
+
+pub const CANARY_INITIAL_RATE: f32 = 0.05;
+pub const CANARY_DECAYED_RATE: f32 = 0.01;
+pub const CANARY_DECAY_THRESHOLD: u32 = 1_000;
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ReviewRecord {
+    pub id: String,
+    pub status: String,
+    pub shadow_comparisons: u32,
+    pub wording_matches: u32,
+    pub distinct_values: usize,
+    pub canary_clean_audits: u32,
+    pub consecutive_misses: u8,
+    pub approved_by_owner: bool,
+}
+
+impl ReviewRecord {
+    /// Canary audit rate stays at 5% and decays to 1% only after 1,000 clean audits (N3 / U2-b).
+    pub fn canary_audit_rate(&self) -> f32 {
+        if self.canary_clean_audits >= CANARY_DECAY_THRESHOLD {
+            CANARY_DECAYED_RATE
+        } else {
+            CANARY_INITIAL_RATE
+        }
+    }
+}
+
+/// Persistent owner-review & canary-audit ledger (`$ISR_DATA_DIR/answers/review-state.json`).
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ReviewLedger {
+    pub records: BTreeMap<String, ReviewRecord>,
+}
+
+impl ReviewLedger {
+    pub fn load(path: &Path) -> Result<Self, String> {
+        if !path.try_exists().map_err(|e| e.to_string())? {
+            return Ok(Self::default());
+        }
+        let bytes = fs::read(path).map_err(|e| e.to_string())?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+
+    pub fn save_atomic(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let bytes = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
+        let tmp = path.with_extension("json.tmp");
+        let mut opts = fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&bytes).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        fs::rename(tmp, path).map_err(|e| e.to_string())
+    }
+
+    /// Record a canary audit outcome; any disagreement demotes immediately.
+    pub fn record_canary_audit(&mut self, id: &str, agreed: bool) -> bool {
+        let rec = self
+            .records
+            .entry(id.to_owned())
+            .or_insert_with(|| ReviewRecord {
+                id: id.to_owned(),
+                status: "active".into(),
+                ..Default::default()
+            });
+        if agreed {
+            rec.canary_clean_audits = rec.canary_clean_audits.saturating_add(1);
+            true
+        } else {
+            rec.status = "quarantined".into();
+            rec.canary_clean_audits = 0;
+            rec.approved_by_owner = false;
+            false
+        }
+    }
+
+    /// Record a required-read miss; the third consecutive miss demotes the program.
+    pub fn record_required_miss(&mut self, id: &str) -> bool {
+        let rec = self
+            .records
+            .entry(id.to_owned())
+            .or_insert_with(|| ReviewRecord {
+                id: id.to_owned(),
+                status: "active".into(),
+                ..Default::default()
+            });
+        rec.consecutive_misses = rec.consecutive_misses.saturating_add(1);
+        if rec.consecutive_misses >= 3 {
+            rec.status = "quarantined".into();
+            rec.approved_by_owner = false;
+            true
+        } else {
+            false
+        }
+    }
+}
 
 #[derive(Debug, Default, Clone)]
 pub(super) struct Comparisons {
@@ -114,5 +221,61 @@ impl Catalog {
         self.programs[i].pending = None;
         self.programs[i].status = Status::Active;
         Ok(())
+    }
+
+    /// Snapshot every compiled answer program for CLI/Studio review workflows.
+    pub fn review_summary(&self) -> Vec<ReviewRecord> {
+        self.programs
+            .iter()
+            .map(|p| ReviewRecord {
+                id: p.id.clone(),
+                status: match p.status {
+                    Status::Shadow => "shadow",
+                    Status::Active => "active",
+                    Status::Quarantined => "quarantined",
+                }
+                .into(),
+                shadow_comparisons: p.comparisons.total,
+                wording_matches: p.comparisons.wording,
+                distinct_values: p.comparisons.distinct.len(),
+                canary_clean_audits: 0,
+                consecutive_misses: p.misses,
+                approved_by_owner: p.status == Status::Active,
+            })
+            .collect()
+    }
+
+    pub fn demote_program(&mut self, id: &str) -> Result<(), String> {
+        let &i = self.ids.get(id).ok_or("unknown answer")?;
+        self.programs[i].status = Status::Quarantined;
+        self.programs[i].pending = None;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod review_ledger_tests {
+    use super::*;
+
+    #[test]
+    fn canary_rate_decays_only_after_1000_clean_audits_and_demotes_on_disagreement_or_third_miss() {
+        let mut ledger = ReviewLedger::default();
+        for _ in 0..999 {
+            assert!(ledger.record_canary_audit("faq.a", true));
+        }
+        assert!((ledger.records["faq.a"].canary_audit_rate() - 0.05).abs() < 1e-6);
+        assert!(ledger.record_canary_audit("faq.a", true));
+        assert!((ledger.records["faq.a"].canary_audit_rate() - 0.01).abs() < 1e-6);
+
+        // Single disagreement demotes immediately
+        assert!(!ledger.record_canary_audit("faq.a", false));
+        assert_eq!(ledger.records["faq.a"].status, "quarantined");
+        assert!((ledger.records["faq.a"].canary_audit_rate() - 0.05).abs() < 1e-6);
+
+        // Third consecutive required-read miss demotes
+        assert!(!ledger.record_required_miss("faq.b"));
+        assert!(!ledger.record_required_miss("faq.b"));
+        assert!(ledger.record_required_miss("faq.b"));
+        assert_eq!(ledger.records["faq.b"].status, "quarantined");
     }
 }

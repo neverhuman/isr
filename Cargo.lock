@@ -1052,6 +1052,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "isr-dream"
+version = "2.0.0"
+dependencies = [
+ "chrono",
+ "isr-core",
+ "isr-critic",
+ "isr-tape",
+ "isr-tools",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "isr-floor"
 version = "2.0.0"
 dependencies = [

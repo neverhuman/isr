@@ -4,6 +4,7 @@
 pub mod app;
 pub mod canvas;
 pub mod fx;
+pub mod panels;
 pub mod render;
 pub mod theme;
 
@@ -84,6 +85,16 @@ pub fn dispatch_key_event(
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
 
+    if !ctrl && !alt && !app.command_palette_open && !app.input_mode {
+        if let Some(panel) = app.surface_panel.clone() {
+            if let Some(action) = panels::dispatch_surface_key(&panel, key.code) {
+                if let Some(cmd) = action.args.get("command").and_then(|v| v.as_str()) {
+                    orch.submit_typed_text(cmd.to_owned(), app);
+                    return KeyDispatchOutcome::Continue;
+                }
+            }
+        }
+    }
     if ctrl && app.editor.is_some() && !app.command_palette_open {
         let action = match key.code {
             KeyCode::Char('s') => Some("save"),

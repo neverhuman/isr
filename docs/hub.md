@@ -58,3 +58,15 @@ Run `bash ops/ci/reflex-fast.sh` for the model-free checks. The full workspace, 
 Keep `reflexes.d/*.toml` under owner control. These local read-only configurations use `isr.reflex/v1`. Stop the writer and run `isr tape mine-reflexes --data-dir DIR` for local candidate JSON from verified query turns. Output may include private questions. Mining never installs a card. Twenty agreements across three readings are a sampling minimum. Promotion stays disabled pending independent replay, mutation, negative testing and owner review. Three successive failed evaluations demote a card in memory. Restarting reloads the owner files.
 
 On first import, valid legacy `memory.json` entries become shadow proposals. The runtime records the import in Tape and leaves the source file untouched. Explicitly review proposals before promotion. Audio, voice saves and model promotion remain disabled by default. See [Studio](../packages/isr-studio/README.md) for optional owner editing. In the TUI use “edit personality” or “edit mission”, then “review changes”, “try it” and a typed “save”. A competing edit expires the previous revision.
+
+## V2 Operator Commands
+
+```sh
+isr memory reindex --data-dir DIR
+isr answer list --data-dir DIR
+isr answer approve <ID> --data-dir DIR
+isr answer demote <ID> --data-dir DIR
+isr bench-duplex
+```
+
+`isr memory reindex` deterministically rebuilds all secondary SQLite indexes (`ev_time`, `leaf_history`, `text_fts` FTS5, `ev_entity`) from the append-only Tape while respecting turn redactions. `isr answer` manages persistent owner review state and canary audit counters (`answers/review-state.json`). `isr bench-duplex` replays the deterministic offline full-duplex suite (`isr.duplex_bench/v1`), verifying `<= 100 us/hop`, zero self-stops, and zero echo-only writes. Physical acoustic rig tests (N5 hardware) and consented speech-to-reasoning experiments (N6) remain explicitly opt-in and are tracked separately from offline CI gates.

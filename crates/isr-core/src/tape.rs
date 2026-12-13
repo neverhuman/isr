@@ -148,6 +148,8 @@ pub enum TapePayload {
     ProfileBound {
         persona_sha256: String,
         mission_sha256: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instant_table_sha256: Option<String>,
     },
     ClockAnchor {
         t_mono_ns: u64,
@@ -240,6 +242,15 @@ pub enum TapePayload {
         sample_start: u64,
         sample_end: u64,
     },
+    NearEndDecision {
+        mic_sample: u64,
+        p_near: f32,
+        p_owner: Option<f32>,
+        p_backchannel: f32,
+        class: String,
+        action: String,
+        detector: String,
+    },
 
     // ── Known lane (World State — what the system knew) ──────────────────────
     StateSnapshot {
@@ -259,6 +270,10 @@ pub enum TapePayload {
         source: String,
         priority: AttentionLevel,
         ttl_ms: Option<u64>,
+    },
+    StateRemove {
+        path: String,
+        source: String,
     },
     ToolCatalog {
         catalog_sha256: String,
@@ -331,6 +346,13 @@ pub enum TapePayload {
         disposition: InitiativeDisposition,
         reason: String,
     },
+    ProgramEvaluated {
+        program_id: String,
+        state: String,
+        reads: Vec<ProgramReadSample>,
+        outcome: String,
+        eval_us: u64,
+    },
 
     // ── Did lane (Tools & Actions) ───────────────────────────────────────────
     ToolCall {
@@ -366,6 +388,15 @@ pub enum TapePayload {
         state: String,
         percent: Option<f32>,
         summary: String,
+    },
+    CommandFired {
+        command_id: String,
+        matched_by: String,
+        phase: String,
+        scope: String,
+        asr_conf: Option<f32>,
+        owner_prob: Option<f32>,
+        reverted: bool,
     },
 
     // ── Said lane (TTS — what actually left the speaker) ─────────────────────
@@ -486,6 +517,39 @@ pub enum TapePayload {
         signals: Vec<String>,
         verified: bool,
     },
+    ProgramTransition {
+        program_id: String,
+        from: String,
+        to: String,
+        reason: String,
+        evidence: serde_json::Value,
+    },
+    DocSessionEvent {
+        kind_tag: String,
+        doc_id: String,
+        session_id: String,
+        phase: String,
+        draft_rev: String,
+        idea_count: usize,
+        op_count: usize,
+    },
+    DreamJob {
+        job: String,
+        status: String,
+        items_in: usize,
+        items_out: usize,
+        model: String,
+        tokens: usize,
+        duration_ms: u64,
+        proposals: usize,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProgramReadSample {
+    pub path: String,
+    pub ver: u64,
+    pub age_ms: u64,
 }
 
 impl TapePayload {
@@ -501,10 +565,12 @@ impl TapePayload {
             | Self::HeardOverlap { .. }
             | Self::InputTyped { .. }
             | Self::AsrPhones { .. }
-            | Self::AudioClipRef { .. } => TapeLane::Heard,
+            | Self::AudioClipRef { .. }
+            | Self::NearEndDecision { .. } => TapeLane::Heard,
             Self::StateSnapshot { .. }
             | Self::StateBatch { .. }
             | Self::StateDelta { .. }
+            | Self::StateRemove { .. }
             | Self::ToolCatalog { .. }
             | Self::MemoryContext { .. }
             | Self::StateDigest { .. } => TapeLane::Known,
@@ -515,11 +581,13 @@ impl TapePayload {
             | Self::LlmRequest { .. }
             | Self::LlmFirstToken { .. }
             | Self::LlmResponse { .. }
-            | Self::InitiativeDecision { .. } => TapeLane::Thought,
+            | Self::InitiativeDecision { .. }
+            | Self::ProgramEvaluated { .. } => TapeLane::Thought,
             Self::ToolCall { .. }
             | Self::ToolConfirm { .. }
             | Self::ToolResult { .. }
-            | Self::TaskProgress { .. } => TapeLane::Did,
+            | Self::TaskProgress { .. }
+            | Self::CommandFired { .. } => TapeLane::Did,
             Self::TtsSegmentStart { .. }
             | Self::TtsMark { .. }
             | Self::TtsFirstAudio { .. }
@@ -548,7 +616,10 @@ impl TapePayload {
             | Self::UiChange { .. }
             | Self::UndoApply { .. }
             | Self::SettingChange { .. }
-            | Self::LoopOutcome { .. } => TapeLane::Meta,
+            | Self::LoopOutcome { .. }
+            | Self::ProgramTransition { .. }
+            | Self::DocSessionEvent { .. }
+            | Self::DreamJob { .. } => TapeLane::Meta,
         }
     }
 
@@ -574,9 +645,11 @@ impl TapePayload {
             Self::InputTyped { .. } => "input.typed",
             Self::AsrPhones { .. } => "asr.phones",
             Self::AudioClipRef { .. } => "audio.clip_ref",
+            Self::NearEndDecision { .. } => "near_end.decision",
             Self::StateSnapshot { .. } => "state.snapshot",
             Self::StateBatch { .. } => "state.batch",
             Self::StateDelta { .. } => "state.delta",
+            Self::StateRemove { .. } => "state.remove",
             Self::ToolCatalog { .. } => "tool.catalog",
             Self::MemoryContext { .. } => "memory.context",
             Self::StateDigest { .. } => "state.digest",
@@ -588,10 +661,12 @@ impl TapePayload {
             Self::LlmFirstToken { .. } => "llm.first_token",
             Self::LlmResponse { .. } => "llm.response",
             Self::InitiativeDecision { .. } => "initiative.decision",
+            Self::ProgramEvaluated { .. } => "program.evaluated",
             Self::ToolCall { .. } => "tool.call",
             Self::ToolConfirm { .. } => "tool.confirm",
             Self::ToolResult { .. } => "tool.result",
             Self::TaskProgress { .. } => "task.progress",
+            Self::CommandFired { .. } => "command.fired",
             Self::TtsSegmentStart { .. } => "tts.segment_start",
             Self::TtsMark { .. } => "tts.mark",
             Self::TtsFirstAudio { .. } => "tts.first_audio",
@@ -612,6 +687,9 @@ impl TapePayload {
             Self::UndoApply { .. } => "undo.apply",
             Self::SettingChange { .. } => "setting.change",
             Self::LoopOutcome { .. } => "loop.outcome",
+            Self::ProgramTransition { .. } => "program.transition",
+            Self::DocSessionEvent { .. } => "doc.session",
+            Self::DreamJob { .. } => "dream.job",
         }
     }
 }
@@ -937,6 +1015,7 @@ mod tests {
         let payload = TapePayload::ProfileBound {
             persona_sha256: sha256_hex(b"persona"),
             mission_sha256: sha256_hex(b"mission"),
+            instant_table_sha256: None,
         };
         assert_eq!(payload.lane(), TapeLane::Meta);
         assert_eq!(payload.kind_name(), "profile.bound");

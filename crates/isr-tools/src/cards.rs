@@ -1,11 +1,21 @@
 //! Read-only, state-bound FAQ routing. Build a replacement catalog off the
 //! speech thread, then swap only a successful load. No response is cached.
+pub mod clips;
+pub mod grammar;
 mod instant;
+pub mod lint;
+pub mod phonetic;
 mod program;
 mod review;
 mod router;
 #[cfg(test)]
 mod tests;
+
+pub use instant::{
+    FireMode, InstantCommandPlane, InstantCommandRow, MatchContext, ReplySpec, RowOrigin,
+    ScopedCommandMatch,
+};
+pub use review::{ReviewLedger, ReviewRecord};
 
 use std::{collections::HashMap, fs, path::Path};
 
@@ -44,6 +54,7 @@ pub struct Catalog {
     ids: HashMap<String, usize>,
     index: Index,
     commands: HashMap<String, crate::ReflexAction>,
+    instant_plane: InstantCommandPlane,
 }
 
 impl Default for Catalog {
@@ -63,7 +74,25 @@ impl Catalog {
             ids: HashMap::new(),
             index: Index::default(),
             commands: HashMap::new(),
+            instant_plane: InstantCommandPlane::default(),
         }
+    }
+
+    /// Deterministic SHA-256 digest of the active instant command & answer catalog.
+    pub fn digest_sha256(&self) -> String {
+        let mut items: Vec<String> = self
+            .programs
+            .iter()
+            .map(|p| format!("p:{}:{:?}:{:?}", p.id, p.status, p.exact))
+            .collect();
+        for (phrase, action) in &self.commands {
+            items.push(format!("c:{phrase}:{}", action.tool_name));
+        }
+        for row in &self.instant_plane.rows {
+            items.push(format!("r:{}:{}:{:?}", row.id, row.tool, row.scopes));
+        }
+        items.sort();
+        isr_core::sha256_hex(items.join("\n").as_bytes())
     }
 
     /// Files in this directory must be owner-controlled. No discovery of

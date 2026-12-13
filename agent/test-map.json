@@ -73,6 +73,10 @@
       "command": "bash ops/ci/schema-drift.sh",
       "purpose": "verify generated JSON Schemas and TypeScript bindings match Rust contracts"
     },
+    "fixtures/": {
+      "command": "bash ops/ci/quality-gates.sh",
+      "purpose": "verify shared isr.surface/v1 fixtures render identically across TUI and Studio"
+    },
     "docs/": {
       "command": "bash ops/ci/rust-check.sh",
       "purpose": "verify registered Forge promotion gates stay aligned with isr-forge"

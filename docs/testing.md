@@ -13,10 +13,18 @@
 
 ## Cost, Quota & Kill-Switch Controls
 
-- **Local-by-default:** `allow_cloud = false` blocks all paid cloud teacher/critic API calls unless explicitly opted in.
-- **Bounded retries & timeouts:** Every LLM, MCP, and CI job has an explicit timeout (`timeout-minutes` in `.github/workflows/ci.yml`, circuit breaker in `McpClientHub`).
-- **Private Mode kill-switch:** Pressing `p` in `isr tui` or calling `isr_private_mode` with enabled set to true immediately halts trainable Tape persistence.
-- **Structured repair diagnostics:** Errors in `crates/isr-core/src/error.rs` expose `purpose`, `reason`, `common_fixes`, `docs_url`, and `repair_hint` so reruns stay local.
+- **Local-by-default:** `allow_cloud = false` blocks all paid cloud teacher/critic API calls unless explicitly opted in with local PII redaction.
+- **Idle-only Dream budget:** `crates/isr-dream` requires SleepGate asleep, mains power, and nominal thermals (`HostConditions::may_dream`) and yields within `<= 300 ms` via `WakeToken`.
+- **Bounded retries & timeouts:** Every LLM, MCP, and CI job has an explicit timeout (`timeout-minutes` in `.github/workflows/ci.yml`, circuit breaker + stalled-transport quarantine in `McpClientHub`, bounded consent/reply queues).
+- **Private Mode kill-switch:** Pressing `p` in `isr tui` or calling `isr_private_mode` with enabled set to true immediately halts trainable Tape persistence, blocks blob writes, and pauses owner drafts.
+- **Structured repair diagnostics:** Errors in `crates/isr-core/src/error.rs` (`IsrDiagnosticError`) and `AgentError` expose `code`, `purpose`, `reason`, `common_fixes`, `docs_url`, and `repair_hint` so reruns stay local.
+
+## Launch-Gate Release Readiness
+
+- **Security & abuse controls:** Loopback `Host`/`Origin` anti-DNS-rebinding, constant-time Bearer tokens, SHA-256 tool catalog pinning, owner-only `ISR_EDITOR_TOKEN`, immutable Charter guard (50 adversarial tests), and `ops/ci/security.sh` (secret scan, SHA-pin workflow audit, HTTPS lockfile trust).
+- **Backups, retention & redaction:** Append-only hash-chained Tape (`isr.tape/v2`) with periodic snapshots, `isr memory reindex` rebuildable SQLite FTS5/temporal/heard-fact/card indexes, and atomic `isr tape redact` cascading deletes across JSONL, blobs, `text_fts`, and `memory_card`.
+- **Monitoring & rollback:** Coalesced `self/power/*` telemetry with 30 s persistence ceiling and honest `process_watts = null` provenance (never inferring watts), single-step living-document rollback (`undo that` / `restore previous`), 128-deep World State Undo/Redo ring, and canary answer-program demotion on any factual disagreement or 3rd required-read miss.
+- **Hardware & consent boundary:** Physical acoustic rig qualification (N5: 5 volumes, held-out rooms, 300 h exposure), private macOS IOReport watts (`D1`), live production owner credentials, and consented speech-to-reasoning experiments (N6) remain explicitly opt-in and are never fabricated by offline CI fixtures.
 
 ## Instant tables
 

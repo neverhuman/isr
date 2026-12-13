@@ -8,6 +8,9 @@ pub const TOOLCARD_SCHEMA_VERSION: &str = "isr.toolcard/v1";
 pub const PERSONA_SCHEMA_VERSION: &str = "isr.persona/v1";
 pub const REVIEW_V2_SCHEMA_VERSION: &str = "isr.review/v2";
 pub const EXAMPLE_SCHEMA_VERSION: &str = "isr.example/v1";
+pub const INSTANT_SCHEMA_VERSION: &str = "isr.instant/v1";
+pub const INTERRUPT_V2_SCHEMA_VERSION: &str = "isr.interrupt/v2";
+pub const DUPLEX_BENCH_SCHEMA_VERSION: &str = "isr.duplex_bench/v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -408,6 +411,117 @@ pub fn canonical_json_schemas() -> Vec<(&'static str, serde_json::Value)> {
         .1
         .clone();
     schemas.push(("isr.reflex.v1.schema.json", crate::reflex_schema::schema()));
+    schemas.push((
+        "isr.instant.v1.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.instant.v1.schema.json",
+            "title": "InstantTableV1",
+            "type": "object",
+            "required": ["schema"],
+            "properties": {
+                "schema": { "const": "isr.instant/v1" },
+                "command": { "type": "array", "items": { "type": "object" } },
+                "answer": { "type": "array", "items": { "type": "object" } }
+            }
+        }),
+    ));
+    schemas.push((
+        "isr.mission.v1.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.mission.v1.schema.json",
+            "title": "MissionDocV1",
+            "type": "object",
+            "required": ["schema", "purpose", "priority_order", "standing_orders_speech_only"],
+            "properties": {
+                "schema": { "const": "isr.mission/v1" },
+                "purpose": { "type": "string" },
+                "priority_order": { "type": "array", "items": { "type": "string" } },
+                "initiative": { "type": "array", "items": { "type": "string" } },
+                "success": { "type": "array", "items": { "type": "string" } },
+                "non_goals": { "type": "array", "items": { "type": "string" } },
+                "standing_orders_speech_only": { "type": "boolean" }
+            }
+        }),
+    ));
+    schemas.push((
+        "isr.doc_patch.v1.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.doc_patch.v1.schema.json",
+            "title": "DocPatchV1",
+            "type": "object",
+            "required": ["schema", "doc_kind", "base_revision", "ideas", "ops", "token_delta", "spoken_summary"],
+            "properties": {
+                "schema": { "const": "isr.doc_patch/v1" },
+                "doc_kind": { "enum": ["personality", "mission"] },
+                "base_revision": { "type": "string" },
+                "ideas": { "type": "array" },
+                "ops": { "type": "array" },
+                "token_delta": { "type": "integer" },
+                "spoken_summary": { "type": "string" }
+            }
+        }),
+    ));
+    schemas.push((
+        "isr.surface.v1.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.surface.v1.schema.json",
+            "title": "SurfacePanelV1",
+            "type": "object",
+            "required": ["schema", "panel_id", "kind", "title", "revision", "phase", "token_delta", "checks_status", "regions", "actions"],
+            "properties": {
+                "schema": { "const": "isr.surface/v1" },
+                "panel_id": { "type": "string" },
+                "kind": { "type": "string" },
+                "title": { "type": "string" },
+                "revision": { "type": "string" },
+                "phase": { "type": "string" },
+                "regions": { "type": "array" },
+                "actions": { "type": "array" }
+            }
+        }),
+    ));
+    schemas.push((
+        "isr.interrupt.v2.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.interrupt.v2.schema.json",
+            "title": "InterruptEventV2",
+            "type": "object",
+            "required": ["schema", "mic_sample", "action", "detector", "p_near", "p_backchannel"],
+            "properties": {
+                "schema": { "const": "isr.interrupt/v2" },
+                "mic_sample": { "type": "integer", "minimum": 0 },
+                "action": { "enum": ["none", "lean", "yield", "resume"] },
+                "detector": { "type": "string" },
+                "p_near": { "type": "number" },
+                "p_owner": { "type": ["number", "null"] },
+                "p_backchannel": { "type": "number" }
+            }
+        }),
+    ));
+    schemas.push((
+        "isr.duplex_bench.v1.schema.json",
+        serde_json::json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$id": "https://neverhuman.dev/schemas/isr.duplex_bench.v1.schema.json",
+            "title": "DuplexBenchV1",
+            "type": "object",
+            "required": ["schema", "scenarios", "total_hops", "p99_hop_us", "self_stops", "echo_only_writes", "passed"],
+            "properties": {
+                "schema": { "const": "isr.duplex_bench/v1" },
+                "scenarios": { "type": "integer", "minimum": 1 },
+                "total_hops": { "type": "integer", "minimum": 1 },
+                "p99_hop_us": { "type": "number" },
+                "self_stops": { "type": "integer", "minimum": 0 },
+                "echo_only_writes": { "type": "integer", "minimum": 0 },
+                "passed": { "type": "boolean" }
+            }
+        }),
+    ));
     v2["$id"] = serde_json::json!("https://neverhuman.dev/schemas/isr.tape.v2.schema.json");
     v2["properties"]["schema"]["const"] = serde_json::json!(crate::TAPE_SCHEMA_VERSION);
     schemas.push(("isr.tape.v2.schema.json", v2));
@@ -425,6 +539,12 @@ export const TOOLCARD_SCHEMA_VERSION = "isr.toolcard/v1" as const;
 export const PERSONA_SCHEMA_VERSION = "isr.persona/v1" as const;
 export const REVIEW_V2_SCHEMA_VERSION = "isr.review/v2" as const;
 export const EXAMPLE_SCHEMA_VERSION = "isr.example/v1" as const;
+export const INSTANT_SCHEMA_VERSION = "isr.instant/v1" as const;
+export const MISSION_SCHEMA_VERSION = "isr.mission/v1" as const;
+export const DOC_PATCH_SCHEMA_VERSION = "isr.doc_patch/v1" as const;
+export const SURFACE_SCHEMA_VERSION = "isr.surface/v1" as const;
+export const INTERRUPT_V2_SCHEMA_VERSION = "isr.interrupt/v2" as const;
+export const DUPLEX_BENCH_SCHEMA_VERSION = "isr.duplex_bench/v1" as const;
 
 export type TapeLane = "heard" | "known" | "thought" | "did" | "said" | "meta";
 
@@ -572,6 +692,31 @@ export interface AgentError {
   readonly reason: string;
   readonly common_fixes: readonly string[];
   readonly repair_hint: string;
+}
+
+export interface SurfaceAction {
+  readonly id: string;
+  readonly label: string;
+  readonly key?: string;
+  readonly say?: string;
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+  readonly enabled: boolean;
+  readonly destructive: boolean;
+}
+
+export interface SurfacePanel {
+  readonly schema: typeof SURFACE_SCHEMA_VERSION;
+  readonly panel_id: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly revision: string;
+  readonly phase: string;
+  readonly badges: readonly string[];
+  readonly token_delta: number;
+  readonly checks_status: string;
+  readonly regions: readonly Record<string, unknown>[];
+  readonly actions: readonly SurfaceAction[];
 }
 "#
     .to_owned()

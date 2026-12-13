@@ -12,6 +12,15 @@ check:
 gates:
     bash scripts/ci-local.sh gates
 
+reflex:
+    bash ops/ci/reflex-fast.sh
+
+replay:
+    bash ops/ci/replay.sh
+
+bench-duplex:
+    cargo run --locked -p isr-cli -- bench-duplex
+
 schema-export:
     cargo run -p isr-cli -- schema-export
 

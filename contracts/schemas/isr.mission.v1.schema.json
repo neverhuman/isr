@@ -1,0 +1,47 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.mission.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "initiative": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "non_goals": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "priority_order": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "purpose": {
+      "type": "string"
+    },
+    "schema": {
+      "const": "isr.mission/v1"
+    },
+    "standing_orders_speech_only": {
+      "type": "boolean"
+    },
+    "success": {
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "purpose",
+    "priority_order",
+    "standing_orders_speech_only"
+  ],
+  "title": "MissionDocV1",
+  "type": "object"
+}

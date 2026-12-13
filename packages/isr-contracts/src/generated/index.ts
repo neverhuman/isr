@@ -7,6 +7,12 @@ export const TOOLCARD_SCHEMA_VERSION = "isr.toolcard/v1" as const;
 export const PERSONA_SCHEMA_VERSION = "isr.persona/v1" as const;
 export const REVIEW_V2_SCHEMA_VERSION = "isr.review/v2" as const;
 export const EXAMPLE_SCHEMA_VERSION = "isr.example/v1" as const;
+export const INSTANT_SCHEMA_VERSION = "isr.instant/v1" as const;
+export const MISSION_SCHEMA_VERSION = "isr.mission/v1" as const;
+export const DOC_PATCH_SCHEMA_VERSION = "isr.doc_patch/v1" as const;
+export const SURFACE_SCHEMA_VERSION = "isr.surface/v1" as const;
+export const INTERRUPT_V2_SCHEMA_VERSION = "isr.interrupt/v2" as const;
+export const DUPLEX_BENCH_SCHEMA_VERSION = "isr.duplex_bench/v1" as const;
 
 export type TapeLane = "heard" | "known" | "thought" | "did" | "said" | "meta";
 
@@ -154,4 +160,29 @@ export interface AgentError {
   readonly reason: string;
   readonly common_fixes: readonly string[];
   readonly repair_hint: string;
+}
+
+export interface SurfaceAction {
+  readonly id: string;
+  readonly label: string;
+  readonly key?: string;
+  readonly say?: string;
+  readonly tool: string;
+  readonly args: Record<string, unknown>;
+  readonly enabled: boolean;
+  readonly destructive: boolean;
+}
+
+export interface SurfacePanel {
+  readonly schema: typeof SURFACE_SCHEMA_VERSION;
+  readonly panel_id: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly revision: string;
+  readonly phase: string;
+  readonly badges: readonly string[];
+  readonly token_delta: number;
+  readonly checks_status: string;
+  readonly regions: readonly Record<string, unknown>[];
+  readonly actions: readonly SurfaceAction[];
 }

@@ -143,7 +143,7 @@ impl Dispatch {
     fn matches_admiralty_detail(&self, receipt: &Value) -> bool {
         let detail = &receipt["detail"];
         let order = &detail["order_id"];
-        if !order.as_str().is_some_and(|id| !id.trim().is_empty())
+        if order.as_str().is_none_or(|id| id.trim().is_empty())
             || (!receipt["observed_state"].is_null()
                 && receipt["observed_state"] != detail["state"])
             || receipt.get("order_id").is_some_and(|id| id != order)

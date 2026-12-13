@@ -9,7 +9,7 @@ pub(super) fn stale_audit(value: &Value) -> bool {
         .get("score_freshness")
         .is_some_and(|s| !matches!(s.as_str(), Some("current" | "fresh")))
         || value.get("current_head_sha").is_some_and(|h| {
-            !h.as_str().is_some_and(|sha| !sha.trim().is_empty()) || h != &value["head_sha"]
+            h.as_str().is_none_or(|sha| sha.trim().is_empty()) || h != &value["head_sha"]
         })
 }
 

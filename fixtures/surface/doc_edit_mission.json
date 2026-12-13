@@ -1,0 +1,68 @@
+{
+  "schema": "isr.surface/v1",
+  "panel_id": "doc_edit_mission",
+  "kind": "doc_edit",
+  "title": "EDITING MISSION",
+  "revision": "rev_0001_mission",
+  "phase": "REVIEWING",
+  "badges": ["+18 tokens", "REVIEWING"],
+  "token_delta": 18,
+  "checks_status": "passed",
+  "regions": [
+    {
+      "kind": "ideas",
+      "title": "IDEAS",
+      "listening": false,
+      "items": [
+        { "id": "i1", "text": "Prioritize verified delivery", "state": "applied" },
+        { "id": "i2", "text": "Point out decisions only I can make", "state": "applied" }
+      ]
+    },
+    {
+      "kind": "diff",
+      "title": "MISSION",
+      "rows": [
+        { "kind": "add", "text": "+ rules: Prioritize verified delivery." },
+        { "kind": "add", "text": "+ rules: Highlight decisions requiring the owner." }
+      ]
+    },
+    {
+      "kind": "impact",
+      "token_delta": 18,
+      "checks_status": "passed",
+      "notes": ["2 changes. Hear the differences?"]
+    }
+  ],
+  "actions": [
+    {
+      "id": "save",
+      "label": "Save",
+      "key": "S",
+      "say": "save",
+      "tool": "doc.edit.command",
+      "args": { "command": "save", "revision": "rev_0001_mission" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "hear",
+      "label": "Hear differences",
+      "key": "H",
+      "say": "differences",
+      "tool": "doc.edit.command",
+      "args": { "command": "review changes", "revision": "rev_0001_mission" },
+      "enabled": true,
+      "destructive": false
+    },
+    {
+      "id": "discard",
+      "label": "Discard",
+      "key": "D",
+      "say": "discard",
+      "tool": "doc.edit.command",
+      "args": { "command": "discard", "revision": "rev_0001_mission" },
+      "enabled": true,
+      "destructive": true
+    }
+  ]
+}

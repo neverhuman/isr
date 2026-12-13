@@ -196,3 +196,83 @@ export function mountEditor(): () => void {
   }, 1000);
   return () => lock("Editor locked for private mode.");
 }
+
+function escapeHtml(raw: string): string {
+  return raw
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll("\"", "&quot;");
+}
+
+/**
+ * Deterministic `isr.surface/v1` HTML renderer shared across `/docs/persona`,
+ * `/docs/mission`, and incremental `/ui/events` patches (N2 / U5.4).
+ */
+export function renderSurfacePanelHtml(panel: {
+  readonly panel_id: string;
+  readonly kind: string;
+  readonly title: string;
+  readonly revision: string;
+  readonly phase: string;
+  readonly token_delta: number;
+  readonly checks_status: string;
+  readonly regions: readonly Record<string, unknown>[];
+  readonly actions: readonly {
+    readonly id: string;
+    readonly label: string;
+    readonly key?: string;
+    readonly say?: string;
+    readonly tool: string;
+    readonly args: Record<string, unknown>;
+    readonly enabled: boolean;
+    readonly destructive: boolean;
+  }[];
+}): string {
+  const regionHtml = panel.regions
+    .map((region) => {
+      const kind = String(region["kind"] ?? "text");
+      if (kind === "ideas") {
+        const items = (region["items"] as Array<{ id: string; text: string; state: string }>) ?? [];
+        const rows = items
+          .map(
+            (i) =>
+              `<li data-idea-id="${escapeHtml(i.id)}" data-state="${escapeHtml(i.state)}">${escapeHtml(i.id)}: ${escapeHtml(i.text)}</li>`,
+          )
+          .join("");
+        return `<div class="surface-region surface-ideas"><h3>${escapeHtml(String(region["title"] ?? "IDEAS"))}</h3><ul>${rows}</ul></div>`;
+      }
+      if (kind === "diff") {
+        const rows = (region["rows"] as Array<{ kind: string; text: string }>) ?? [];
+        const lines = rows
+          .map((r) => `<div class="diff-${escapeHtml(r.kind)}">${escapeHtml(r.text)}</div>`)
+          .join("");
+        return `<div class="surface-region surface-diff"><h3>${escapeHtml(String(region["title"] ?? "DIFF"))}</h3>${lines}</div>`;
+      }
+      if (kind === "impact") {
+        const notes = (region["notes"] as string[]) ?? [];
+        return `<div class="surface-region surface-impact"><span>${Number(region["token_delta"] ?? 0)} tokens</span> · <span>${escapeHtml(String(region["checks_status"] ?? "unknown"))}</span><p>${escapeHtml(notes.join(" "))}</p></div>`;
+      }
+      if (kind === "audio_ab") {
+        const rows = (region["rows"] as Array<{ prompt: string; before: string; after: string }>) ?? [];
+        const lines = rows
+          .map(
+            (r) =>
+              `<div class="ab-row"><strong>${escapeHtml(r.prompt)}</strong><div>Before: ${escapeHtml(r.before)}</div><div>After: ${escapeHtml(r.after)}</div></div>`,
+          )
+          .join("");
+        return `<div class="surface-region surface-audio-ab"><h3>${escapeHtml(String(region["title"] ?? "AUDITION"))}</h3>${lines}</div>`;
+      }
+      return `<div class="surface-region surface-text"><h3>${escapeHtml(String(region["title"] ?? kind))}</h3><p>${escapeHtml(String(region["body"] ?? ""))}</p></div>`;
+    })
+    .join("");
+
+  const actionHtml = panel.actions
+    .map(
+      (a) =>
+        `<button type="button" data-surface-action="${escapeHtml(a.id)}" data-key="${escapeHtml(a.key ?? "")}" data-say="${escapeHtml(a.say ?? "")}" data-tool="${escapeHtml(a.tool)}" data-args="${escapeHtml(JSON.stringify(a.args))}"${a.enabled ? "" : " disabled"}>${a.key ? `[${escapeHtml(a.key)}] ` : ""}${escapeHtml(a.label)}</button>`,
+    )
+    .join("");
+
+  return `<section class="surface-panel" data-panel-id="${escapeHtml(panel.panel_id)}" data-revision="${escapeHtml(panel.revision)}" data-phase="${escapeHtml(panel.phase)}"><header><h2>${escapeHtml(panel.title)}</h2><span class="pill">${escapeHtml(panel.phase)}</span><span class="pill">${panel.token_delta >= 0 ? "+" : ""}${panel.token_delta} tokens</span></header><div class="surface-regions">${regionHtml}</div><div class="surface-actions">${actionHtml}</div></section>`;
+}

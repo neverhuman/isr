@@ -6,8 +6,18 @@
 //! - XSR <-> JSR speakability gate
 //! - Consensus admission (`auto_admitted | clean (CCR) | needs_review`) & Cohen's κ calibration.
 
+pub mod gates;
 mod mining;
+pub mod reward_v2;
+pub use gates::{
+    evaluate_g1_to_g11, wilson_lower_bound_95, GateResult, QualificationMetrics,
+    QualificationReport,
+};
 pub use mining::{mine_reflexes, ReflexCandidate};
+pub use reward_v2::{
+    classify_regression_cause, detect_clarity_lints, detect_ungrounded_numbers, score_reward_v2,
+    CauseClass, MeasuredTurnMetrics, RewardV2Breakdown,
+};
 
 use std::collections::HashMap;
 use std::path::Path;

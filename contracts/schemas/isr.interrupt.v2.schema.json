@@ -1,0 +1,46 @@
+{
+  "$id": "https://neverhuman.dev/schemas/isr.interrupt.v2.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "properties": {
+    "action": {
+      "enum": [
+        "none",
+        "lean",
+        "yield",
+        "resume"
+      ]
+    },
+    "detector": {
+      "type": "string"
+    },
+    "mic_sample": {
+      "minimum": 0,
+      "type": "integer"
+    },
+    "p_backchannel": {
+      "type": "number"
+    },
+    "p_near": {
+      "type": "number"
+    },
+    "p_owner": {
+      "type": [
+        "number",
+        "null"
+      ]
+    },
+    "schema": {
+      "const": "isr.interrupt/v2"
+    }
+  },
+  "required": [
+    "schema",
+    "mic_sample",
+    "action",
+    "detector",
+    "p_near",
+    "p_backchannel"
+  ],
+  "title": "InterruptEventV2",
+  "type": "object"
+}

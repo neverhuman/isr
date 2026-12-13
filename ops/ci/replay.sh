@@ -9,3 +9,4 @@ cargo test --locked -p isr-mcp --lib --test operation -- --nocapture
 cargo test --locked -p isr-runtime --test hub -- --nocapture
 cargo test --locked -p isr-tools --test instant -- --nocapture
 cargo test --locked -p isr-tools --lib ten_thousand -- --nocapture
+cargo run --locked -p isr-cli -- bench-duplex

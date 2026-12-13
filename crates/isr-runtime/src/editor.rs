@@ -76,6 +76,14 @@ impl Pair {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+struct PersistedDraft {
+    doc: Doc,
+    base: String,
+    notes: Vec<String>,
+    mirrors: [Option<String>; 2],
+}
+
 struct Draft {
     doc: Doc,
     base: String,
@@ -130,7 +138,40 @@ impl Editor {
         if let Some(hash) = this.current()? {
             this.pair = this.revision(&hash)?;
         }
+        if let Some(raw) = read_optional(&this.root.join("draft.json"))? {
+            if let Ok(saved) = serde_json::from_str::<PersistedDraft>(&raw) {
+                if saved.base == this.pair.digest()? {
+                    this.draft = Some(Draft {
+                        doc: saved.doc,
+                        base: saved.base,
+                        notes: saved.notes,
+                        reviewed: None,
+                        mirrors: saved.mirrors,
+                    });
+                }
+            }
+        }
         Ok(this)
+    }
+    fn save_draft_file(&self) {
+        let path = self.root.join("draft.json");
+        match &self.draft {
+            Some(d) => {
+                let _ = fs::create_dir_all(&self.root);
+                let persisted = PersistedDraft {
+                    doc: d.doc,
+                    base: d.base.clone(),
+                    notes: d.notes.clone(),
+                    mirrors: d.mirrors.clone(),
+                };
+                if let Ok(bytes) = serde_json::to_vec(&persisted) {
+                    let _ = atomic(&path, &bytes);
+                }
+            }
+            None => {
+                let _ = fs::remove_file(path);
+            }
+        }
     }
     fn current(&self) -> Result<Option<String>, String> {
         read_optional(&self.root.join("current.json"))?
@@ -214,6 +255,7 @@ impl Editor {
         .map_err(|e| e.to_string())?;
         self.pair = pair;
         self.draft = None;
+        self.save_draft_file();
         for (d, original) in [Doc::Personality, Doc::Mission].into_iter().zip(mirrors) {
             let path = self.root.join(d.file());
             if read_optional(&path) != Ok(original)
@@ -229,6 +271,7 @@ impl Editor {
         if let Some(d) = self.draft.as_mut() {
             d.reviewed = None;
         }
+        self.save_draft_file();
     }
 
     fn handle(&mut self, text: &str, final_key: bool) -> Result<Option<String>, String> {
@@ -259,12 +302,13 @@ impl Editor {
                     reviewed: None,
                     mirrors,
                 });
+                self.save_draft_file();
                 return Ok(Some(format!(
                     "Editing {}. What should change?",
                     doc.file().trim_end_matches(".md")
                 )));
             }
-            if q == "restore previous" || q == "undo profile" {
+            if q == "restore previous" || q == "undo profile" || q == "undo that" {
                 if !final_key {
                     return Ok(Some("Use the local keyboard to restore a profile.".into()));
                 }
@@ -307,10 +351,11 @@ impl Editor {
             "cancel" => "Draft retained. Type discard or keep editing.".into(),
             "discard" if final_key => {
                 self.draft = None;
+                self.save_draft_file();
                 "Draft discarded.".into()
             }
             "save" | "save changes" if review && final_key => {
-                if !draft.reviewed.is_some_and(|t| t.elapsed().as_secs() < 120) {
+                if draft.reviewed.is_none_or(|t| t.elapsed().as_secs() >= 120) {
                     return Err("Preview expired. Review changes again.".into());
                 }
                 let base = draft.base.clone();
@@ -349,6 +394,7 @@ impl Editor {
             "undo sentence" | "undo edit" => {
                 draft.notes.pop();
                 draft.reviewed = None;
+                self.save_draft_file();
                 "Last draft edit removed.".into()
             }
             _ if review => "Review is open. Say keep editing or use the local keyboard.".into(),
@@ -357,7 +403,9 @@ impl Editor {
                 if next.len() + text.len() + 1 > 16384 || text.contains(char::is_control) {
                     return Err("Invalid or oversized edit.".into());
                 }
+                isr_core::check_charter(text)?;
                 draft.notes.push(format!("{text}\n"));
+                self.save_draft_file();
                 "Draft updated. Say review changes.".into()
             }
         };
@@ -380,10 +428,118 @@ impl RuntimeHandle {
         }
         let response = editor.handle(text, typed)?;
         if response.is_some() {
-            let mut g = self.state.lock().map_err(|_| "runtime lock")?;
-            g.profile_rules = editor.pair.compiled();
+            let (doc_id, phase, draft_rev, idea_count, op_count, new_hash) = {
+                let mut g = self.state.lock().map_err(|_| "runtime lock")?;
+                g.profile_rules = editor.pair.compiled();
+                let new_hash = editor.pair.digest()?;
+                if let Some(d) = &editor.draft {
+                    let kind = match d.doc {
+                        Doc::Personality => isr_core::DocKind::Personality,
+                        Doc::Mission => isr_core::DocKind::Mission,
+                    };
+                    let patch = isr_core::compile_doc_patch(
+                        kind,
+                        &d.base,
+                        editor.pair.text(d.doc),
+                        &d.notes,
+                    );
+                    (
+                        d.doc.file().to_owned(),
+                        if d.reviewed.is_some() {
+                            "reviewing".to_owned()
+                        } else {
+                            "dictating".to_owned()
+                        },
+                        editor.nonce.clone(),
+                        patch.ideas.len(),
+                        patch.ops.len(),
+                        new_hash,
+                    )
+                } else {
+                    (
+                        editor
+                            .pair
+                            .changed
+                            .map(|d| d.file().to_owned())
+                            .unwrap_or_else(|| "profile".into()),
+                        "idle".to_owned(),
+                        editor.nonce.clone(),
+                        0,
+                        0,
+                        new_hash,
+                    )
+                }
+            };
+            drop(editor);
+            let (sid, cid, gen) = self.current_ids()?;
+            let _ = self.tape.append(
+                sid,
+                cid,
+                None,
+                gen,
+                new_trace_id(),
+                "isr-editor",
+                TapePayload::DocSessionEvent {
+                    kind_tag: "owner_edit".into(),
+                    doc_id,
+                    session_id: new_hash,
+                    phase,
+                    draft_rev,
+                    idea_count,
+                    op_count,
+                },
+            );
         }
         Ok(response)
+    }
+
+    /// Return the current compiled `isr.doc_patch/v1` for any active owner draft.
+    pub fn editor_patch(&self) -> Option<isr_core::DocPatch> {
+        let editor = self.editor.lock().ok()?;
+        if self.is_private_mode() != Ok(false) || self.is_safety_read_only() != Ok(false) {
+            return None;
+        }
+        let d = editor.draft.as_ref()?;
+        let kind = match d.doc {
+            Doc::Personality => isr_core::DocKind::Personality,
+            Doc::Mission => isr_core::DocKind::Mission,
+        };
+        Some(isr_core::compile_doc_patch(
+            kind,
+            &editor.nonce,
+            editor.pair.text(d.doc),
+            &d.notes,
+        ))
+    }
+
+    /// Return the canonical `isr.surface/v1` panel for the active owner draft.
+    pub fn editor_surface_panel(&self) -> Option<isr_core::SurfacePanel> {
+        let editor = self.editor.lock().ok()?;
+        if self.is_private_mode() != Ok(false) || self.is_safety_read_only() != Ok(false) {
+            return None;
+        }
+        let d = editor.draft.as_ref()?;
+        let kind = match d.doc {
+            Doc::Personality => isr_core::DocKind::Personality,
+            Doc::Mission => isr_core::DocKind::Mission,
+        };
+        let patch =
+            isr_core::compile_doc_patch(kind, &editor.nonce, editor.pair.text(d.doc), &d.notes);
+        let before = "CI passed. Review holds delivery.";
+        let after = if patch.ops.iter().any(
+            |op| matches!(op, isr_core::DocPatchOp::AddRule { rule } if rule.contains("blocker")),
+        ) {
+            "Review holds delivery. CI passed."
+        } else {
+            before
+        };
+        Some(isr_core::SurfacePanel::doc_edit(
+            format!("doc_edit_{}", kind.label()),
+            &patch,
+            d.reviewed.is_some(),
+            d.reviewed.is_some().then_some(before),
+            d.reviewed.is_some().then_some(after),
+        ))
     }
     pub fn profile_revision(&self) -> Result<String, String> {
         self.editor
@@ -510,12 +666,17 @@ impl RuntimeHandle {
 }
 
 impl Editor {
-    pub(super) fn binding(&self, persona: &PersonaConfig) -> Result<TapePayload, String> {
+    pub(super) fn binding(
+        &self,
+        persona: &PersonaConfig,
+        instant_table_sha256: Option<String>,
+    ) -> Result<TapePayload, String> {
         let bytes =
             serde_json::to_vec(&(persona, &self.pair.personality)).map_err(|e| e.to_string())?;
         Ok(TapePayload::ProfileBound {
             persona_sha256: isr_core::sha256_hex(&bytes),
             mission_sha256: isr_core::sha256_hex(self.pair.mission.as_bytes()),
+            instant_table_sha256,
         })
     }
 }
@@ -523,6 +684,6 @@ impl RuntimeHandle {
     pub fn profile_binding(&self) -> Result<TapePayload, String> {
         let editor = self.editor.lock().map_err(|_| "editor lock")?;
         let state = self.state.lock().map_err(|_| "runtime lock")?;
-        editor.binding(&state.persona)
+        editor.binding(&state.persona, Some(state.cards.digest_sha256()))
     }
 }

@@ -16,6 +16,7 @@ members = [
   "crates/isr-mcp",
   "crates/isr-daemon",
   "crates/isr-critic",
+  "crates/isr-dream",
   "crates/isr-forge",
   "crates/isr-llm",
   "crates/isr-tts",
@@ -55,6 +56,7 @@ isr-mind = { path = "crates/isr-mind" }
 isr-runtime = { path = "crates/isr-runtime" }
 isr-mcp = { path = "crates/isr-mcp" }
 isr-critic = { path = "crates/isr-critic" }
+isr-dream = { path = "crates/isr-dream" }
 isr-forge = { path = "crates/isr-forge" }
 isr-llm = { path = "crates/isr-llm" }
 isr-tts = { path = "crates/isr-tts" }
