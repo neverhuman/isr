@@ -274,6 +274,11 @@ pub struct ForgeExample {
     pub rejected: Option<Vec<TraceStep>>,
     pub weight: f32,
     pub persona_tag: String,
+    /// Present only when the served turn explicitly bound both profile documents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub persona_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mission_sha256: Option<String>,
     pub interrupted: bool,
     pub tools: Vec<String>,
     pub source: String,
