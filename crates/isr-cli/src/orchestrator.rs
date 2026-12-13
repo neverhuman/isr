@@ -1,7 +1,9 @@
 //! Full-duplex voice conversation orchestrator coordinating JSR ASR, 2-stage Barge-In,
 //! Fast LLM streaming, XSR dual-streaming TTS, Local Memory, and Async Teacher QA.
 
+mod commands;
 mod tape_start;
+use crate::commands::practice::Mode as CommandMode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -80,6 +82,7 @@ pub struct VoiceOrchestrator {
     deliberate: Option<TeacherClient>,
     ds_store: DatasetStore,
     training_loader: crate::training::ReviewLoader,
+    commands: commands::Commands,
     training_asr: Option<tokio::sync::oneshot::Receiver<String>>,
     unrecorded_turns: std::collections::HashSet<String>,
     teacher_worker: TeacherWorker,
@@ -397,6 +400,7 @@ impl VoiceOrchestrator {
             deliberate,
             ds_store,
             training_loader: Default::default(),
+            commands: Default::default(),
             training_asr: None,
             unrecorded_turns: Default::default(),
             teacher_worker,
@@ -421,6 +425,12 @@ impl VoiceOrchestrator {
             private_mode: app.private_mode,
             last_dropped_chunks: 0,
         };
+        if start_external_io
+            && (orch.cfg.data_dir == isr_core::config::default_data_dir()
+                || std::env::var_os("ISR_COMMAND_SET").is_some())
+        {
+            app.commands.open_store();
+        }
         orch.start_tape(
             tape_start::Startup {
                 config: layered_cfg,
@@ -442,6 +452,7 @@ impl VoiceOrchestrator {
 
     pub fn toggle_mute(&mut self, app: &mut AppState) {
         let next = !self.capture.is_muted();
+        self.reset_command_audio(app);
         self.set_capture_mute(next);
         app.muted = next;
         app.state = if next {
@@ -468,6 +479,11 @@ impl VoiceOrchestrator {
             return;
         }
         self.private_mode = enabled;
+        self.cancel_command(app);
+        app.commands.mode = CommandMode::Browse;
+        app.commands.outcome.clear();
+        self.commands.tracker.reset();
+        app.commands.preview.clear();
         // Never complete a private utterance into a public ASR clip after a toggle.
         if let Some(asr) = self.asr.as_mut() {
             asr.reset_active();
@@ -887,6 +903,9 @@ impl VoiceOrchestrator {
 
     pub fn new_session(&mut self, app: &mut AppState) {
         self.trigger_manual_interrupt(app);
+        self.reset_command_audio(app);
+        app.commands.mode = CommandMode::Browse;
+        app.commands.outcome.clear();
         self.edit_gate.clear();
         if let Some(rt) = &self.runtime {
             rt.suspend_editor();
@@ -918,6 +937,7 @@ impl VoiceOrchestrator {
     }
 
     pub fn trigger_manual_interrupt(&mut self, app: &mut AppState) {
+        self.cancel_command(app);
         if self.active.is_some() || self.sink.is_playing() {
             let preroll = self.barge_in.trigger_hard_interrupt();
             self.execute_hard_interrupt(
@@ -931,6 +951,10 @@ impl VoiceOrchestrator {
     }
 
     pub fn submit_typed_text(&mut self, text: String, app: &mut AppState) {
+        self.submit_text(text, app, true);
+    }
+
+    fn submit_text(&mut self, text: String, app: &mut AppState, local_console: bool) {
         let clean = text.trim().to_owned();
         if clean.is_empty() {
             return;
@@ -943,6 +967,11 @@ impl VoiceOrchestrator {
                 None,
                 app,
             );
+        }
+        self.cancel_command(app);
+        self.reset_command_audio(app);
+        if local_console && self.route_local(&clean, None, app) {
+            return;
         }
         let turn_id = Uuid::new_v4().to_string();
         self.start_fast_turn(turn_id, clean, 0.0, None, Instant::now(), app);
@@ -957,7 +986,13 @@ impl VoiceOrchestrator {
         self.sync_privacy(app.private_mode, app);
 
         // 1. Poll audio capture + barge-in + JSR streaming ASR
+        let pending_model = app.commands.busy();
+        app.commands.tick();
+        if pending_model && !app.commands.busy() {
+            self.commands.tracker.model_changed();
+        }
         self.poll_audio_and_asr(app);
+        self.poll_commands(app);
 
         // 2. Poll Fast LLM streaming token deltas -> push directly to XSR
         self.poll_fast_llm(app);
@@ -1181,6 +1216,11 @@ impl VoiceOrchestrator {
         // Record explicit `mic.gap` on The Tape whenever capture dropped chunks due to backpressure.
         let cur_drops = self.capture.dropped_chunks();
         if cur_drops > self.last_dropped_chunks {
+            self.commands.tracker.reset();
+            if let CommandMode::Practice(rec) = &mut app.commands.mode {
+                rec.clear_take();
+                rec.message = "Audio gap. Repeat this take.".into();
+            }
             let delta = cur_drops - self.last_dropped_chunks;
             self.last_dropped_chunks = cur_drops;
             if self.cfg.apple_voice_processing {
@@ -1284,6 +1324,31 @@ impl VoiceOrchestrator {
                             .last_playback_active_at
                             .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
 
+                    // Isolate practice and keyboard editing before ASR, logging,
+                    // interruption scoring, sleep gates and conversation routing.
+                    if app.commands.modal() {
+                        if let CommandMode::Practice(rec) = &mut app.commands.mode {
+                            if app.commands.practice_visible
+                                && app.show_inspector
+                                && !app.zen_mode
+                                && app.inspector_tab == crate::tui::app::InspectorTab::Commands
+                                && !app.private_mode
+                                && !self.private_mode
+                                && !app.muted
+                                && !self.capture.is_muted()
+                                && !app.safety_read_only
+                                && !sink_playing
+                                && !turn_active
+                                && !in_echo_tail
+                                && app.pending_approvals.is_empty()
+                            {
+                                rec.push(&clean_pcm, app.commands.goal);
+                            } else {
+                                rec.clear_take();
+                            }
+                        }
+                        continue;
+                    }
                     let frame = isr_floor::DuplexFrame {
                         sample: pkt.sample_offset,
                         rendering: sink_playing,
@@ -1443,6 +1508,8 @@ impl VoiceOrchestrator {
                                 self.feed_asr_pcm(&clean_pcm, app);
                             }
                             SleepEvent::EnterSleep => {
+                                self.commands.tracker.reset();
+                                app.commands.preview.clear();
                                 if let Some(asr) = self.asr.as_mut() {
                                     asr.reset_active();
                                 }
@@ -1559,6 +1626,10 @@ impl VoiceOrchestrator {
     }
 
     fn feed_asr_pcm(&mut self, pcm: &[i16], app: &mut AppState) {
+        if app.commands.modal() {
+            return;
+        }
+        self.stream_command(pcm, app);
         let Some(asr) = self.asr.as_mut() else {
             return;
         };
@@ -1570,6 +1641,17 @@ impl VoiceOrchestrator {
             }
         };
         self.handle_asr_events(events, app);
+        // Always let JSR consume this packet first. Native endpoints clear
+        // the tracker, so an early endpoint cannot deliver a second turn.
+        if self.can_fast_endpoint(app) {
+            if let Some(asr) = &mut self.asr {
+                match asr.flush(|| Uuid::new_v4().to_string()) {
+                    Ok(Some(ev)) => self.handle_asr_events([ev], app),
+                    Ok(None) => self.reset_command_audio(app),
+                    Err(e) => app.last_error = Some(format!("JSR ASR: {e}")),
+                }
+            }
+        }
     }
 
     fn handle_asr_events(
@@ -1607,7 +1689,14 @@ impl VoiceOrchestrator {
                     live_ms,
                 } => {
                     let endpoint_at = Instant::now();
+                    if app.commands.busy() {
+                        app.commands.tick();
+                    }
+                    let prediction = self.end_command(app);
                     app.live_partial.clear();
+                    if app.commands.modal() {
+                        continue;
+                    }
                     if let Some(log) = self.interrupt_log.as_mut() {
                         log.record_post_interrupt_transcript(&turn_id, &live_text);
                     }
@@ -1660,6 +1749,10 @@ impl VoiceOrchestrator {
                     } else {
                         live_text
                     };
+                    self.cancel_command(app);
+                    if self.route_local(&query, prediction, app) {
+                        continue;
+                    }
                     let samples = (evidence.start, evidence.end);
                     if app.editor.is_none()
                         && !self
@@ -1746,7 +1839,11 @@ impl VoiceOrchestrator {
         for cmd in cmds {
             match cmd {
                 WsCommand::Prompt(text) => {
+                    let command_key = crate::commands::normalize(text.trim());
                     if app.editor.is_some()
+                        || app.commands.modal()
+                        || app.commands.lib.index.find(&command_key).is_some()
+                        || crate::commands::control(&command_key).is_some()
                         || isr_tools::match_reflex(&text).is_some_and(|a| {
                             matches!(
                                 a.tool_name.as_str(),
@@ -1758,9 +1855,9 @@ impl VoiceOrchestrator {
                             .as_ref()
                             .is_some_and(|rt| rt.is_editor_input(&text))
                     {
-                        app.status_toast = Some("Profile edits require the local console.".into());
+                        app.status_toast = Some("This request requires the local console.".into());
                     } else {
-                        self.submit_typed_text(text, app)
+                        self.submit_text(text, app, false)
                     }
                 }
                 WsCommand::ToggleAbliterated => self.toggle_abliterated(app),
@@ -1803,6 +1900,7 @@ impl VoiceOrchestrator {
                     app.show_inspector = layout != "zen";
                 }
                 LiveVoiceCommand::MuteSync { muted } => {
+                    self.reset_command_audio(app);
                     self.set_capture_mute(muted);
                     app.muted = muted;
                 }
@@ -2692,7 +2790,11 @@ impl VoiceOrchestrator {
                         alignment,
                         ..
                     } => {
-                        if let Some(act) = self.active.as_mut() {
+                        if let Some(playback) =
+                            self.commands.playback.as_mut().filter(|p| p.gen == gen)
+                        {
+                            playback.alignment = Some(alignment);
+                        } else if let Some(act) = self.active.as_mut() {
                             if act.turn_id == turn_id && act.gen == gen {
                                 act.alignment = alignment;
                                 act.tts_synth_done = true;
@@ -2700,6 +2802,12 @@ impl VoiceOrchestrator {
                         }
                     }
                     TtsEvent::Error(e) => {
+                        if self.commands.playback.take().is_some()
+                            && !app.muted
+                            && self.active.is_none()
+                        {
+                            app.state = TurnState::Listening;
+                        }
                         app.last_error = Some(e);
                     }
                 }
@@ -2800,6 +2908,7 @@ impl VoiceOrchestrator {
                     self.teacher_worker.submit_turn(record);
                 }
                 self.barge_in.reset_turn();
+                self.commands.tracker.reset();
                 if let Some(asr) = self.asr.as_mut() {
                     asr.reset_active();
                 }
@@ -3037,6 +3146,7 @@ impl VoiceOrchestrator {
             self.play_chime(ChimeKind::Interrupt);
         }
         app.state = TurnState::Interrupted;
+        self.commands.tracker.reset();
         if let Some(asr) = self.asr.as_mut() {
             asr.reset_active();
         }

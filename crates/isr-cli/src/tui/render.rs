@@ -45,7 +45,9 @@ pub(super) fn draw_frame(
 
     render_header(f, root[0], app, p);
 
-    if app.training_visible() {
+    if app.commands_visible() {
+        super::commands::draw(f, root[1], app, p);
+    } else if app.training_visible() {
         displayed = super::training::draw(f, root[1], app, p);
     } else if app.zen_mode && area.width >= 76 {
         // JARVIS Zen Mode: Hero Arc Core left + spacious live Conversation right
@@ -70,7 +72,7 @@ pub(super) fn draw_frame(
     if let Some(panel) = app
         .surface_panel
         .as_ref()
-        .filter(|_| !app.private_mode && !app.training_visible())
+        .filter(|_| !app.private_mode && !app.training_visible() && !app.commands_visible())
     {
         let region = root[1];
         f.render_widget(Clear, region);
@@ -78,7 +80,7 @@ pub(super) fn draw_frame(
     } else if let Some(view) = app
         .editor
         .as_ref()
-        .filter(|_| !app.private_mode && !app.training_visible())
+        .filter(|_| !app.private_mode && !app.training_visible() && !app.commands_visible())
     {
         let region = root[1];
         f.render_widget(Clear, region);
@@ -280,7 +282,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             Style::default().fg(p.user),
         ),
     ]);
-    if app.training_visible() {
+    if app.training_visible() || app.commands_visible() {
         // Keep complete status fields. Timing belongs to the selected record below.
         while line.width() > usize::from(area.width.saturating_sub(2)) {
             line.spans.pop();
@@ -687,7 +689,7 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
         InspectorTab::State => render_inspector_state(f, outer[1], app, p),
         InspectorTab::Tape => render_inspector_tape(f, outer[1], app, p),
         InspectorTab::Hub => render_inspector_hub(f, outer[1], app, p),
-        InspectorTab::Training => {} // Uses the whole workspace in draw_frame.
+        InspectorTab::Training | InspectorTab::Commands => {} // Uses the whole workspace in draw_frame.
     }
 }
 
@@ -1392,6 +1394,8 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             Span::styled(&app.input_buf, Style::default().fg(p.fg)),
             Span::styled("▍  (Enter send · Esc cancel)", Style::default().fg(p.dim)),
         ])
+    } else if app.commands_visible() {
+        super::commands::footer(app, p)
     } else if app.training_visible() {
         super::training::footer(app, p, area.width)
     } else {
@@ -1411,6 +1415,8 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" training ", Style::default().fg(p.dim)),
+            Span::styled("7", Style::default().fg(p.accent)),
+            Span::styled(" commands ", Style::default().fg(p.dim)),
             Span::styled(
                 "z",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),

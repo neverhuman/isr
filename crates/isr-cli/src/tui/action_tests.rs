@@ -1327,3 +1327,84 @@ async fn training_waits_for_tape_writer_then_recovers_without_restart() {
         .unwrap();
     assert_eq!(turn.human_decision.as_deref(), Some("accepted"));
 }
+
+#[tokio::test]
+async fn instant_question_bypasses_model_and_only_records_the_action_id() {
+    use isr_core::TapePayload;
+    let (_td, mut orch, mut app) = build_harness("instant");
+    send_str("7", &mut orch, &mut app);
+    assert!(render_frame(&app).contains("Run Jankurai audit"));
+    send_str("iJarvis, please tell me the time!", &mut orch, &mut app);
+    dispatch_key_event(key(KeyCode::Enter), &mut orch, &mut app);
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while app.turns.is_empty() {
+            orch.tick(&mut app);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("instant answer");
+    assert_eq!(app.turns.len(), 1);
+    assert_eq!(
+        app.turns[0].tool_badge.as_deref(),
+        Some("command:clock.local")
+    );
+    assert!(render_frame(&app).contains("clock.local"));
+    let events = orch
+        .runtime_handle()
+        .unwrap()
+        .tape()
+        .query_events(&Default::default())
+        .unwrap();
+    assert!(events.iter().any(|e| matches!(&e.payload, TapePayload::CommandFired { command_id, .. } if command_id == "clock.local")));
+    assert!(!events.iter().any(|e| matches!(
+        e.payload,
+        TapePayload::LlmRequest { .. } | TapePayload::InputTyped { .. }
+    )));
+}
+
+#[tokio::test]
+async fn commands_require_visible_confirmation_and_practice_is_discardable() {
+    use crate::commands::practice::Mode;
+    let (_td, mut orch, mut app) = build_harness("practice");
+    app.commands.ready = true;
+    orch.submit_typed_text("Add new command".into(), &mut app);
+    assert!(app.commands_visible());
+    assert!(matches!(app.commands.mode, Mode::Edit { .. }));
+    send_str("Run January audit", &mut orch, &mut app);
+    dispatch_key_event(ctrl('u'), &mut orch, &mut app);
+    send_str("My Jankurai audit", &mut orch, &mut app);
+    assert!(render_frame(&app).contains("My Jankurai audit"));
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    send_str("------", &mut orch, &mut app);
+    assert_eq!(app.commands.goal, 5);
+    send_str("++++++++++t", &mut orch, &mut app);
+    assert!(render_frame(&app).contains("Take 1 of 10"));
+    assert!(matches!(app.commands.mode, Mode::Practice(_)));
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    assert!(!app.commands.modal());
+    orch.submit_typed_text("Run Jankurai audit".into(), &mut app);
+    assert!(matches!(app.commands.mode, Mode::Confirm { .. }));
+    assert!(render_sized(&app, 42, 16).0.contains("Enlarge"));
+    send_str("Y", &mut orch, &mut app);
+    assert!(app.commands.modal(), "unseen audit must not start");
+    app.commands.confirmation_visible = true;
+    send_str("y", &mut orch, &mut app);
+    assert!(app.commands.modal());
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    app.safety_read_only = true;
+    orch.submit_typed_text("Run Jankurai audit".into(), &mut app);
+    assert!(!app.commands.modal());
+    assert!(app.turns.is_empty());
+    assert!(!orch
+        .runtime_handle()
+        .unwrap()
+        .tape()
+        .query_events(&Default::default())
+        .unwrap()
+        .iter()
+        .any(|e| matches!(
+            e.payload,
+            isr_core::TapePayload::CommandFired { .. } | isr_core::TapePayload::LlmRequest { .. }
+        )));
+}
