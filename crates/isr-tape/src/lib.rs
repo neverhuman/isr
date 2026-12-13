@@ -5,6 +5,9 @@
 //! Jankurai boundary (`HLT-006` / `HLT-030`): `crates/isr-tape` is the SOLE owner of `rusqlite`
 //! in the entire workspace.
 
+mod history;
+pub use history::HistoricalFact;
+
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
@@ -222,7 +225,20 @@ impl TapeStore {
         )
         .map_err(|e| format!("record schema migration: {e}"))?;
 
+        conn.execute_batch(history::SCHEMA)
+            .map_err(|e| format!("init history: {e}"))?;
         let (next_seq, last_sha256) = recover_head(&segment_path)?;
+        // A previous binary may have written events without a history index.
+        // Also recover a committed segment whose index update was interrupted.
+        let indexed: bool = conn
+            .query_row(
+                "SELECT (SELECT count(*) FROM events)=?1 AND
+             coalesce((SELECT entry_sha256 FROM events ORDER BY seq DESC LIMIT 1),'genesis')=?2
+             AND EXISTS(SELECT 1 FROM schema_migrations WHERE version=2)",
+                params![next_seq - 1, last_sha256],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
         let (bus, _) = broadcast::channel(512);
 
         let store = Self {
@@ -241,6 +257,9 @@ impl TapeStore {
             })),
             bus,
         };
+        if !indexed {
+            store.rebuild_index()?;
+        }
         if let Ok(initial_state) = store.state_at(u64::MAX) {
             if let Ok(mut guard) = store.inner.lock() {
                 guard.state_cache = initial_state;
@@ -339,6 +358,7 @@ impl TapeStore {
                 trace_id.clone(),
                 src,
                 sanitized_payload,
+                batch.as_ref(),
             )?;
 
             // Track live state cache and auto-checkpoint every STATE_CHECKPOINT_INTERVAL deltas.
@@ -373,6 +393,7 @@ impl TapeStore {
                             leaf_count,
                             blob_sha256: sha,
                         },
+                        None,
                     )?;
                     ckpt = Some(snap_ev);
                 }
@@ -917,6 +938,7 @@ fn append_locked(
     trace_id: String,
     src: String,
     payload: TapePayload,
+    batch: Option<&isr_core::feed::Batch>,
 ) -> Result<TapeEvent, String> {
     let seq = guard.next_seq;
     let prev = guard.last_sha256.clone();
@@ -937,6 +959,17 @@ fn append_locked(
     )?;
 
     let line = serde_json::to_string(&ev).map_err(|e| format!("serialize event: {e}"))?;
+    let projection = if let Some(batch) = batch {
+        let tx = guard
+            .conn
+            .unchecked_transaction()
+            .map_err(|e| e.to_string())?;
+        history::project(&tx, &ev, batch)?;
+        index_event(&tx, &ev, &line)?;
+        Some(tx)
+    } else {
+        None
+    };
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
@@ -955,9 +988,13 @@ fn append_locked(
             .map_err(|e| format!("fsync segment: {e}"))?;
     }
 
-    index_event(&guard.conn, &ev, &line)?;
     guard.next_seq = seq + 1;
     guard.last_sha256 = ev.entry_sha256.clone();
+    if let Some(projection) = projection {
+        projection.commit().map_err(|e| e.to_string())?;
+    } else {
+        index_event(&guard.conn, &ev, &line)?;
+    }
     Ok(ev)
 }
 
@@ -995,11 +1032,21 @@ fn get_blob_locked(blobs_dir: &Path, digest: &str) -> Result<Option<Vec<u8>>, St
 }
 
 fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
-    guard
+    let tx = guard
         .conn
-        .execute("DELETE FROM events", [])
-        .map_err(|e| format!("clear events table: {e}"))?;
+        .unchecked_transaction()
+        .map_err(|e| e.to_string())?;
+    tx.execute_batch(
+        "DELETE FROM events; DELETE FROM history_observation; DELETE FROM history_batch;",
+    )
+    .map_err(|e| e.to_string())?;
+    tx.execute(
+        "INSERT OR REPLACE INTO schema_migrations(version, applied_at_ms) VALUES (2,?1)",
+        [Utc::now().timestamp_millis()],
+    )
+    .map_err(|e| e.to_string())?;
     if !guard.segment_path.is_file() {
+        tx.commit().map_err(|e| e.to_string())?;
         return Ok(0);
     }
     let file = File::open(&guard.segment_path).map_err(|e| format!("open segment: {e}"))?;
@@ -1015,9 +1062,14 @@ fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
         if !ev.verify_hash()? {
             return Err(format!("hash mismatch at seq {}", ev.seq));
         }
-        index_event(&guard.conn, &ev, trimmed)?;
+        if let TapePayload::StateBatch { blob_sha256, .. } = &ev.payload {
+            let batch = read_batch(&guard.blobs_dir, blob_sha256)?;
+            history::project(&tx, &ev, &batch)?;
+        }
+        index_event(&tx, &ev, trimmed)?;
         count += 1;
     }
+    tx.commit().map_err(|e| e.to_string())?;
     Ok(count)
 }
 
