@@ -1088,7 +1088,11 @@ pub fn run_inspect_interrupts(opts: InspectInterruptsOptions) -> Result<(), Stri
                 "total_ref_ring_zero_padded": total_ref_zero_padded,
             }
         });
-        println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&out)
+                .map_err(|e| format!("cannot encode JSON report: {e}"))?
+        );
         return Ok(());
     }
 

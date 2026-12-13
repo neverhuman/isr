@@ -814,9 +814,14 @@ impl WatchEngine {
     }
 }
 
-fn value_as_f64(v: &serde_json::Value) -> Option<f64> {
-    v.as_f64()
-        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<f64>().ok()))
+/// Watch values and thresholds share the same finite-number grammar.
+pub fn value_as_f64(v: &serde_json::Value) -> Option<f64> {
+    let number = match v {
+        serde_json::Value::Number(n) => n.as_f64()?,
+        serde_json::Value::String(s) => s.trim().parse::<f64>().ok()?,
+        _ => return None,
+    };
+    number.is_finite().then_some(number)
 }
 
 fn extract_terms(text: &str) -> Vec<String> {

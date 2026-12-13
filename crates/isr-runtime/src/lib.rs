@@ -33,7 +33,7 @@ use isr_core::{
 use isr_floor::{evaluate_initiative, AgentTrack, FloorState, InitiativeInput, UserTrack};
 use isr_memory::{MemoryEntry, MemoryKind, PromotionMemory};
 use isr_mind::{
-    compile_prompt, CodecKind, CompiledPrompt, MindDelta, MindStreamFilter, PromptInput,
+    try_compile_prompt, CodecKind, CompiledPrompt, MindDelta, MindStreamFilter, PromptInput,
 };
 use isr_state::{CompiledStateDigest, StateLeaf, StateOp, WatchEngine, WatchSpec, WorldStateTree};
 use isr_tape::{TapeQuery, TapeStore};
@@ -898,7 +898,7 @@ impl RuntimeHandle {
         let catalog_sha = guard.tools.catalog_sha256();
         let mut persona = guard.persona.clone();
         persona.rules.extend(guard.profile_rules.iter().cloned());
-        let compiled = compile_prompt(&PromptInput {
+        let compiled = try_compile_prompt(&PromptInput {
             persona: &persona,
             tools: &always_on,
             retrieved_tools: &retrieved,
@@ -911,7 +911,8 @@ impl RuntimeHandle {
             low_conf_words,
             codec,
             max_history_turns: 12,
-        });
+        })
+        .map_err(|error| error.to_string())?;
         // A prompt is not evidence of delivery.
         Ok(ServedPrompt {
             binding: editor.binding(&guard.persona)?,

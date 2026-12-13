@@ -35,8 +35,9 @@ impl Catalog {
         let Some((_, digest)) = card.pending.take() else {
             return false;
         };
-        let actual = isr_core::sha256_hex(&serde_json::to_vec(&[expected]).unwrap_or_default());
-        if expected.is_null() || digest != actual {
+        let matches = serde_json::to_vec(&[expected])
+            .is_ok_and(|bytes| isr_core::sha256_hex(&bytes) == digest);
+        if expected.is_null() || !matches {
             card.status = Status::Quarantined;
             card.comparisons = Default::default();
             return false;

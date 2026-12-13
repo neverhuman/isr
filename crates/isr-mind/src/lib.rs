@@ -71,6 +71,30 @@ pub struct CompiledPrompt {
 /// [5] conversation history (played text only) | [6] volatile state delta | [7] retrieved facts
 /// [8] user utterance (annotated with `[?word]` when low-confidence words exist).
 pub fn compile_prompt(input: &PromptInput<'_>) -> CompiledPrompt {
+    // Compatibility for callers that predate fallible prompt preparation.
+    // ChatMessage presently contains only unit variants and UTF-8 strings.
+    try_compile_prompt(input).expect("ChatMessage must remain JSON serializable")
+}
+
+fn prompt_digest(messages: &impl Serialize) -> Result<String, Box<isr_core::IsrDiagnosticError>> {
+    serde_json::to_vec(messages)
+        .map(|bytes| sha256_hex(&bytes))
+        .map_err(|_| {
+            Box::new(isr_core::IsrDiagnosticError::new(
+                "ISR_PROMPT_ENCODING",
+                "Bind the prompt to its exact message bytes",
+                "The message sequence could not be serialized as JSON",
+                vec!["Check the ChatMessage wire format against the previous version".into()],
+                "docs/testing.md#prompt-integrity",
+                "Run cargo test --locked -p isr-mind before retrying",
+            ))
+        })
+}
+
+/// Compile a prompt or refuse to issue a digest if encoding fails.
+pub fn try_compile_prompt(
+    input: &PromptInput<'_>,
+) -> Result<CompiledPrompt, Box<isr_core::IsrDiagnosticError>> {
     let format_id = format!("isr-pc-v2:{}", input.codec.as_str());
 
     // Slots [1] + [2] + [3] + [4] live in the stable system prefix.
@@ -180,13 +204,12 @@ pub fn compile_prompt(input: &PromptInput<'_>) -> CompiledPrompt {
     ));
     messages.push(ChatMessage::new(ChatRole::User, user_turn));
 
-    let serialized = serde_json::to_vec(&messages).unwrap_or_default();
-    let prompt_sha256 = sha256_hex(&serialized);
-    CompiledPrompt {
+    let prompt_sha256 = prompt_digest(&messages)?;
+    Ok(CompiledPrompt {
         prompt_format_id: format_id,
         messages,
         prompt_sha256,
-    }
+    })
 }
 
 fn annotate_low_confidence(utterance: &str, words: &[TapeWordConfidence]) -> String {
@@ -448,10 +471,13 @@ fn parse_native_call(raw: &str) -> Option<ParsedToolCall> {
     if name.is_empty() {
         return None;
     }
-    let args = val
-        .get("arguments")
-        .cloned()
-        .unwrap_or_else(|| serde_json::json!({}));
+    // A missing object denotes a no-argument tool. An explicit invalid
+    // payload must never be converted into a no-argument mutation.
+    let args = match val.get("arguments") {
+        None => serde_json::json!({}),
+        Some(value @ serde_json::Value::Object(_)) => value.clone(),
+        Some(_) => return None,
+    };
     Some(ParsedToolCall {
         name,
         args,
@@ -463,6 +489,15 @@ fn parse_native_call(raw: &str) -> Option<ParsedToolCall> {
 mod tests {
     use super::*;
     use isr_tools::ToolRegistry;
+
+    #[test]
+    fn encoding_failure_refuses_a_digest_and_keeps_content_private() {
+        let invalid = std::collections::BTreeMap::from([((1, 2), "private content")]);
+        let error = prompt_digest(&invalid).expect_err("JSON object keys must be strings");
+        assert_eq!(error.code, "ISR_PROMPT_ENCODING");
+        assert!(!error.to_string().contains("private content"));
+        assert!(error.to_string().contains("cargo test"));
+    }
 
     #[test]
     fn prompt_compiler_keeps_stable_prefix_when_volatile_state_changes() {
@@ -507,12 +542,27 @@ mod tests {
 
         // System message (slots [1..4]) is byte-identical across turns even when retrieved tools differ!
         assert_eq!(p1.messages[0].content, p2.messages[0].content);
+        assert_eq!(
+            p1.prompt_sha256,
+            sha256_hex(&serde_json::to_vec(&p1.messages).expect("JSON"))
+        );
+        assert_ne!(p1.prompt_sha256, p2.prompt_sha256);
         assert!(p1
             .messages
             .last()
             .expect("user")
             .content
             .contains("[?xbabe2?]"));
+    }
+
+    #[test]
+    fn native_arguments_distinguish_omission_from_malformed_input() {
+        let call = parse_native_call(r#"{"name":"time.now"}"#).expect("no arguments");
+        assert_eq!(call.args, serde_json::json!({}));
+        for bad in ["null", "false", "3", "[]", r#""{}""#] {
+            let raw = format!(r#"{{"name":"write","arguments":{bad}}}"#);
+            assert!(parse_native_call(&raw).is_none());
+        }
     }
 
     #[test]

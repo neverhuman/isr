@@ -293,7 +293,8 @@ async fn run() -> Result<(), String> {
             let summary = export_mlx_datasets(&store, &out_dir)?;
             println!(
                 "{}",
-                serde_json::to_string_pretty(&summary).unwrap_or_default()
+                serde_json::to_string_pretty(&summary)
+                    .map_err(|e| format!("cannot encode JSON report: {e}"))?
             );
             Ok(())
         }

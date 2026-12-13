@@ -272,7 +272,8 @@ pub fn run_bench_interrupt(cfg: IsrConfig, user_wav: &Path) -> Result<(), String
     });
     println!(
         "{}",
-        serde_json::to_string_pretty(&report).unwrap_or_default()
+        serde_json::to_string_pretty(&report)
+            .map_err(|e| format!("cannot encode JSON report: {e}"))?
     );
     if !pass {
         return Err("bench-interrupt gates did not pass".to_owned());

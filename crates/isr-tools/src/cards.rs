@@ -250,7 +250,10 @@ impl Catalog {
         };
         card.misses = 0;
         let digest = if card.status == Status::Shadow {
-            isr_core::sha256_hex(&serde_json::to_vec(&readings.into_inner()).unwrap_or_default())
+            let Ok(bytes) = serde_json::to_vec(&readings.into_inner()) else {
+                return assist("unable to encode shadow evidence");
+            };
+            isr_core::sha256_hex(&bytes)
         } else {
             String::new()
         };
