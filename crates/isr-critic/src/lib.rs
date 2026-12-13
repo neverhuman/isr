@@ -6,6 +6,9 @@
 //! - XSR <-> JSR speakability gate
 //! - Consensus admission (`auto_admitted | clean (CCR) | needs_review`) & Cohen's κ calibration.
 
+mod mining;
+pub use mining::{mine_reflexes, ReflexCandidate};
+
 use std::collections::HashMap;
 use std::path::Path;
 
