@@ -6,6 +6,7 @@ mod bench_duplex;
 mod bench_e2e;
 mod bench_interrupt;
 mod bench_voice;
+mod commands;
 mod doctor;
 mod feed;
 mod interrupt_log;
@@ -42,6 +43,7 @@ fn usage() {
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
+           isr commands      <SUBCMD>    list | init | bench | match PHRASE | ask PHRASE | predict FILE.wav\n  \
            isr training-storage --to DIR [--on-next-start]   Move the training dataset to an external directory\n  \
            isr training-asr [--turn ID]   Transcribe pending retained turns locally with Whisper large-v3\n  \
            isr tape training-export --turn ID --out NEW_DIR    Prepare a local ASR + review bundle\n  \
@@ -362,6 +364,7 @@ async fn run() -> Result<(), String> {
             doctor::run_verify_pins(&pins_path, &cfg)
         }
         "schema-export" => run_schema_export(has_flag("--check")),
+        "commands" => commands::run(rest),
         "training-storage" => {
             let args: Vec<_> = rest
                 .iter()
@@ -918,6 +921,12 @@ fn run_do_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String>
     let utterance = parts.join(" ").trim().to_owned();
     if utterance.is_empty() {
         return Err("usage: isr do \"<natural language command>\"".to_owned());
+    }
+    if isr_tools::match_reflex(&utterance).is_none() {
+        if let Some(entry) = commands::lookup(&utterance)? {
+            println!("{}", commands::answer(&entry, false)?);
+            return Ok(());
+        }
     }
     let mut cfg = isr_config::LayeredConfig::default();
     cfg.paths.data_dir = data_dir.display().to_string();

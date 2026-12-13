@@ -22,10 +22,11 @@ pub enum InspectorTab {
     Tape,
     Hub,
     Training,
+    Commands,
 }
 
 impl InspectorTab {
-    pub fn all() -> [Self; 6] {
+    pub fn all() -> [Self; 7] {
         [
             Self::Core,
             Self::Actions,
@@ -33,6 +34,7 @@ impl InspectorTab {
             Self::Tape,
             Self::Hub,
             Self::Training,
+            Self::Commands,
         ]
     }
 
@@ -44,6 +46,7 @@ impl InspectorTab {
             Self::Tape => "4:Tape",
             Self::Hub => "5:Hub",
             Self::Training => "6:Training",
+            Self::Commands => "7:Commands",
         }
     }
 
@@ -55,6 +58,7 @@ impl InspectorTab {
             '4' => Some(Self::Tape),
             '5' => Some(Self::Hub),
             '6' => Some(Self::Training),
+            '7' => Some(Self::Commands),
             _ => None,
         }
     }
@@ -188,6 +192,7 @@ pub struct AppState {
     pub show_inspector: bool,
     pub inspector_tab: InspectorTab,
     pub training: crate::training::ReviewFeed,
+    pub commands: crate::commands::practice::Lab,
     /// Snapshot of the last frame, so a feed update cannot retarget a review keystroke.
     pub(super) displayed_training: Option<super::training::DisplayedRecord>,
     pub input_mode: bool,
@@ -293,6 +298,7 @@ impl AppState {
             show_inspector: true,
             inspector_tab: InspectorTab::Core,
             training: Default::default(),
+            commands: Default::default(),
             displayed_training: None,
             input_mode: false,
             input_buf: String::new(),
@@ -358,6 +364,15 @@ impl AppState {
             dataset_reviewed: 0,
             dataset_interrupted: 0,
         }
+    }
+
+    pub fn commands_visible(&self) -> bool {
+        self.show_inspector && !self.zen_mode && self.inspector_tab == InspectorTab::Commands
+    }
+    pub fn show_commands(&mut self) {
+        self.zen_mode = false;
+        self.show_inspector = true;
+        self.inspector_tab = InspectorTab::Commands;
     }
 
     pub fn training_visible(&self) -> bool {
