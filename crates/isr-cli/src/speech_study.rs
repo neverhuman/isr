@@ -82,7 +82,10 @@ pub fn evaluate(store: &TapeStore) -> Result<Value, String> {
     }
     let mut matched = Vec::new();
     let mut retained = 0;
-    for t in turns.values() {
+    for (id, t) in &turns {
+        if store.is_tombstoned(id)? {
+            continue;
+        }
         let Some((start, end, sha)) = &t.clip else {
             continue;
         };

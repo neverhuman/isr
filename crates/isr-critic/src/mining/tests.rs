@@ -116,7 +116,7 @@ fn verified_turns_only_generate_dormant_live_queries() {
         |_| None,
         |path| (path == CPU).then(|| (json!(15.9), 0)),
     );
-    assert!(matches!(resolved,Decision::Hit{text,..} if text.contains("15.9")));
+    assert!(matches!(resolved,Decision::Assist{reason,..} if reason=="shadow"));
 }
 
 #[test]

@@ -38,7 +38,7 @@ fn usage() {
            isr memory         <SUBCMD>    list | promote <ID> | quarantine <ID>\n  \
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
-           isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | redact --turn ID\n  \
+           isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
            isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
            isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
@@ -441,6 +441,27 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         "speech-study" => { println!("{}",speech_study::evaluate(&store)?); Ok(()) },
+        "mine-reflexes" => {
+            let head = store.verify_chain()?;
+            if !head.valid || head.total_events > 100_000 {
+                return Err("Mining requires a verified local partition of at most 100000 events".into());
+            }
+            let rows = store.query_events(&isr_tape::TapeQuery {limit: head.total_events + 1, ..Default::default()})?;
+            if rows.len() != head.total_events || rows.last().is_some_and(|e| e.entry_sha256 != head.head_sha256) {
+                return Err("Tape changed or index incomplete".into());
+            }
+            let mut allowed = std::collections::BTreeMap::new();
+            for id in rows.iter().filter_map(|e| e.turn_id.as_ref()) {
+                if let std::collections::btree_map::Entry::Vacant(entry) = allowed.entry(id.clone()) {
+                    entry.insert(!store.is_tombstoned(id)?);
+                }
+            }
+            let rows = rows.into_iter().filter(|e| e.turn_id.as_ref().is_none_or(|id| allowed[id])).collect::<Vec<_>>();
+            let proposals = isr_critic::mine_reflexes(&rows);
+            if store.head_seq()? != head.head_seq { return Err("Tape changed during mining".into()); }
+            println!("{}", serde_json::to_string(&proposals).map_err(|e| e.to_string())?);
+            Ok(())
+        }
         "migrate-v1" => {
             let legacy = data_dir.join("dataset/turns.jsonl");
             let n = store.migrate_legacy_v1(&legacy)?;
@@ -458,7 +479,7 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|redact)"
+            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|mine-reflexes|redact)"
         )),
     }
 }
@@ -543,9 +564,28 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
         if tv.outcome == Some(isr_core::TurnOutcome::Private) || store.is_tombstoned(&tv.turn_id)? {
             continue;
         }
-        let next_user = idx.checked_sub(1).map(|i| turns[i].asr_live_raw.as_str());
-        let (signals, _metrics) =
-            isr_critic::detect_signals(tv, next_user, &persona, &recent_openers);
+        let next_user = match idx.checked_sub(1).map(|i| &turns[i]) {
+            Some(next)
+                if next.conversation_id == tv.conversation_id
+                    && next.outcome != Some(isr_core::TurnOutcome::Private)
+                    && !store.is_tombstoned(&next.turn_id)? =>
+            {
+                Some(next.asr_live_raw.as_str())
+            }
+            _ => None,
+        };
+        let evidence = store.query_events(&isr_tape::TapeQuery {
+            turn_id: Some(tv.turn_id.clone()),
+            limit: 10_000,
+            ..Default::default()
+        })?;
+        let (signals, metrics) = isr_critic::detect_signals_with_events(
+            tv,
+            next_user,
+            &persona,
+            &recent_openers,
+            &evidence,
+        );
         let (reward, verified) = isr_critic::compute_loop_reward(&signals, tv);
         let opener = isr_critic::opening_trigram(&tv.spoken_text);
         if !opener.is_empty() {
@@ -560,8 +600,10 @@ fn run_critic_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Str
         for s in &signals {
             *signal_counts.entry(s.clone()).or_insert(0) += 1;
         }
-        let dossier_sha =
-            isr_core::sha256_hex(serde_json::to_string(tv).unwrap_or_default().as_bytes());
+        let dossier =
+            serde_json::to_vec(&serde_json::json!({"turn_id":tv.turn_id,"auto_metrics":metrics}))
+                .map_err(|e| e.to_string())?;
+        let dossier_sha = store.put_blob(&dossier)?;
         let _ = store.append(
             tv.session_id.clone(),
             tv.conversation_id.clone(),

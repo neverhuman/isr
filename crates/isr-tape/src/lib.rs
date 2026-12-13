@@ -763,6 +763,9 @@ impl TapeStore {
                     prompt_blob_sha256, ..
                 } => blobs_to_delete.push(prompt_blob_sha256.clone()),
                 TapePayload::AudioClipRef { sha256, .. } => blobs_to_delete.push(sha256.clone()),
+                TapePayload::CriticSignals { dossier_sha256, .. } => {
+                    blobs_to_delete.push(dossier_sha256.clone())
+                }
                 TapePayload::LlmResponse {
                     raw_blob_sha256, ..
                 } => blobs_to_delete.push(raw_blob_sha256.clone()),
@@ -787,7 +790,7 @@ impl TapeStore {
 
         let mut deleted = 0usize;
         for digest in blobs_to_delete {
-            if digest.len() >= 4 {
+            if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) {
                 let p = guard.blobs_dir.join(&digest[..2]).join(&digest);
                 if p.is_file() && fs::remove_file(&p).is_ok() {
                     deleted += 1;

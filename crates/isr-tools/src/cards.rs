@@ -113,6 +113,15 @@ impl Catalog {
         self.ids.get(id).map(|i| self.programs[*i].status)
     }
 
+    /// A minimum evidence count is never permission to activate. Independent
+    /// replay, mutation, near misses and owner review remain separate gates.
+    pub fn shadow_sample_complete(&self, id: &str) -> bool {
+        self.ids.get(id).is_some_and(|index| {
+            let card = &self.programs[*index];
+            card.status == Status::Shadow && card.clean >= 20 && card.readings.len() >= 3
+        })
+    }
+
     /// Only an evaluated shadow suggestion or an actual bypass can receive
     /// feedback. Consume the observation once. Callers must filter out echo.
     pub fn feedback(&mut self, id: &str, utterance: &str, agree: bool) -> bool {
@@ -123,17 +132,20 @@ impl Catalog {
             return false;
         };
         let card = &mut self.programs[*index];
-        if card.pending.as_ref() != Some(&input) {
+        if card.pending.as_ref().map(|p| &p.0) != Some(&input) {
             return false;
         }
-        card.pending = None;
+        let Some((_, reading)) = card.pending.take() else {
+            return false;
+        };
         if agree {
             card.clean = card.clean.saturating_add(1);
-            if card.status == Status::Shadow && card.clean >= 5 {
-                card.status = Status::Active;
+            if card.readings.len() < 3 && !card.readings.contains(&reading) {
+                card.readings.push(reading);
             }
         } else {
             card.clean = 0;
+            card.readings.clear();
             card.negatives.push(input);
             card.status = if card.negatives.len() >= card.initial_negatives + 2 {
                 Status::Quarantined
@@ -173,10 +185,31 @@ impl Catalog {
         if let Some(reason) = found.abstain {
             return assist(reason);
         }
-        let Some(text) = card.render(&paths, read) else {
+        let readings = std::cell::RefCell::new(Vec::new());
+        let Some(text) = card.render(&paths, |path| {
+            let result = read(path);
+            if card.status == Status::Shadow {
+                readings
+                    .borrow_mut()
+                    .push(result.as_ref().map(|(v, _)| v.clone()));
+            }
+            result
+        }) else {
+            card.misses = card.misses.saturating_add(1);
+            if card.misses >= 3 {
+                card.status = Status::Shadow;
+                card.clean = 0;
+                card.readings.clear();
+            }
             return assist("missing, stale or anomalous evidence");
         };
-        card.pending = Some(query);
+        card.misses = 0;
+        let digest = if card.status == Status::Shadow {
+            isr_core::sha256_hex(&serde_json::to_vec(&readings.into_inner()).unwrap_or_default())
+        } else {
+            String::new()
+        };
+        card.pending = Some((query, digest));
         if card.status == Status::Shadow {
             return assist("shadow");
         }

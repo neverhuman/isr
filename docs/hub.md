@@ -50,3 +50,11 @@ Audio and phone retention are off by default. To opt in on a dedicated test inst
 ## Reproduce local verification
 
 Run `bash ops/ci/quality-gates.sh` and `bash ops/ci/security.sh`. The simulated scenario in `cargo test -p isr-mcp --test operation` uses loopback HTTP and synthetic work, delivery and static evidence. It verifies stale review rejection, a lost reply, receipt lookup and failed staging after merge. Run `cargo test -p isr-runtime --test hub -- --nocapture` for ingestion and recall timings. These checks do not qualify production authentication, sustained fleet performance, real audio latency or release readiness.
+
+## Local answers and memory
+
+Run `bash ops/ci/reflex-fast.sh` for the model-free checks. The full workspace, security checks and device tests have separate coverage. The built-in power question reads current telemetry. CPU utilization and memory use cannot establish a watt reading. Missing, anomalous or expired values cause fallback or abstention. First, second, next and previous refer to the last project list. Global observations carry no project ordinal. After choosing a project, “yesterday” reads its leading observation at the same local time one calendar day earlier. “As known yesterday” additionally excludes later arrivals. “What changed since yesterday” compares endpoints only.
+
+Keep `reflexes.d/*.toml` under owner control. These local read-only configurations use `isr.reflex/v1`. Stop the writer and run `isr tape mine-reflexes --data-dir DIR` for local candidate JSON from verified query turns. Output may include private questions. Mining never installs a card. Twenty agreements across three readings are a sampling minimum. Promotion stays disabled pending independent replay, mutation, negative testing and owner review. Three successive failed evaluations demote a card in memory. Restarting reloads the owner files.
+
+On first import, valid legacy `memory.json` entries become shadow proposals. The runtime records the import in Tape and leaves the source file untouched. Explicitly review proposals before promotion. Audio, voice saves and model promotion remain disabled by default. See [Studio](../packages/isr-studio/README.md) for optional owner editing. In the TUI use “edit personality” or “edit mission”, then “review changes”, “try it” and a typed “save”. A competing edit expires the previous revision.

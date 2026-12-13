@@ -67,6 +67,9 @@ fn live_evidence_is_fresh_and_honest() {
         run(&mut c, "why are you using so much power"),
         Decision::Assist { .. }
     ));
+    assert_eq!(c.status("faq.system.power_draw"), Some(Status::Shadow));
+    assert!(matches!(run(&mut c,"power draw"), Decision::Assist{reason,..} if reason=="shadow"));
+    let mut c = Catalog::default();
     assert!(
         matches!(run(&mut c,"how many watts are you pulling please"),Decision::Hit{score,..} if score<1.)
     );
@@ -147,12 +150,29 @@ fn shadow_needs_independent_observations_and_repairs_quarantine() {
     c.add_toml(&POWER.replace("active", "shadow"))
         .expect("valid card");
     let id = "faq.system.power_draw";
-    for _ in 0..5 {
+    for _ in 0..20 {
         assert!(matches!(run(&mut c,"power draw"),Decision::Assist{reason,..} if reason=="shadow"));
         assert!(c.feedback(id, "power draw", true));
         assert!(!c.feedback(id, "power draw", true));
     }
-    assert!(matches!(run(&mut c, "power draw"), Decision::Hit { .. }));
+    assert!(!c.shadow_sample_complete(id));
+    for w in [10, 12] {
+        c.route(
+            "power draw",
+            |_| None,
+            |path| {
+                if path.ends_with("watts") {
+                    Some((json!(w), 0))
+                } else {
+                    power(path)
+                }
+            },
+        );
+        assert!(c.feedback(id, "power draw", true));
+    }
+    assert!(c.shadow_sample_complete(id));
+    assert_eq!(c.status(id), Some(Status::Shadow));
+    run(&mut c, "power draw");
     assert!(c.feedback(id, "power draw", false));
     assert_eq!(c.status(id), Some(Status::Shadow));
     assert!(!matches!(run(&mut c, "power draw"), Decision::Hit { .. }));

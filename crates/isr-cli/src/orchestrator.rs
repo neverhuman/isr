@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use isr_asr::{is_echo_overlap, AsrEvent, AsrModelDir, AsrStreamer};
+use isr_asr::{AsrEvent, AsrModelDir, AsrStreamer};
 use isr_audio::{
     synthesize_chime_at_rate, AecStats, AudioCapture, AudioSink, BargeInDetector, BargeInSignal,
     ChimeKind, NlmsAec, RefEnergyRing, RefPcmRing, SleepEvent, SleepGate, SleepState, SAMPLE_RATE,
@@ -15,10 +15,8 @@ use isr_core::{
     RoutedTool, TapePayload, TapeWordConfidence, TurnOutcome, TurnRecord, TurnState,
     DEFAULT_TTS_SPEED,
 };
-use isr_floor::{classify_overlap, score_end_of_turn};
-use isr_llm::{
-    build_fast_messages, format_interrupted_assistant, FastLlmClient, MemoryStore, StreamDelta,
-};
+use isr_floor::{classify_played_overlap, score_end_of_turn};
+use isr_llm::{build_fast_messages, format_interrupted_assistant, FastLlmClient, StreamDelta};
 use isr_mcp::McpClientHub;
 use isr_runtime::{LiveVoiceCommand, RuntimeHandle};
 use isr_teacher::{
@@ -75,6 +73,7 @@ pub struct VoiceOrchestrator {
     far_end_buf: Vec<i16>,
     sink: Arc<AudioSink>,
     barge_in: BargeInDetector,
+    duplex: isr_floor::DuplexGate,
     asr: Option<AsrStreamer>,
     tts: Option<TtsWorker>,
     schedule: ChunkSchedule,
@@ -82,13 +81,12 @@ pub struct VoiceOrchestrator {
     deliberate: Option<TeacherClient>,
     ds_store: DatasetStore,
     teacher_worker: TeacherWorker,
-    memory: MemoryStore,
     history: Vec<ChatMessage>,
     active: Option<ActiveTurn>,
     escalation_rx: Option<EscalationSlot>,
     eof_flushed: bool,
     last_playback_active_at: Option<Instant>,
-    recent_ai_spoken: Option<(Instant, String)>,
+    recent_ai_spoken: Option<(Instant, isr_core::PlayedWindow)>,
     interrupt_log: Option<InterruptLogger>,
     ws_bridge: Option<WsBridge>,
     runtime: Option<RuntimeHandle>,
@@ -102,6 +100,22 @@ pub struct VoiceOrchestrator {
     edit_nonce: String,
     private_mode: bool,
     last_dropped_chunks: u64,
+}
+
+fn delivery(sink: &AudioSink, generation: u64) -> (u64, DeliveryEvidenceGrade) {
+    let span = sink.render_snapshot();
+    if span.generation == generation {
+        if span.rendered_frames > 0 && span.sample_rate > 0 && !span.reference_lost {
+            return (
+                span.rendered_frames.saturating_mul(16000) / u64::from(span.sample_rate),
+                DeliveryEvidenceGrade::RenderedPcm,
+            );
+        }
+        if span.pipe_samples > 0 {
+            return (0, DeliveryEvidenceGrade::PipeBuffered);
+        }
+    }
+    (0, DeliveryEvidenceGrade::HeadlessSilent)
 }
 
 impl VoiceOrchestrator {
@@ -219,7 +233,6 @@ impl VoiceOrchestrator {
         let teacher_client = TeacherClient::from_config(&cfg);
         let ds_store = DatasetStore::open(&cfg.data_dir)?;
         let teacher_worker = TeacherWorker::spawn(ds_store.clone(), teacher_client.clone());
-        let memory = MemoryStore::load_or_create(cfg.data_dir.join("memory.json"));
 
         let num_speakers = tts.as_ref().map(|t| t.num_speakers()).unwrap_or(1);
         let sink_label = sink.telemetry().backend;
@@ -249,7 +262,7 @@ impl VoiceOrchestrator {
             Some(addr) => Some(WsBridge::spawn(addr)?),
             None => None,
         };
-        app.memory_facts = memory.all_facts().iter().map(|f| f.fact.clone()).collect();
+        app.memory_facts.clear();
         app.zen_mode = cfg.zen_mode;
         app.abliterated = cfg.abliterated;
         app.ws_transport = cfg.fast_backend == FastBackend::WebSocket;
@@ -314,10 +327,24 @@ impl VoiceOrchestrator {
             isr_config::LayeredConfig::default()
         };
         layered_cfg.paths.data_dir = cfg.data_dir.display().to_string();
-        let persona = std::fs::read_to_string("personas/jarvis.toml")
-            .ok()
-            .and_then(|raw| toml::from_str::<PersonaConfig>(&raw).ok())
-            .unwrap_or_default();
+        let active = &layered_cfg.persona.active;
+        if active.is_empty()
+            || !active
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+        {
+            return Err("Invalid persona identifier".into());
+        }
+        let path =
+            std::path::Path::new(&layered_cfg.paths.personas_dir).join(format!("{active}.toml"));
+        let persona = if active == "jarvis"
+            && layered_cfg.paths.personas_dir == "personas"
+            && !path.try_exists().map_err(|e| e.to_string())?
+        {
+            PersonaConfig::default()
+        } else {
+            isr_config::load_persona(&path)?.0
+        };
 
         let mcp_hub = McpClientHub::new();
         if let Some(asr) = asr.as_mut() {
@@ -413,6 +440,7 @@ impl VoiceOrchestrator {
             far_end_buf: Vec::with_capacity(isr_audio::PACKET_SAMPLES),
             sink,
             barge_in,
+            duplex: Default::default(),
             asr,
             tts,
             schedule,
@@ -420,7 +448,6 @@ impl VoiceOrchestrator {
             deliberate,
             ds_store,
             teacher_worker,
-            memory,
             history: Vec::new(),
             active: None,
             escalation_rx: None,
@@ -641,9 +668,11 @@ impl VoiceOrchestrator {
         if clean.is_empty() {
             return;
         }
-        let gen = self.sink.begin_turn();
+        let gen = self
+            .sink
+            .begin_render(isr_audio::RenderSource::Direct, None);
         if let Some(tts) = &self.tts {
-            self.recent_ai_spoken = Some((Instant::now(), clean.to_owned()));
+            self.recent_ai_spoken = None;
             tts.start_turn(
                 format!("direct_{gen}"),
                 gen,
@@ -818,9 +847,8 @@ impl VoiceOrchestrator {
 
     fn play_chime(&self, kind: ChimeKind) {
         if self.cfg.chimes_enabled && !self.cfg.no_audio && !self.sink.is_playing() {
-            let gen = self.sink.current_gen();
             let sr = self.sink.input_sample_rate();
-            self.sink.push_pcm(gen, synthesize_chime_at_rate(kind, sr));
+            self.sink.push_chime(synthesize_chime_at_rate(kind, sr));
         }
     }
 
@@ -1056,6 +1084,26 @@ impl VoiceOrchestrator {
                         aec_stats.echo_gain_est,
                         barge_in_armed,
                     );
+                    // On open speakers (including PushToTalk / manual-interrupt mode), guard 260 ms
+                    // of post-playback room reverb tail so dying speaker echo doesn't trigger a ghost turn.
+                    let speaker_echo_guard = self.barge_in.mode() != BargeInMode::Headphones;
+                    let in_echo_tail = speaker_echo_guard
+                        && self
+                            .last_playback_active_at
+                            .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
+
+                    let duplex = self.duplex.observe(isr_floor::DuplexFrame {
+                        sample: pkt.sample_offset,
+                        rendering: sink_playing,
+                        tail: in_echo_tail,
+                        reference_ok: ref_pop.zero_padded == 0
+                            && ref_pop.dropped_overflow == 0
+                            && !self.sink.render_snapshot().reference_lost,
+                        independent: btel.speech_active
+                            && (!open_speaker_mode || aec_stats.double_talk),
+                        directed: btel.consec_speech_frames >= 3,
+                        backchannel: false,
+                    });
                     app.barge_telemetry = btel;
 
                     let played_samples = self.sink.turn_samples_played();
@@ -1083,7 +1131,7 @@ impl VoiceOrchestrator {
                     }
 
                     match sig {
-                        BargeInSignal::SoftDuck => {
+                        BargeInSignal::SoftDuck if duplex.duck => {
                             self.log_barge_transition(
                                 InterruptEventKind::SoftDuck,
                                 app.state,
@@ -1115,7 +1163,7 @@ impl VoiceOrchestrator {
                                 app.state = TurnState::Speaking;
                             }
                         }
-                        BargeInSignal::HardInterrupt { preroll_pcm } => {
+                        BargeInSignal::HardInterrupt { preroll_pcm } if duplex.can_interrupt => {
                             self.execute_hard_interrupt(
                                 preroll_pcm,
                                 InterruptEventKind::HardInterruptVad,
@@ -1124,19 +1172,20 @@ impl VoiceOrchestrator {
                             );
                             continue;
                         }
-                        BargeInSignal::None => {}
+                        BargeInSignal::HardInterrupt { .. } => {
+                            self.sink.set_gain(1.0);
+                            app.state = TurnState::Speaking;
+                        }
+                        BargeInSignal::SoftDuck | BargeInSignal::None => {}
                     }
 
-                    // On open speakers (including PushToTalk / manual-interrupt mode), guard 260 ms
-                    // of post-playback room reverb tail so dying speaker echo doesn't trigger a ghost turn.
-                    let speaker_echo_guard = self.barge_in.mode() != BargeInMode::Headphones;
-                    let in_echo_tail = speaker_echo_guard
-                        && self
-                            .last_playback_active_at
-                            .is_some_and(|t| t.elapsed() < Duration::from_millis(260));
-
                     // Only feed JSR live ASR when idle (not thinking/speaking), not muted, and clear of echo tail.
-                    if !turn_active && !sink_playing && !in_echo_tail && !self.capture.is_muted() {
+                    if duplex.can_recognize
+                        && !turn_active
+                        && !sink_playing
+                        && !in_echo_tail
+                        && !self.capture.is_muted()
+                    {
                         let hold_awake = self.active.is_some()
                             || !app.live_partial.is_empty()
                             || self.wake_window_until.is_some_and(|u| u > Instant::now());
@@ -1169,7 +1218,9 @@ impl VoiceOrchestrator {
                                 }
                             }
                         }
-                    } else if app.state == TurnState::SoftDucking
+                    } else if duplex.can_interrupt
+                        && !self.capture.is_muted()
+                        && app.state == TurnState::SoftDucking
                         && self.barge_in.is_past_duck_settle()
                     {
                         // Optional echo-filtered ASR confirmation ONLY after the -20 dB speaker
@@ -1180,13 +1231,19 @@ impl VoiceOrchestrator {
                                 let spoken_win = self
                                     .active
                                     .as_ref()
-                                    .map(|a| a.full_response.as_str())
-                                    .unwrap_or("");
+                                    .map(|a| {
+                                        a.alignment.played_window_at_rate(
+                                            &a.full_response,
+                                            played_samples,
+                                            self.sink.input_sample_rate(),
+                                        )
+                                    })
+                                    .unwrap_or_default();
                                 for ev in evs {
                                     if let AsrEvent::Partial { text, .. } = ev {
-                                        let overlap_class = classify_overlap(
+                                        let overlap_class = classify_played_overlap(
                                             &text,
-                                            spoken_win,
+                                            &spoken_win,
                                             350,
                                             true,
                                             self.cfg.wake_word.as_deref().unwrap_or("jarvis"),
@@ -1220,7 +1277,13 @@ impl VoiceOrchestrator {
                                                 break;
                                             }
                                             OverlapClass::FloorTake => {
-                                                let overlap = is_echo_overlap(&text, spoken_win);
+                                                let overlap = spoken_win.is_echo(
+                                                    &text,
+                                                    self.cfg
+                                                        .wake_word
+                                                        .as_deref()
+                                                        .unwrap_or("jarvis"),
+                                                );
                                                 let preroll =
                                                     self.barge_in.trigger_hard_interrupt();
                                                 self.execute_hard_interrupt(
@@ -1310,8 +1373,13 @@ impl VoiceOrchestrator {
                         && live_text.split_whitespace().count() <= 4
                     {
                         if let Some((spoken_at, spoken_txt)) = &self.recent_ai_spoken {
-                            if spoken_at.elapsed() < Duration::from_millis(1_500)
-                                && is_echo_overlap(&live_text, spoken_txt)
+                            if spoken_at.elapsed() < Duration::from_millis(2_500)
+                                && spoken_txt
+                                    .advanced((spoken_at.elapsed().as_millis() as u64) * 16)
+                                    .is_echo(
+                                        &live_text,
+                                        self.cfg.wake_word.as_deref().unwrap_or("jarvis"),
+                                    )
                             {
                                 app.status_toast =
                                     Some(format!("Ignored self-echo fragment: \"{live_text}\""));
@@ -1349,10 +1417,11 @@ impl VoiceOrchestrator {
                         live_text
                     };
                     let samples = (evidence.start, evidence.end);
-                    if !self
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|rt| rt.is_editor_input(&query))
+                    if app.editor.is_none()
+                        && !self
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|rt| rt.is_editor_input(&query))
                     {
                         self.record_acoustics(&turn_id, evidence);
                     }
@@ -1426,10 +1495,17 @@ impl VoiceOrchestrator {
         for cmd in cmds {
             match cmd {
                 WsCommand::Prompt(text) => {
-                    if self
-                        .runtime
-                        .as_ref()
-                        .is_some_and(|rt| rt.is_editor_input(&text))
+                    if app.editor.is_some()
+                        || isr_tools::match_reflex(&text).is_some_and(|a| {
+                            matches!(
+                                a.tool_name.as_str(),
+                                "safety.read_only" | "privacy.private_mode"
+                            )
+                        })
+                        || self
+                            .runtime
+                            .as_ref()
+                            .is_some_and(|rt| rt.is_editor_input(&text))
                     {
                         app.status_toast = Some("Profile edits require the local console.".into());
                     } else {
@@ -1499,6 +1575,13 @@ impl VoiceOrchestrator {
                 LiveVoiceCommand::PrivateModeSync { enabled } => {
                     self.private_mode = enabled;
                     app.private_mode = enabled;
+                    if enabled {
+                        self.edit_gate.clear();
+                        if app.editor.take().is_some() {
+                            app.input_buf.clear();
+                            app.input_mode = false;
+                        }
+                    }
                 }
                 LiveVoiceCommand::ReadOnlySync { enabled } => {
                     app.safety_read_only = enabled;
@@ -1542,6 +1625,9 @@ impl VoiceOrchestrator {
                 }
             }
             if let Some(rt) = &self.runtime {
+                if app.input_buf.is_empty() {
+                    app.editor = rt.editor_view();
+                }
                 let _ = rt.tick_timers();
                 if let Ok(h) = rt.health() {
                     app.tape_head_seq = h.tape_head_seq;
@@ -1583,7 +1669,15 @@ impl VoiceOrchestrator {
 
         self.edit_gate.clear();
         if let Some(rt) = &self.runtime {
-            if rt.is_editor_input(&user_text) {
+            let safety = matches!(
+                user_text
+                    .trim()
+                    .trim_end_matches(['.', '?', '!'])
+                    .to_lowercase()
+                    .as_str(),
+                "stop" | "quiet" | "hold on" | "private mode" | "mute" | "hands off"
+            );
+            if !safety && (app.editor.is_some() || rt.is_editor_input(&user_text)) {
                 let editing = rt.editor_view().is_some();
                 let control = matches!(
                     user_text
@@ -1622,9 +1716,16 @@ impl VoiceOrchestrator {
                     app.state = TurnState::Listening;
                     return;
                 }
-                let response = rt
-                    .owner_edit(&user_text, samples.is_none())
-                    .unwrap_or_else(Some);
+                let response = if samples.is_none() && (editing || app.editor.is_some()) {
+                    rt.editor_request(
+                        app.editor.as_ref().map(|v| v.nonce.as_str()),
+                        Some(&user_text),
+                    )
+                    .map(|v| v["reply"].as_str().map(str::to_owned))
+                } else {
+                    rt.owner_edit(&user_text, samples.is_none())
+                }
+                .unwrap_or_else(Some);
                 app.editor = rt.editor_view();
                 if let Some(response) = response {
                     app.status_toast = Some(response.clone());
@@ -1764,7 +1865,8 @@ impl VoiceOrchestrator {
         }
 
         // Single shared KV-cache-stable 8-slot PromptCompiler (eliminates split-brain!)
-        let mem_facts = self.memory.retrieve(&user_text, 6);
+        let mut bound_profile = None;
+        let mut mem_facts = Vec::new();
         let mut state_preview = String::new();
         let mut served_state = String::new();
         let mut catalog_sha = "live".to_owned();
@@ -1772,8 +1874,26 @@ impl VoiceOrchestrator {
         let mut prompt_format_id = "isr-pc-v2:route_tag".to_owned();
         let prompt_messages = if let Some(rt) = &self.runtime {
             rt.push_history("", "");
-            match rt.compile_turn_prompt(&user_text, &[], isr_mind::CodecKind::RouteTag) {
-                Ok((compiled, cat_sha, digest)) => {
+            match rt.served_prompt(&user_text, &[], isr_mind::CodecKind::RouteTag) {
+                Ok(isr_runtime::ServedPrompt {
+                    compiled,
+                    catalog_sha: cat_sha,
+                    digest,
+                    context,
+                    facts,
+                    binding,
+                }) => {
+                    bound_profile = Some(binding);
+                    mem_facts = facts;
+                    let _ = rt.tape().append(
+                        self.session_id.clone(),
+                        self.session_id.clone(),
+                        Some(turn_id.clone()),
+                        self.sink.current_gen(),
+                        "memory",
+                        "isr-memory",
+                        context,
+                    );
                     served_state = format!("{}\n{}", digest.slow_pinned, digest.volatile_delta);
                     state_preview = digest.volatile_delta.clone();
                     catalog_sha = cat_sha;
@@ -1796,20 +1916,21 @@ impl VoiceOrchestrator {
                     compiled.messages
                 }
                 Err(_) => {
-                    let mem_facts = self.memory.retrieve(&user_text, 6);
                     self.history
                         .push(ChatMessage::new(ChatRole::User, user_text.clone()));
                     build_fast_messages(&self.history, &mem_facts, 12)
                 }
             }
         } else {
-            let mem_facts = self.memory.retrieve(&user_text, 6);
             self.history
                 .push(ChatMessage::new(ChatRole::User, user_text.clone()));
             build_fast_messages(&self.history, &mem_facts, 12)
         };
 
-        let gen = self.sink.begin_turn();
+        app.memory_facts.clone_from(&mem_facts);
+        let gen = self
+            .sink
+            .begin_render(isr_audio::RenderSource::Model, Some(&turn_id));
         if let Some(rt) = &self.runtime {
             let trace_id = format!("00-{}-0000000000000001-01", Uuid::new_v4().simple());
             let _ = rt.tape().append(
@@ -1828,6 +1949,17 @@ impl VoiceOrchestrator {
                     .into(),
                 },
             );
+            if let Some(binding) = bound_profile {
+                let _ = rt.tape().append(
+                    self.session_id.clone(),
+                    self.session_id.clone(),
+                    Some(turn_id.clone()),
+                    gen,
+                    trace_id.clone(),
+                    "isr-cli",
+                    binding,
+                );
+            }
             let _ = rt.tape().append(
                 self.session_id.clone(),
                 self.session_id.clone(),
@@ -2325,10 +2457,18 @@ impl VoiceOrchestrator {
         });
         if ready_to_finish {
             if let Some(act) = self.active.take() {
+                let (measured, grade) = delivery(&self.sink, act.gen);
                 let played_ms = self.sink.turn_played_ms();
                 let spoken = act.full_response.trim().to_owned();
                 if !spoken.is_empty() {
-                    self.recent_ai_spoken = Some((Instant::now(), spoken.clone()));
+                    self.recent_ai_spoken = Some((
+                        Instant::now(),
+                        act.alignment.played_window_at_rate(
+                            &act.full_response,
+                            self.sink.turn_samples_played(),
+                            self.sink.input_sample_rate(),
+                        ),
+                    ));
                 }
                 if let Some(log) = self.interrupt_log.as_mut() {
                     log.record_clean_turn_complete(&act.turn_id, played_ms, &spoken);
@@ -2348,10 +2488,9 @@ impl VoiceOrchestrator {
                         TapePayload::TtsPlayed {
                             spoken_text: spoken.clone(),
                             unspoken_text: String::new(),
-                            played_samples: (played_ms * u64::from(self.sink.input_sample_rate()))
-                                / 1000,
+                            played_samples: measured,
                             alignment: DeliveryAlignment::Interp,
-                            evidence_grade: DeliveryEvidenceGrade::EstimatedDevicePresentation,
+                            evidence_grade: grade,
                             device_latency_ms: 0.0,
                             loopback_wer: None,
                         },
@@ -2496,6 +2635,7 @@ impl VoiceOrchestrator {
             log.reset_turn_counters();
         }
 
+        let (measured, grade) = delivery(&self.sink, self.sink.current_gen());
         let new_gen = self.sink.stop();
         if let Some(tts) = &self.tts {
             tts.cancel(new_gen);
@@ -2509,7 +2649,14 @@ impl VoiceOrchestrator {
                 .alignment
                 .spoken_prefix(&act.full_response, played_samples);
             if !spoken_prefix.is_empty() {
-                self.recent_ai_spoken = Some((Instant::now(), spoken_prefix.clone()));
+                self.recent_ai_spoken = Some((
+                    Instant::now(),
+                    act.alignment.played_window_at_rate(
+                        &act.full_response,
+                        played_samples,
+                        self.sink.input_sample_rate(),
+                    ),
+                ));
             }
             let full_trimmed = act.full_response.trim();
             let unspoken = if spoken_prefix.len() <= full_trimmed.len()
@@ -2538,9 +2685,9 @@ impl VoiceOrchestrator {
                     TapePayload::TtsPlayed {
                         spoken_text: spoken_prefix.clone(),
                         unspoken_text: unspoken.clone(),
-                        played_samples,
+                        played_samples: measured,
                         alignment: DeliveryAlignment::Interp,
-                        evidence_grade: DeliveryEvidenceGrade::EstimatedDevicePresentation,
+                        evidence_grade: grade,
                         device_latency_ms: 0.0,
                         loopback_wer: None,
                     },

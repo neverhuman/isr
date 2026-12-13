@@ -224,6 +224,13 @@ impl Editor {
         }
         Ok(format!("{} saved.", doc.file().trim_end_matches(".md")))
     }
+    pub(super) fn pause(&mut self) {
+        self.nonce = Uuid::new_v4().to_string();
+        if let Some(d) = self.draft.as_mut() {
+            d.reviewed = None;
+        }
+    }
+
     fn handle(&mut self, text: &str, final_key: bool) -> Result<Option<String>, String> {
         self.nonce = Uuid::new_v4().to_string();
 
@@ -368,11 +375,8 @@ impl Editor {
 impl RuntimeHandle {
     pub fn owner_edit(&self, text: &str, typed: bool) -> Result<Option<String>, String> {
         let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
-        if self.is_private_mode()? {
-            return Ok(editor
-                .draft
-                .is_some()
-                .then(|| "Editing paused in private mode.".into()));
+        if self.is_private_mode()? || self.is_safety_read_only()? {
+            return Ok(Some("Editor paused.".into()));
         }
         let response = editor.handle(text, typed)?;
         if response.is_some() {
@@ -401,10 +405,10 @@ pub struct EditorView {
 }
 impl RuntimeHandle {
     pub fn editor_view(&self) -> Option<EditorView> {
-        if self.is_private_mode() != Ok(false) {
+        let editor = self.editor.lock().ok()?;
+        if self.is_private_mode() != Ok(false) || self.is_safety_read_only() != Ok(false) {
             return None;
         }
-        let editor = self.editor.lock().ok()?;
         let draft = editor.draft.as_ref()?;
         Some(EditorView {
             nonce: editor.nonce.clone(),
@@ -443,18 +447,15 @@ impl RuntimeHandle {
     }
     pub fn suspend_editor(&self) {
         if let Ok(mut editor) = self.editor.lock() {
-            editor.nonce = Uuid::new_v4().to_string();
-            if let Some(d) = editor.draft.as_mut() {
-                d.reviewed = None
-            }
+            editor.pause();
         }
     }
     // Voice can supply a clause after live and committed text agree. It cannot save or discard.
     pub fn confirmed_dictation(&self, nonce: &str, text: &str) -> Result<Option<String>, String> {
-        if self.is_private_mode()? {
+        let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
+        if self.is_private_mode()? || self.is_safety_read_only()? {
             return Err("Editor paused.".into());
         }
-        let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
         if editor.nonce != nonce || editor.draft.is_none() {
             return Err("No active editor.".into());
         }
@@ -478,7 +479,7 @@ impl RuntimeHandle {
         text: Option<&str>,
     ) -> Result<Value, String> {
         let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
-        if self.is_private_mode()? {
+        if self.is_private_mode()? || self.is_safety_read_only()? {
             return Err("Editor paused.".into());
         }
         let reply = if let Some(input) = text {
@@ -505,5 +506,23 @@ impl RuntimeHandle {
             "review":draft.is_some_and(|d|d.reviewed.is_some()),
             "reply":reply
         }))
+    }
+}
+
+impl Editor {
+    pub(super) fn binding(&self, persona: &PersonaConfig) -> Result<TapePayload, String> {
+        let bytes =
+            serde_json::to_vec(&(persona, &self.pair.personality)).map_err(|e| e.to_string())?;
+        Ok(TapePayload::ProfileBound {
+            persona_sha256: isr_core::sha256_hex(&bytes),
+            mission_sha256: isr_core::sha256_hex(self.pair.mission.as_bytes()),
+        })
+    }
+}
+impl RuntimeHandle {
+    pub fn profile_binding(&self) -> Result<TapePayload, String> {
+        let editor = self.editor.lock().map_err(|_| "editor lock")?;
+        let state = self.state.lock().map_err(|_| "runtime lock")?;
+        editor.binding(&state.persona)
     }
 }

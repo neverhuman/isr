@@ -40,6 +40,7 @@ pub(super) struct Hub {
     spoken: BTreeMap<String, String>,
     focus: Option<String>,
     choices: Vec<String>,
+    position: Option<usize>,
     briefs: BTreeMap<String, Vec<String>>,
 }
 fn external_text(s: &str) -> String {
@@ -414,7 +415,11 @@ impl Hub {
         let q = text.trim().trim_end_matches(['?', '.', '!']).to_lowercase();
         if matches!(
             q.as_str(),
-            "what needs me" | "what needs my attention" | "fleet status" | "list projects"
+            "what needs me"
+                | "what needs my attention"
+                | "fleet status"
+                | "list projects"
+                | "blockers"
         ) {
             let missing: Vec<_> = ["admiralty", "jeryu"]
                 .into_iter()
@@ -423,41 +428,86 @@ impl Hub {
             if missing.len() == 2 {
                 return Some("I'm not connected to Admiralty or Jeryu yet.".into());
             }
-            self.choices = self.spoken.keys().cloned().collect();
-            let mut parts: Vec<_> = world
-                .query_prefix("attn/")
-                .into_iter()
-                .filter(|l| {
-                    self.status(l.source.trim_start_matches("feed:")) == "live"
-                        && !l.is_stale(Utc::now())
-                })
-                .take(3)
-                .filter_map(|l| l.say_frag.clone())
-                .collect();
-            if parts.is_empty() || q == "list projects" {
-                parts = self
-                    .choices
-                    .iter()
-                    .take(8)
-                    .filter_map(|id| self.spoken.get(id).cloned())
-                    .collect();
+            self.choices.clear();
+            self.position = None;
+            self.focus = None;
+            let mut parts = Vec::new();
+            let now = Utc::now();
+            if q == "list projects" {
+                for (id, name) in self.spoken.iter().take(8) {
+                    self.choices.push(id.clone());
+                    parts.push(name.clone());
+                }
+            } else {
+                for (id, paths) in &self.briefs {
+                    let Some(name) = self.spoken.get(id) else {
+                        continue;
+                    };
+                    let Some(summary) = paths
+                        .iter()
+                        .filter_map(|p| world.get(p))
+                        .find(|l| {
+                            self.status(l.source.trim_start_matches("feed:")) == "live"
+                                && !l.is_stale(now)
+                                && (q == "fleet status"
+                                    || l.priority >= AttentionLevel::Warn
+                                    || matches!(
+                                        l.value["state"].as_str(),
+                                        Some("blocked" | "failed")
+                                    ))
+                        })
+                        .and_then(|l| l.say_frag.as_ref())
+                    else {
+                        continue;
+                    };
+                    parts.push(format!("{name}. {summary}"));
+                    self.choices.push(id.clone());
+                    if parts.len() == 3 {
+                        break;
+                    }
+                }
+                if parts.is_empty() {
+                    // Global attention has no project identity. Never bind its ordinals to an unrelated project.
+                    parts.extend(
+                        world
+                            .query_prefix("attn/")
+                            .into_iter()
+                            .filter(|l| {
+                                self.status(l.source.trim_start_matches("feed:")) == "live"
+                                    && !l.is_stale(now)
+                            })
+                            .filter_map(|l| l.say_frag.clone())
+                            .take(3),
+                    );
+                }
             }
             if parts.is_empty() {
-                parts.push("No project observations available".into());
+                parts.push("No matching observations available".into());
             }
             for name in missing {
                 parts.push(format!("{name} unavailable"));
             }
             return Some(parts.join(". "));
         }
-        let ordinal = ["first", "second", "third", "fourth", "fifth"]
-            .iter()
-            .position(|n| q == *n || q == format!("the {n} one"));
-        let id = if let Some(i) = ordinal {
+        let ordinal = [
+            "first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth",
+        ]
+        .iter()
+        .position(|n| q == *n || q == format!("the {n} one"));
+        let id = if ordinal.is_some() || matches!(q.as_str(), "next" | "previous") {
+            let index = match q.as_str() {
+                "next" => Some(self.position.map_or(0, |i| i + 1)),
+                "previous" => self.position.and_then(|i| i.checked_sub(1)),
+                _ => ordinal,
+            };
+            let Some(i) = index.filter(|&i| i < self.choices.len()) else {
+                return Some("No such project in that list.".into());
+            };
+            self.position = Some(i);
             self.choices.get(i).cloned()
         } else if matches!(
             q.as_str(),
-            "more" | "go deeper" | "details" | "why" | "what about it"
+            "more" | "go deeper" | "details" | "why" | "what about it" | "evidence"
         ) {
             self.focus.clone()
         } else {
@@ -482,7 +532,8 @@ impl Hub {
                     .collect()
             });
             if found.len() != 1 {
-                self.choices = found.into_iter().collect();
+                self.position = None;
+                self.choices = found.into_iter().take(8).collect();
                 self.focus = None;
                 return Some(if self.choices.is_empty() {
                     "I don't have a matching project.".into()
@@ -490,6 +541,8 @@ impl Hub {
                     format!("Which project, {}?", self.choices.join(" or "))
                 });
             }
+            self.choices.clear();
+            self.position = None;
             found.into_iter().next()
         };
         let Some(id) = id else {
@@ -501,7 +554,8 @@ impl Hub {
         self.focus = Some(id.clone());
         let mut parts = vec![name.clone()];
         let mut down = BTreeSet::new();
-        let deep = q.starts_with("details") || matches!(q.as_str(), "go deeper" | "why");
+        let deep =
+            q.starts_with("details") || matches!(q.as_str(), "go deeper" | "why" | "evidence");
         for path in self.briefs.get(&id).into_iter().flatten().take(16) {
             let Some(l) = world.get(path) else { continue };
             let src = l.source.trim_start_matches("feed:");
@@ -625,9 +679,60 @@ impl RuntimeHandle {
             .unwrap_or_default()
     }
     pub fn recall(&self, text: &str) -> Option<String> {
+        let q = text.trim().trim_end_matches(['?', '.', '!']).to_lowercase();
+        if matches!(
+            q.as_str(),
+            "yesterday"
+                | "as known yesterday"
+                | "what did we know yesterday"
+                | "what changed since yesterday"
+        ) {
+            return Some(self.yesterday(&q).unwrap_or_else(|| {
+                "I don't have a verified observation for that project yesterday.".into()
+            }));
+        }
         let mut g = self.state.lock().ok()?;
         let RuntimeState { hub, world, .. } = &mut *g;
         hub.answer(world, text)
+    }
+    fn yesterday(&self, q: &str) -> Option<String> {
+        let (path, source, current, value) = {
+            let state = self.state.lock().ok()?;
+            let path = state.hub.focus_paths().into_iter().next()?;
+            let leaf = state.world.get(&path)?;
+            let source = leaf.source.strip_prefix("feed:")?;
+            if state.hub.status(source) != "live" || leaf.is_stale(Utc::now()) {
+                return None;
+            }
+            (
+                path,
+                source.to_owned(),
+                leaf.say_frag.clone()?,
+                leaf.value.clone(),
+            )
+        };
+        let at = chrono::Local::now()
+            .checked_sub_days(chrono::Days::new(1))?
+            .with_timezone(&Utc);
+        let cut = if q.contains("know") {
+            self.tape.knowledge_cut(at).ok()?
+        } else {
+            u64::MAX
+        };
+        let fact = self.tape.historical_fact(&source, &path, at, cut).ok()??;
+        let then = external_text(&fact.summary?);
+        let mut reply = format!(
+            "{source} observed {then} at {} UTC.",
+            fact.observed_at.format("%Y-%m-%d %H:%M")
+        );
+        if q.starts_with("what changed") {
+            if fact.value == value {
+                reply.push_str(" The current reading matches.");
+            } else {
+                reply.push_str(&format!(" Current reading. {current}"));
+            }
+        }
+        Some(reply)
     }
     pub fn feed_status(&self) -> Result<Value, String> {
         let g = self.state.lock().map_err(|_| "runtime mutex poisoned")?;

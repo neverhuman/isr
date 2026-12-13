@@ -28,13 +28,15 @@ impl RuntimeHandle {
             ("wake_count", json!(wakes)),
         ];
         for (key, value) in sample {
-            g.world.put(StateLeaf::new(
-                format!("host/power/{key}"),
-                value,
-                "telemetry",
-                AttentionLevel::Info,
-                Some(2000),
-            ));
+            for prefix in ["self", "host"] {
+                g.world.put(StateLeaf::new(
+                    format!("{prefix}/power/{key}"),
+                    value.clone(),
+                    "telemetry",
+                    AttentionLevel::Info,
+                    Some(2000),
+                ));
+            }
         }
         Ok(())
     }

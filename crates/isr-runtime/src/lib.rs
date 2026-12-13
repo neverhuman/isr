@@ -231,6 +231,73 @@ pub struct RuntimeHandle {
     voice_tx: broadcast::Sender<LiveVoiceCommand>,
 }
 
+pub struct ServedPrompt {
+    pub compiled: CompiledPrompt,
+    pub catalog_sha: String,
+    pub digest: CompiledStateDigest,
+    pub facts: Vec<String>,
+    pub context: TapePayload,
+    pub binding: TapePayload,
+}
+
+fn import_legacy_memory(
+    dir: &Path,
+    tape: &TapeStore,
+    memory: &mut PromotionMemory,
+    sid: &str,
+    cid: &str,
+) -> Result<(), String> {
+    let marker = dir.join("memory-v1.imported");
+    let path = dir.join("memory.json");
+    if marker.try_exists().map_err(|e| e.to_string())?
+        || !path.try_exists().map_err(|e| e.to_string())?
+    {
+        return Ok(());
+    }
+    let meta = path.symlink_metadata().map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() > 1_048_576 {
+        return Err("Invalid legacy memory file".into());
+    }
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+    let facts = v["facts"]
+        .as_array()
+        .filter(|f| f.len() <= 200 && v["schema"] == "isr.memory/v1")
+        .ok_or("Invalid legacy memory format")?;
+    for item in facts {
+        let text = item["fact"].as_str().ok_or("Invalid legacy fact")?.trim();
+        if text.is_empty()
+            || memory
+                .all()
+                .iter()
+                .any(|m| m.text.eq_ignore_ascii_case(text))
+        {
+            continue;
+        }
+        let id = format!("mem_legacy_{}", isr_core::sha256_hex(text.as_bytes()));
+        let state = MemoryPromotionState::Shadow;
+        let ev = tape.append(
+            sid,
+            cid,
+            None,
+            0,
+            new_trace_id(),
+            "isr-memory",
+            TapePayload::MemoryTransition {
+                item_id: id.clone(),
+                text: text.to_owned(),
+                state,
+                evidence_turn_ids: vec![],
+                proposer: "legacy".into(),
+            },
+        )?;
+        memory.replay_transition(&id, text, state, &[], "legacy", ev.t_wall);
+    }
+    std::fs::File::create_new(marker)
+        .and_then(|file| file.sync_all())
+        .map_err(|e| e.to_string())
+}
+
 impl RuntimeHandle {
     pub fn start(cfg: LayeredConfig, persona: PersonaConfig) -> Result<Self, String> {
         let data_dir = cfg.expanded_data_dir();
@@ -269,7 +336,8 @@ impl RuntimeHandle {
         }
 
         let mut memory = PromotionMemory::new();
-        if let Ok(mem_events) = tape.list_memory_transitions() {
+        {
+            let mem_events = tape.list_memory_transitions()?;
             for ev in mem_events {
                 if let TapePayload::MemoryTransition {
                     item_id,
@@ -290,6 +358,8 @@ impl RuntimeHandle {
                 }
             }
         }
+
+        import_legacy_memory(&data_dir, &tape, &mut memory, &session_id, &conversation_id)?;
 
         // Hydrate persisted ThemeSeed if stored on Tape, else default Obsidian.
         let theme_seed = world
@@ -395,6 +465,15 @@ impl RuntimeHandle {
         let entries = cfg.feed.clone();
         let hub = hub::Hub::hydrate(&tape, &mut world, &data_dir)?;
         let editor = editor::Editor::load(&data_dir)?;
+        tape.append(
+            session_id.clone(),
+            conversation_id.clone(),
+            None,
+            0,
+            new_trace_id(),
+            "isr-runtime",
+            editor.binding(&persona)?,
+        )?;
         let state = RuntimeState {
             cards: isr_tools::cards::Catalog::load(&data_dir.join("reflexes.d"))?,
             assist: None,
@@ -562,6 +641,8 @@ impl RuntimeHandle {
     }
 
     pub fn set_private_mode(&self, enabled: bool, actor: &str) -> Result<TapeEvent, String> {
+        let mut editor = self.editor.lock().map_err(|_| "editor lock")?;
+        editor.pause();
         let (sid, cid, gen) = {
             let mut guard = self
                 .state
@@ -615,6 +696,7 @@ impl RuntimeHandle {
             "link/",
             "universe/",
             "host/power/",
+            "self/",
             "fleet/hosts/",
             "fleet/pools/",
             "fleet/harness/",
@@ -754,6 +836,17 @@ impl RuntimeHandle {
         low_conf_words: &[TapeWordConfidence],
         codec: CodecKind,
     ) -> Result<(CompiledPrompt, String, CompiledStateDigest), String> {
+        let p = self.served_prompt(utterance, low_conf_words, codec)?;
+        Ok((p.compiled, p.catalog_sha, p.digest))
+    }
+
+    pub fn served_prompt(
+        &self,
+        utterance: &str,
+        low_conf_words: &[TapeWordConfidence],
+        codec: CodecKind,
+    ) -> Result<ServedPrompt, String> {
+        let editor = self.editor.lock().map_err(|_| "editor lock")?;
         let mut guard = self
             .state
             .lock()
@@ -777,18 +870,22 @@ impl RuntimeHandle {
                     .is_none_or(|src| guard.hub.status(src) == "live")
             },
         );
-        let facts: Vec<String> = guard
+        let (fact_ids, facts): (Vec<_>, Vec<_>) = guard
             .memory
             .retrieve_facts(utterance, 6)
             .into_iter()
-            .map(|m| m.text)
-            .collect();
-        let lessons: Vec<String> = guard
+            .map(|m| (m.id, m.text))
+            .unzip();
+        let (lesson_ids, lessons): (Vec<_>, Vec<_>) = guard
             .memory
             .promoted_lessons()
             .into_iter()
-            .map(|l| l.text.clone())
-            .collect();
+            .map(|l| (l.id.clone(), l.text.clone()))
+            .unzip();
+        let context = TapePayload::MemoryContext {
+            fact_ids,
+            lesson_ids,
+        };
         let always_on = guard.tools.always_on_specs();
         let retrieved = guard
             .tools
@@ -810,9 +907,15 @@ impl RuntimeHandle {
             codec,
             max_history_turns: 12,
         });
-        let included = digest.included_paths.clone();
-        guard.world.mark_told(&included);
-        Ok((compiled, catalog_sha, digest))
+        // A prompt is not evidence of delivery.
+        Ok(ServedPrompt {
+            binding: editor.binding(&guard.persona)?,
+            compiled,
+            catalog_sha,
+            digest,
+            facts,
+            context,
+        })
     }
 
     /// Run Tier-0 `< 100 us` Reflex Engine and execute immediately if matched.
@@ -900,6 +1003,13 @@ impl RuntimeHandle {
             return Err("macro nesting depth limit exceeded".to_owned());
         }
 
+        if matches!(tool_name, "privacy.private_mode" | "safety.read_only")
+            && args.get("enabled").and_then(Value::as_bool) == Some(false)
+            && (macro_depth != 0
+                || (!owner_channel_approved && !matches!(actor, "tui_key" | "user_typed")))
+        {
+            return Err("Use local owner controls to lift privacy or read-only mode.".into());
+        }
         // Handle special tools that need TapeStore / RuntimeHandle directly outside the state mutex.
         if tool_name == "privacy.private_mode" {
             let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
@@ -1346,8 +1456,33 @@ impl RuntimeHandle {
         )?;
 
         // Compile exact 8-slot prompt and freeze it in the content-addressed blob store.
-        let (compiled, catalog_sha, digest) =
-            self.compile_turn_prompt(user_text, &[], CodecKind::RouteJson)?;
+        let ServedPrompt {
+            compiled,
+            catalog_sha,
+            digest,
+            context,
+            binding,
+            ..
+        } = self.served_prompt(user_text, &[], CodecKind::RouteJson)?;
+        self.tape.append(
+            sid.clone(),
+            cid.clone(),
+            Some(turn_id.clone()),
+            gen,
+            trace_id.clone(),
+            src,
+            binding,
+        )?;
+
+        self.tape.append(
+            sid.clone(),
+            cid.clone(),
+            Some(turn_id.clone()),
+            gen,
+            trace_id.clone(),
+            "isr-memory",
+            context,
+        )?;
 
         let _ = self.tape.append(
             sid.clone(),
@@ -1501,11 +1636,11 @@ impl RuntimeHandle {
             TapePayload::TtsPlayed {
                 spoken_text: spoken_text.clone(),
                 unspoken_text: String::new(),
-                played_samples: (spoken_text.len() as u64) * 600,
+                played_samples: 0,
                 alignment: DeliveryAlignment::AsrPrefix,
                 evidence_grade: DeliveryEvidenceGrade::HeadlessSilent,
                 device_latency_ms: 0.0,
-                loopback_wer: Some(0.0),
+                loopback_wer: None,
             },
         )?;
 
@@ -1608,7 +1743,7 @@ impl RuntimeHandle {
             TapePayload::TtsPlayed {
                 spoken_text: clean.clone(),
                 unspoken_text: String::new(),
-                played_samples: (clean.len() as u64) * 600,
+                played_samples: 0,
                 alignment: DeliveryAlignment::Interp,
                 evidence_grade: DeliveryEvidenceGrade::HeadlessSilent,
                 device_latency_ms: 0.0,
