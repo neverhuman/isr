@@ -17,6 +17,11 @@ fn append(t: &TapeStore, id: &str, payload: TapePayload) {
 }
 
 fn fixture(t: &TapeStore, id: &str, clip_len: usize) {
+    open_fixture(t, id, clip_len);
+    close_fixture(t, id);
+}
+
+fn open_fixture(t: &TapeStore, id: &str, clip_len: usize) {
     let messages = vec![
         ChatMessage::new(ChatRole::System,"You are River.\nRules:\n- Speak briefly.\n\nAvailable tools (test):\n- list\n\nStanding system state:\nOffice"),
         ChatMessage::new(ChatRole::User,"[system_state_data] noon [/system_state_data]\nhello"),
@@ -84,6 +89,9 @@ fn fixture(t: &TapeStore, id: &str, clip_len: usize) {
             loopback_wer: None,
         },
     );
+}
+
+fn close_fixture(t: &TapeStore, id: &str) {
     append(
         t,
         id,
@@ -480,6 +488,7 @@ fn whisper_reports_live_work_drains_new_arrivals_and_retries_failures() {
     let tape = TapeStore::open(d.path()).unwrap();
     fixture(&tape, "old", 8);
     fixture(&tape, "new", 8);
+    open_fixture(&tape, "still-speaking", 8);
     let mut seen = Vec::new();
     let result = offline::batch(d.path(), None, |pcm| {
         let q = queue::snapshot(d.path()).queue;
@@ -487,25 +496,27 @@ fn whisper_reports_live_work_drains_new_arrivals_and_retries_failures() {
         assert!(queue::lock(d.path()).is_err());
         seen.push((q.current.unwrap(), q.waiting));
         if seen.len() == 1 {
+            close_fixture(&tape, "still-speaking");
             fixture(&tape, "arrival", 8);
             return Err("unusable audio".into());
         }
         decode_fixture(pcm)
     })
     .unwrap();
-    assert_eq!((result.decoded, result.failed), (2, 1));
+    assert_eq!((result.decoded, result.failed, result.skipped), (3, 1, 0));
     assert_eq!(
         seen,
         [
             (queue::key("new"), 1),
             (queue::key("old"), 0),
-            (queue::key("arrival"), 0)
+            (queue::key("arrival"), 1),
+            (queue::key("still-speaking"), 0)
         ]
     );
     let done = queue::snapshot(d.path()).queue;
     assert!(!done.running());
     assert_eq!(done.failed, [queue::key("new")]);
     let retry = offline::batch(d.path(), None, decode_fixture).unwrap();
-    assert_eq!((retry.decoded, retry.cached), (1, 2));
+    assert_eq!((retry.decoded, retry.cached), (1, 3));
     assert!(queue::snapshot(d.path()).queue.failed.is_empty());
 }

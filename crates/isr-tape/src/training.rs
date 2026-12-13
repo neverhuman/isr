@@ -51,11 +51,14 @@ impl TrainingReader {
         rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
+    /// Do not mark a live recording as seen until it closes. The next scan of
+    /// an ongoing batch can then pick it up alongside new arrivals.
     pub fn ids(&self) -> Result<Vec<String>, String> {
         self.query(
             "SELECT turn_id FROM events e INDEXED BY idx_events_kind
              WHERE kind='audio.clip_ref' AND turn_id IS NOT NULL
                AND json_extract(raw_json, '$.payload.channel') NOT IN ('[private]', '[redacted]')
+               AND EXISTS (SELECT 1 FROM events t WHERE t.turn_id=e.turn_id AND t.kind='turn.close')
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id=e.turn_id)
              GROUP BY turn_id ORDER BY MAX(seq) DESC",
             [],
@@ -114,9 +117,22 @@ mod tests {
                 },
             );
         }
+        assert!(reader.ids().unwrap().is_empty());
+        for id in ["a", "b"] {
+            push(
+                Some(id.into()),
+                TapePayload::TurnClose {
+                    outcome: isr_core::TurnOutcome::Completed,
+                    latencies: Default::default(),
+                    tokens: 0,
+                    tool_hops: 0,
+                    segments: 1,
+                },
+            );
+        }
         assert_eq!(reader.ids().unwrap(), ["b", "a"]);
         let events = reader.events("b").unwrap();
-        assert_eq!(events.len(), 2);
+        assert_eq!(events.len(), 3);
         assert!(events[0].seq < events[1].seq);
         assert_eq!(reader.blob(&clip).unwrap(), Some(vec![0, 1]));
         assert!(reader.blob("../index.sqlite").is_err());
