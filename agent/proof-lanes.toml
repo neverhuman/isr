@@ -1,0 +1,19 @@
+[[lane]]
+name = "reflex"
+command = "bash ops/ci/reflex-fast.sh"
+purpose = "Model-free routing, history, safety, evidence and contract checks"
+
+[[lane]]
+name = "schema-drift"
+command = "cargo run -p isr-cli -- schema-export --check"
+purpose = "Compare all generated JSON schemas and TypeScript bindings to the Rust definitions"
+
+[[lane]]
+name = "quality"
+command = "bash ops/ci/quality-gates.sh"
+purpose = "TypeScript, Rust, zero-audio TUI, supply chain and generated contracts"
+
+[[lane]]
+name = "security"
+command = "bash ops/ci/security.sh"
+purpose = "Lockfile, workflow pins, secrets, hygiene and production advisories"

@@ -105,6 +105,20 @@ export function mountEditor(): () => void {
     status.textContent = view.reply ?? (view.review ? "Review open. Review changes again to see their impact." : "In sync with the local runtime.");
   }
 
+  function decodeView(value: unknown): EditorView {
+    if (!value || typeof value !== "object"
+      || !("revision" in value) || typeof value.revision !== "string" || !value.revision || value.revision.length > 256
+      || !("document" in value) || (value.document !== null && value.document !== "personality.md" && value.document !== "mission.md")
+      || !("current" in value) || typeof value.current !== "string"
+      || !("additions" in value) || typeof value.additions !== "string"
+      || !("review" in value) || typeof value.review !== "boolean"
+      || (value.review && value.document === null)) throw new Error("Invalid editor state");
+    const reply = "reply" in value ? value.reply : null;
+    if (reply !== null && typeof reply !== "string") throw new Error("Invalid editor reply");
+    return { revision: value.revision, document: value.document, current: value.current,
+      additions: value.additions, review: value.review, reply };
+  }
+
   async function request(text?: string, poll = false) {
     if (!token || (stale && text) || (text === "save" && save.disabled)) return;
     if (pending) {
@@ -127,7 +141,7 @@ export function mountEditor(): () => void {
         return;
       }
       if (!response.ok) return lock("Editor locked. Check the owner token and runtime privacy settings.");
-      const view = await response.json() as EditorView;
+      const view = decodeView(await response.json());
       if (controller.signal.aborted || (poll && (stale || revision === view.revision))) return;
       if (poll && idea.value) {
         stale = actions.disabled = true;

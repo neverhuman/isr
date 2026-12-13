@@ -288,7 +288,7 @@ impl Hub {
             world.remove(&path);
         }
         for (path, l) in b.puts {
-            let obsolete = l
+            let stale_evidence = l
                 .value
                 .get("score_freshness")
                 .and_then(Value::as_str)
@@ -296,7 +296,7 @@ impl Hub {
                 || l.value
                     .get("current_head_sha")
                     .is_some_and(|h| !h.is_string() || h != &l.value["head_sha"]);
-            if l.actions.is_empty() || l.unknown || obsolete {
+            if l.actions.is_empty() || l.unknown || stale_evidence {
                 link.actions.remove(&path);
             } else {
                 link.actions.insert(path.clone(), l.actions);
@@ -313,7 +313,7 @@ impl Hub {
             leaf.say_frag = Some(if l.unknown {
                 format!("{} unknown", l.path)
             } else {
-                if obsolete {
+                if stale_evidence {
                     format!("{} audit is stale or unverified", l.path)
                 } else {
                     l.summary.unwrap_or_else(|| match &leaf.value {

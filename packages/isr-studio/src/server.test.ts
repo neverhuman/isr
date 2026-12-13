@@ -130,7 +130,12 @@ test("another surface cannot re-arm Save or move an unsent idea into another dra
   assert.equal(element("idea").value, "");
   assert.equal(element("unsent").textContent, "keep this local");
   assert.deepEqual(commands, ["review changes"]);
+  view.document = "unregistered.md";
+  view.revision = "six";
   poll();
+  await flush();
+  assert.equal(element("editor-session").hidden, true);
+  assert.equal(element("save").disabled, true);
   lock();
   await flush();
   assert.equal(element("editor-session").hidden, true);
