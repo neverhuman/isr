@@ -21,139 +21,83 @@ env:
   RUST_TEST_THREADS: "2"
 
 jobs:
-  reflex:
-    name: Reflex safety and latency
-    # Never route forks to the LAN. ISR_HOSTED_ONLY=true switches Linux back to hosted.
-    runs-on: >-
-      ${{ fromJSON(
-        vars.ISR_HOSTED_ONLY != 'true' &&
-        (github.event_name == 'push' ||
-         (github.event.pull_request.head.repo.full_name == github.repository &&
-          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
-        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
-        '"ubuntu-latest"') }}
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-      - name: Fingerprint compiler
-        id: compiler
-        run: echo "version=$(rustc -V | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git/db
-            target/debug
-          key: reflex-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
-      - name: Offline-capable command and evidence tests
-        run: bash ops/ci/reflex-fast.sh
-
-  security:
-    name: Security & Supply-Chain Gate
-    runs-on: >-
-      ${{ fromJSON(
-        vars.ISR_HOSTED_ONLY != 'true' &&
-        (github.event_name == 'push' ||
-         (github.event.pull_request.head.repo.full_name == github.repository &&
-          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
-        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
-        '"ubuntu-latest"') }}
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          persist-credentials: false
-
-      - name: Set up Node 24
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
-        with:
-          node-version: 24
-          package-manager-cache: false
-
-      - name: Run security lane
-        run: bash ops/ci/security.sh
-
-  verify:
-    name: Local-Parity Verification (${{ matrix.os }})
-    runs-on: >-
-      ${{ fromJSON(
-        matrix.os == 'ubuntu-latest' && vars.ISR_HOSTED_ONLY != 'true' &&
-        (github.event_name == 'push' ||
-         (github.event.pull_request.head.repo.full_name == github.repository &&
-          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
-        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
-        format('"{0}"', matrix.os)) }}
-    timeout-minutes: 45
+  # Keep group membership explicit. Forks, non-members and ISR_HOSTED_ONLY use hosted Linux.
+  lan:
+    name: ${{ matrix.name }}
+    if: >-
+      vars.ISR_HOSTED_ONLY != 'true' &&
+      (github.event_name == 'push' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)))
+    runs-on:
+      group: neverhuman-lan
+      labels: [self-hosted, Linux, X64, lan-ci, ubuntu24]
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        include:
+          - lane: reflex
+            name: Reflex safety and latency
+            timeout: 15
+          - lane: security
+            name: Security & Supply-Chain Gate
+            timeout: 10
+          - lane: verify
+            name: Local-Parity Verification (ubuntu-latest)
+            timeout: 45
+          - lane: jankurai
+            name: Jankurai Repository Quality Audit
+            timeout: 15
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-
-      - name: Set up Node 24
-        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      - uses: ./.github/actions/check
         with:
-          node-version: 24
-          package-manager-cache: false
+          lane: ${{ matrix.lane }}
 
-      - name: Install Linux audio headers (ALSA)
-        if: runner.os == 'Linux'
-        run: |
-          if ! pkg-config --exists alsa; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
-          fi
-
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        with:
-          components: rustfmt, clippy
-
-      - name: Fingerprint compiler
-        id: compiler
-        run: echo "version=$(rustc -Vv | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git/db
-            target/debug
-          key: verify-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
-
-      - name: Run canonical quality gates
-        run: bash ops/ci/quality-gates.sh
-
-  jankurai:
-    name: Jankurai Repository Quality Audit
-    runs-on: >-
-      ${{ fromJSON(
-        vars.ISR_HOSTED_ONLY != 'true' &&
-        (github.event_name == 'push' ||
-         (github.event.pull_request.head.repo.full_name == github.repository &&
-          contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association))) &&
-        '{"group":"neverhuman-lan","labels":["self-hosted","Linux","X64","lan-ci","ubuntu24"]}' ||
-        '"ubuntu-latest"') }}
-    timeout-minutes: 15
+  hosted:
+    name: ${{ matrix.name }}
+    if: >-
+      ${{ !(vars.ISR_HOSTED_ONLY != 'true' &&
+      (github.event_name == 'push' ||
+        (github.event.pull_request.head.repo.full_name == github.repository &&
+         contains(fromJSON('["OWNER","MEMBER"]'), github.event.pull_request.author_association)))) }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - lane: reflex
+            name: Reflex safety and latency
+            timeout: 15
+          - lane: security
+            name: Security & Supply-Chain Gate
+            timeout: 10
+          - lane: verify
+            name: Local-Parity Verification (ubuntu-latest)
+            timeout: 45
+          - lane: jankurai
+            name: Jankurai Repository Quality Audit
+            timeout: 15
+    timeout-minutes: ${{ matrix.timeout }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-
-      - uses: neverhuman/jankurai-action@768c93397906210e89029398ef93d41fb810df01
-        id: quality
-        continue-on-error: true
+      - uses: ./.github/actions/check
         with:
-          mode: advisory
-          fail-under: '0'
+          lane: ${{ matrix.lane }}
 
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always() && steps.quality.outputs.report-directory != ''
+  macos:
+    name: Local-Parity Verification (macos-15)
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          name: jankurai-report
-          path: ${{ steps.quality.outputs.report-directory }}
+          persist-credentials: false
+      - uses: ./.github/actions/check
+        with:
+          lane: verify

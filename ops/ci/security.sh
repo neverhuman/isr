@@ -12,7 +12,8 @@ bash ops/ci/lockfile-trust.sh
 bash ops/ci/hygiene.sh
 
 echo "[ci:security] verifying GitHub Actions are SHA-pinned..."
-if grep -rnE '^\s*uses:\s*[^@]+@(main|master|v[0-9]+|stable)\b' .github/workflows/ 2>/dev/null; then
+if grep -rhE '^[[:space:]]*(-[[:space:]]+)?uses:[[:space:]]+' .github/workflows/ .github/actions/ |
+  grep -Ev 'uses:[[:space:]]+(\./[^[:space:]]+|[^@[:space:]]+@[[:xdigit:]]{40})([[:space:]]|$)'; then
   echo "[ci:security] mutable GitHub Action reference detected; pin to full 40-char SHA" >&2
   exit 1
 fi

@@ -1,0 +1,73 @@
+name: ISR verification
+description: Run one verification lane on the selected native platform
+inputs:
+  lane:
+    description: reflex, verify, security or jankurai
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Set up Node 24
+      if: inputs.lane == 'verify' || inputs.lane == 'security'
+      uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+      with:
+        node-version: 24
+        package-manager-cache: false
+
+    - name: Install Linux audio headers (ALSA)
+      if: inputs.lane == 'verify' && runner.os == 'Linux'
+      shell: bash
+      run: |
+        if ! pkg-config --exists alsa; then
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+        fi
+
+    - name: Install Rust toolchain
+      if: inputs.lane == 'verify'
+      uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      with:
+        components: rustfmt, clippy
+
+    - name: Fingerprint compiler
+      if: inputs.lane == 'verify' || inputs.lane == 'reflex'
+      id: compiler
+      shell: bash
+      run: echo "version=$(rustc -Vv | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/cache@0400d5f644dc74513175e3cd8d07132dd4860809 # v4.2.4
+      if: inputs.lane == 'verify' || inputs.lane == 'reflex'
+      with:
+        path: |
+          ~/.cargo/registry
+          ~/.cargo/git/db
+          target/debug
+        key: ${{ inputs.lane }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.compiler.outputs.version }}-${{ hashFiles('Cargo.lock', 'Cargo.toml', 'crates/*/Cargo.toml') }}
+
+    - name: Offline-capable command and evidence tests
+      if: inputs.lane == 'reflex'
+      shell: bash
+      run: bash ops/ci/reflex-fast.sh
+
+    - name: Run security lane
+      if: inputs.lane == 'security'
+      shell: bash
+      run: bash ops/ci/security.sh
+
+    - name: Run canonical quality gates
+      if: inputs.lane == 'verify'
+      shell: bash
+      run: bash ops/ci/quality-gates.sh
+
+    - uses: neverhuman/jankurai-action@768c93397906210e89029398ef93d41fb810df01
+      id: quality
+      if: inputs.lane == 'jankurai'
+      with:
+        mode: advisory
+        fail-under: '0'
+
+    - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      if: always() && inputs.lane == 'jankurai' && steps.quality.outputs.report-directory != ''
+      with:
+        name: jankurai-report
+        path: ${{ steps.quality.outputs.report-directory }}
