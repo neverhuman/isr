@@ -132,7 +132,8 @@ impl VoiceOrchestrator {
         prediction: Option<Prediction>,
         app: &mut AppState,
     ) -> bool {
-        if app.editor.is_some()
+        if isr_runtime::is_session_query(input)
+            || app.editor.is_some()
             || self
                 .runtime
                 .as_ref()
@@ -269,7 +270,7 @@ impl VoiceOrchestrator {
             // practice audio belong to the independent playground manifest.
             let receipt = rt.tape().append(
                 self.session_id.clone(),
-                self.session_id.clone(),
+                self.conversation_id.clone(),
                 Some(turn.clone()),
                 self.sink.current_gen(),
                 "instant",

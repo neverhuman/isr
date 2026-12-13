@@ -1,10 +1,16 @@
-# ISR v2.0.0 candidate — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
+# ISR v2.1.0-rc.1 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
 [![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
 
 > Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md) · Roadmap (`v1.1+`): [`docs/roadmap.md`](docs/roadmap.md)
 
 A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v6.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`main@f2357ba0`, `v6.2.0` `W1440`-ready engine + `v6.1.0` "Kestrel" 48 kHz bundle), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+
+## Session memory and two-model answers
+
+Ask “What are we working on?”, “What did we decide?”, “What's still open?” or “Previous session summary”. ISR answers supported questions from recent local turns. Trusted local agents can read a cited handoff through a separate opt-in endpoint. The normal 4B launcher works without a second model.
+
+For hard questions, the candidate supports a separate 35B MLX service, a single interruptible acknowledgment and streamed answers. Use “Think carefully” followed by a question to request it, or “Quick answer” to stay on 4B. Read the [engineering study, measurements and setup guide](docs/session-memory-and-reasoning.md) before enabling a local worker or SSH forward. This is a release candidate pending the [release gates](docs/release.md).
 
 ## Engineering hub
 

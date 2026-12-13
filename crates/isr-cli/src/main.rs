@@ -922,7 +922,7 @@ fn run_do_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), String>
     if utterance.is_empty() {
         return Err("usage: isr do \"<natural language command>\"".to_owned());
     }
-    if isr_tools::match_reflex(&utterance).is_none() {
+    if !isr_runtime::is_session_query(&utterance) && isr_tools::match_reflex(&utterance).is_none() {
         if let Some(entry) = commands::lookup(&utterance)? {
             println!("{}", commands::answer(&entry, false)?);
             return Ok(());

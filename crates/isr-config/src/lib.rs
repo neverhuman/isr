@@ -496,7 +496,7 @@ fn default_providers() -> BTreeMap<String, ProviderSpec> {
         ProviderSpec {
             kind: "openai_compat".to_owned(),
             url: Some("http://127.0.0.1:18902/v1".to_owned()),
-            model: "local/qwen3-30b-a3b".to_owned(),
+            model: "mlx-community/Qwen3.5-35B-A3B-4bit".to_owned(),
             key: None,
             locality: ProviderLocality::Loopback,
             allow_cloud: false,
