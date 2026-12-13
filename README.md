@@ -1,10 +1,16 @@
-# ISR v2.0.0 candidate — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
+# ISR v2.1.0-rc.1 — J.A.R.V.I.S. Main Hub (Full-Duplex Rust + TypeScript Voice Runtime, MCP Hub & Forge)
 
 [![CI](https://github.com/neverhuman/isr/actions/workflows/ci.yml/badge.svg)](https://github.com/neverhuman/isr/actions/workflows/ci.yml)
 
 > Agent entrypoint & engineering rules: [`AGENTS.md`](AGENTS.md) · Architecture: [`docs/architecture.md`](docs/architecture.md) · Testing & CI: [`docs/testing.md`](docs/testing.md) · Release process: [`docs/release.md`](docs/release.md) · Roadmap (`v1.1+`): [`docs/roadmap.md`](docs/roadmap.md)
 
 A local-first, full-duplex **Rust + TypeScript** voice hub, live **OKLCH constraint-solved product UI engine**, bidirectional **MCP `2026-07-28` hub**, 6-lane hash-chained **Tape ledger**, **Critic v2**, and **Forge** fine-tuning stack pinning [`neverhuman/jsr`](https://github.com/neverhuman/jsr) (`v6.2.0`) and [`neverhuman/xsr`](https://github.com/neverhuman/xsr) (`main@f2357ba0`, `v6.2.0` `W1440`-ready engine + `v6.1.0` "Kestrel" 48 kHz bundle), verified against the [Jankurai Repository Quality Gate](https://github.com/neverhuman/jankurai-action) (`bash ops/ci/quality-gates.sh`).
+
+## Session memory and two-model answers
+
+Ask “What are we working on?”, “What did we decide?”, “What's still open?” or “Previous session summary”. ISR answers supported questions from recent local turns. Trusted local agents can read a cited handoff through a separate opt-in endpoint. The normal 4B launcher works without a second model.
+
+For hard questions, the candidate supports a separate 35B MLX service, a single interruptible acknowledgment and streamed answers. Use “Think carefully” followed by a question to request it, or “Quick answer” to stay on 4B. Read the [engineering study, measurements and setup guide](docs/session-memory-and-reasoning.md) before enabling a local worker or SSH forward. This is a release candidate pending the [release gates](docs/release.md).
 
 ## Engineering hub
 
@@ -31,7 +37,7 @@ Read the [hub operator guide](docs/hub.md) to inspect authenticated feeds, revie
 - **World State v2 + 128-Deep Universal Undo + Zero-Poll Watches (`isr-state`):** Candidate-driven O(k) inverted-index digest compiler (`compile_digest_v2`), transactional `commit_tx` with instant `undo that` / `redo`, and synchronous Rust predicate watches (`watch.add`).
 - **Tier-0 `< 100 us` Reflex Engine & ~42 Real Built-In Actions (`isr-tools` + `isr-runtime`):** Instant deterministic execution for floor control, live theming, universal undo, typed settings, timers, focus mode, deterministic calculator, memory, macros, briefings, zero-leak Private Mode, and Hands-Off Read-Only safety lock (`safety.read_only`)—zero LLM round-trip for reflexes, zero stubs.
 - **Hardened Bidirectional MCP `2026-07-28` Hub (`isr-mcp` + 5 TypeScript MCP Servers):** Loopback `Origin`/`Host` enforcement (anti-DNS-rebinding, no wildcard CORS), optional Bearer auth (`ISR_MCP_TOKEN`), async bounded-timeout MCP calls, plus upgraded `@isr/mcp-dev-workspace` (`repo_pulse`, `code_search`, `git_log_recent`, `run_allowlisted_check`), `@isr/mcp-macos-context`, durable `@isr/mcp-calendar-reminders`, real-telemetry `@isr/mcp-fleet-monitor`, and DNS-resolved IPv4+IPv6 SSRF-hardened `@isr/mcp-web-research`.
-- **JARVIS TUI v2 & OKLCH-Synced Studio v2:** Command Palette (`Ctrl+P` / `/`), 6-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`, `6:Training`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), protected `PRIVATE` / `READ-ONLY` HUD badges, and `@isr/studio` v2 with live OKLCH Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, and Memory Promotion controls.
+- **JARVIS TUI v2 & OKLCH-Synced Studio v2:** Command Palette (`Ctrl+P` / `/`), 7-tab Studio Inspector (`1:Core`, `2:Actions`, `3:State`, `4:Tape`, `5:Hub`, `6:Training`, `7:Commands`), Second-Channel Approval Modal (`Shift+A` / `Shift+D`), protected `PRIVATE` / `READ-ONLY` HUD badges, and `@isr/studio` v2 with live OKLCH Theme Lab, real Blind A/B Candidate Arena, Approval Inbox, and Memory Promotion controls.
 - **Closed-Loop Causal Learning (`isr-tape`, `isr-critic`, `isr-forge`):** Zero-leak Private Mode, atomic JSONL redaction, periodic `StateSnapshot` checkpoints, `rubrics/default.toml` Critic v2 `LoopOutcome` rewards, and hydrated `mlx_lm.lora` chat SFT (`sft_train.jsonl`, `sft_valid.jsonl` with tool `Call` steps) + real `(chosen, rejected)` DPO preference pairs (`dpo_preferences.jsonl`).
 
 ---
@@ -81,12 +87,18 @@ bash ops/install-training-asr.sh
 
 Press **6**, then **r** to start or retry the local batch. The equivalent command is `isr training-asr`, with `--turn ID` for one record. The TUI refreshes as results arrive. Transcription runs locally and preserves the original model input. See [storage and privacy](docs/training.md#run-local-transcription) and the [25-clip accuracy check](docs/whisper-wer.md) before using scores for review.
 
+### Instant commands
+
+Ask “How many files are in Downloads?” or “How much storage is free?” by voice or with **i**. [Commands](docs/commands.md) includes 30 local actions, nine read-only Admiralty questions and a keyboard-confirmed repository audit. Try `isr commands list` or `isr commands ask "largest files in downloads"` without starting a model.
+
+To teach ISR a pronunciation, connect playground, run `isr commands init` once and press **7** in the TUI. Select the phrase and press **t**. The practice set is independent of conversation training.
+
 ### Interactive TUI v2 Controls
 - **Speak naturally**: Tier-0 Reflex handles instant commands in `< 1 ms`; Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels.
 - **`/` or `Ctrl+P`**: Open the fuzzy **Command Palette** (Light/Dark/Auto, all 8 presets, Undo/Redo, Focus, Brief Me, Private/Read-Only lock).
 - **`u` / `U`**: Universal **Undo / Redo** across themes, settings, and state transactions.
 - **`l` / `F2`**: Instant **Light ↔ Dark** toggle / cycle all **8 OKLCH presets**.
-- **`1`–`6`** switch between Core, Actions, State, Tape, Hub and [Training](docs/training.md). Press **r** in Training to transcribe pending retained clips.
+- **`1`–`7`** switch between Core, Actions, State, Tape, Hub, [Training](docs/training.md) and [Commands](docs/commands.md). Press **r** in Training to transcribe pending retained clips.
 - [Mac response timings](docs/mac-response-latency.md) cover speech end, model latency, Jenny’s first audio and explicit thinking.
 - **`Shift+A` / `Shift+D`**: Approve or Deny pending Second-Channel Policy Gate action cards.
 - **`Space` / `Esc`**: Immediate hard interrupt (logs exact `spoken_text` vs `unspoken_text` to The Tape).

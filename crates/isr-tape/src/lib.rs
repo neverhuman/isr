@@ -8,6 +8,8 @@
 mod clips;
 mod history;
 mod index;
+mod sessions;
+pub use sessions::SessionTurn;
 pub mod training;
 
 pub fn offline_transcript_path(root: &Path, turn_id: &str) -> PathBuf {
@@ -266,6 +268,7 @@ struct TapeInner {
 #[derive(Clone)]
 pub struct TapeStore {
     inner: Arc<Mutex<TapeInner>>,
+    sessions: Arc<Mutex<sessions::SessionWindow>>,
     clip_mutations: Arc<Mutex<()>>,
     bus: broadcast::Sender<TapeEvent>,
     turn_revision: Arc<AtomicU64>,
@@ -337,11 +340,19 @@ impl TapeStore {
             })),
             bus,
             clip_mutations: Arc::default(),
+            sessions: Arc::default(),
             turn_revision: Arc::default(),
             privacy_revision: Arc::default(),
         };
         if !indexed {
             store.rebuild_index()?;
+        } else {
+            let tape = store.inner.lock().map_err(|_| "tape lock".to_owned())?;
+            store
+                .sessions
+                .lock()
+                .map_err(|_| "session lock".to_owned())?
+                .hydrate(&tape.conn)?;
         }
         if let Ok(initial_state) = store.state_at(u64::MAX) {
             if let Ok(mut guard) = store.inner.lock() {
@@ -361,6 +372,10 @@ impl TapeStore {
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
         if enabled != guard.private_mode {
+            self.sessions
+                .lock()
+                .map_err(|_| "session lock")?
+                .privacy(enabled);
             self.privacy_revision.fetch_add(1, Ordering::Release);
         }
         guard.private_mode = enabled;
@@ -478,6 +493,18 @@ impl TapeStore {
                     ckpt = Some(snap_ev);
                 }
             }
+            if matches!(
+                &ev.payload,
+                TapePayload::InputTyped { .. }
+                    | TapePayload::AsrEndpoint { .. }
+                    | TapePayload::TtsPlayed { .. }
+                    | TapePayload::TurnClose { .. }
+            ) {
+                self.sessions
+                    .lock()
+                    .map_err(|_| "session lock")?
+                    .observe(&ev);
+            }
             (ev, ckpt)
         };
 
@@ -545,7 +572,12 @@ impl TapeStore {
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        rebuild_index_locked(&guard)
+        let count = rebuild_index_locked(&guard)?;
+        self.sessions
+            .lock()
+            .map_err(|_| "session lock")?
+            .hydrate(&guard.conn)?;
+        Ok(count)
     }
 
     pub fn query_events(&self, q: &TapeQuery) -> Result<Vec<TapeEvent>, String> {
@@ -985,7 +1017,12 @@ impl TapeStore {
                 params![turn_id, reason, Utc::now().to_rfc3339()],
             )
             .map_err(|e| format!("record tombstone: {e}"))?;
+        self.sessions
+            .lock()
+            .map_err(|_| "session lock")?
+            .forget(turn_id);
         self.privacy_revision.fetch_add(1, Ordering::Release);
+        blobs_to_delete.extend(sessions::dependent_blobs(&guard.conn, turn_id)?);
         match fs::remove_file(offline_transcript_path(&guard.root, turn_id)) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1496,6 +1533,7 @@ fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
             state_writes,
         },
         TapePayload::TtsPlayed {
+            spoken_text,
             played_samples,
             alignment,
             evidence_grade,
@@ -1503,7 +1541,12 @@ fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
             loopback_wer,
             ..
         } => TapePayload::TtsPlayed {
-            spoken_text: m,
+            // Preserve empty delivery when no words were spoken.
+            spoken_text: if spoken_text.is_empty() {
+                String::new()
+            } else {
+                m
+            },
             unspoken_text: String::new(),
             played_samples,
             alignment,

@@ -2,6 +2,20 @@
 
 All notable changes to ISR are documented in this file.
 
+## [2.1.0-rc.1] - 2026-12-13
+
+### Added
+- Local session summaries, focus, decisions, open requests and topic lookup from up to 256 recent closed turns. Includes source IDs for trusted agent reads through the optional loopback session endpoint.
+- Opt-in 4B to 35B routing, explicit quick and deep overrides, interruptible waiting speech, hidden-output filtering and visible answer timing. A second Mac can serve the current question through an explicitly selected SSH forward.
+- Pinned 35B installation on playground, offline startup, VM pressure checks, streaming readiness probes and synthetic evaluation fixtures. See the [engineering report](docs/session-memory-and-reasoning.md).
+
+### Changed
+- CLI and runtime share session and conversation identities. Prompt history is bounded by delivery evidence. Private transitions cancel active responses and redaction removes dependent prompt blobs.
+- WebSocket input is excluded from owner recall and deep escalation. Local console model text is no longer mirrored to bridge clients. Agent reads require a dedicated session token.
+
+### Release status
+- Candidate only. Long-term project tracking, physical end-to-end voice qualification and the full release gates remain open.
+
 ## [2.0.0] - Unreleased
 
 ### Added

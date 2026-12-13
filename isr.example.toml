@@ -29,10 +29,12 @@ model = "mlx-community/Qwen3.5-4B-4bit"
 locality = "loopback"
 thinking = false
 
+# Interactive routing is opt-in via ISR_DEEP_ENABLED=1. Set ISR_DEEP_THINKING=1
+# for the longer response budget. This provider also serves offline reviewers.
 [providers.local_30b]
 kind = "openai_compat"
 url = "http://127.0.0.1:18902/v1"
-model = "local/qwen3-30b-a3b"
+model = "mlx-community/Qwen3.5-35B-A3B-4bit"
 locality = "loopback"
 thinking = true
 

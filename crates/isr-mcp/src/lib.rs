@@ -148,6 +148,9 @@ impl McpServer {
     }
 
     fn dispatch_reflex(&self, utt: &str) -> Result<Value, String> {
+        if isr_runtime::is_session_query(utt) {
+            return Err("Session queries require a separate owner channel".into());
+        }
         if isr_tools::match_reflex(utt).is_some_and(|action| {
             matches!(
                 action.tool_name.as_str(),
@@ -524,10 +527,11 @@ pub async fn serve_http_with_auth(
         .await
         .map_err(|e| format!("bind MCP HTTP {bind_addr}: {e}"))?;
     // Opt in only on a dedicated loopback listener and with a distinct owner credential.
-    let editor_token = std::env::var("ISR_EDITOR_TOKEN").ok().filter(|secret| {
-        listener.local_addr().is_ok_and(|a| a.ip().is_loopback())
-            && valid_editor_token(secret, bearer_token.as_deref())
-    });
+    let loopback = listener.local_addr().is_ok_and(|a| a.ip().is_loopback());
+    let editor = std::env::var("ISR_EDITOR_TOKEN").ok();
+    let session = std::env::var("ISR_SESSION_TOKEN").ok();
+    let (editor_token, session_token) =
+        owner_tokens(loopback, editor, session, bearer_token.as_deref());
     let server = McpServer::new(rt.clone(), "mcp:http");
     loop {
         let (stream, _) = listener
@@ -538,8 +542,17 @@ pub async fn serve_http_with_auth(
         let rt_clone = rt.clone();
         let tok = bearer_token.clone();
         let owner = editor_token.clone();
+        let recall = session_token.clone();
         tokio::spawn(async move {
-            let _ = handle_http_conn(stream, srv, rt_clone, tok.as_deref(), owner.as_deref()).await;
+            let _ = handle_http_conn(
+                stream,
+                srv,
+                rt_clone,
+                tok.as_deref(),
+                owner.as_deref(),
+                recall.as_deref(),
+            )
+            .await;
         });
     }
 }
@@ -585,7 +598,22 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-fn valid_editor_token(secret: &str, mcp: Option<&str>) -> bool {
+// A shared editor/session credential disables both channels, so a read-only
+// session agent can never use its key to modify an owner document.
+fn owner_tokens(
+    loopback: bool,
+    editor: Option<String>,
+    session: Option<String>,
+    mcp: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    if !loopback || editor.as_deref().map(str::trim) == session.as_deref().map(str::trim) {
+        return (None, None);
+    }
+    let allowed = |s: &String| valid_owner_token(s, mcp.map(str::trim));
+    (editor.filter(allowed), session.filter(allowed))
+}
+
+fn valid_owner_token(secret: &str, mcp: Option<&str>) -> bool {
     (32..=256).contains(&secret.len())
         && secret.bytes().all(|b| b.is_ascii_graphic())
         && Some(secret) != mcp
@@ -598,13 +626,50 @@ struct EditorCommand {
     text: String,
 }
 
-// The owner channel is never registered as an MCP tool or exposed via CORS.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SessionQuery {
+    query: String,
+}
+
+// Read only the live runtime. No new Tape writer, generic tool execution,
+// model call, mutation or client-selected principal is involved.
+fn owner_session(rt: &RuntimeHandle, body: &[u8]) -> (u16, String) {
+    let invalid = || (400, r#"{"error":"invalid_request"}"#.to_owned());
+    // Serde also accepts struct fields positionally in JSON arrays.
+    if !body.trim_ascii_start().starts_with(b"{") {
+        return invalid();
+    }
+    let Ok(request) = serde_json::from_slice::<SessionQuery>(body) else {
+        return invalid();
+    };
+    if request.query.trim().is_empty()
+        || request.query.len() > 256
+        || request.query.chars().any(char::is_control)
+    {
+        return invalid();
+    }
+    let private = || rt.is_private_mode() != Ok(false) || rt.tape().is_private_mode() != Ok(false);
+    let denied = || (403, r#"{"error":"private"}"#.to_owned());
+    if private() {
+        return denied();
+    }
+    match rt.session_recall(&request.query) {
+        Ok(Some(answer)) if answer.kind == "private" || private() => denied(),
+        Ok(Some(answer)) => (200, json!(answer).to_string()),
+        Ok(None) => (400, r#"{"error":"unsupported_query"}"#.into()),
+        Err(_) => (409, r#"{"error":"session_unavailable"}"#.into()),
+    }
+}
+
+// The owner channels are never registered as MCP tools or exposed via CORS.
 async fn handle_http_conn(
     stream: TcpStream,
     server: McpServer,
     rt: RuntimeHandle,
     expected_token: Option<&str>,
     owner_token: Option<&str>,
+    session_token: Option<&str>,
 ) -> Result<(), String> {
     let mut reader = AsyncBufReader::new(stream);
     let mut request_line = String::new();
@@ -636,6 +701,7 @@ async fn handle_http_conn(
             break;
         }
         if let Some((k, v)) = hdr.split_once(':') {
+            malformed |= k.trim() != k;
             let val = v.trim();
             if k.eq_ignore_ascii_case("content-length") {
                 malformed |= length.is_some();
@@ -656,9 +722,10 @@ async fn handle_http_conn(
     }
 
     let content_length = length.unwrap_or_default();
-    if path == "/owner/editor" {
+    if matches!(path, "/owner/editor" | "/owner/session") {
+        let session = path == "/owner/session";
         let stream = reader.get_mut();
-        let Some(secret) = owner_token else {
+        let Some(secret) = (if session { session_token } else { owner_token }) else {
             return write_json_response(stream, 404, r#"{"error":"disabled"}"#, None).await;
         };
         let local = stream.local_addr().map_err(|e| e.to_string())?;
@@ -679,6 +746,21 @@ async fn handle_http_conn(
         let invalid = r#"{"error":"invalid_request"}"#;
         if malformed || content_length > 20 * 1024 {
             return write_json_response(stream, 400, invalid, None).await;
+        }
+        if session {
+            if method != "POST"
+                || content_type.as_deref() != Some("application/json")
+                || !(1..=1024).contains(&content_length)
+            {
+                return write_json_response(stream, 400, invalid, None).await;
+            }
+            let mut body = vec![0; content_length];
+            reader
+                .read_exact(&mut body)
+                .await
+                .map_err(|e| e.to_string())?;
+            let (status, response) = owner_session(&rt, &body);
+            return write_json_response(reader.get_mut(), status, &response, None).await;
         }
         let result = match method {
             "GET" if content_length == 0 => rt.editor_request(None, None),
@@ -977,6 +1059,9 @@ fn outward_resource_definitions() -> Value {
 }
 
 #[cfg(test)]
+mod session_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use isr_config::LayeredConfig;
@@ -1074,9 +1159,9 @@ mod tests {
         let server = McpServer::new(rt.clone(), "mcp:http");
         let mcp = "a".repeat(32);
         let owner = "b".repeat(32);
-        assert!(!valid_editor_token(&mcp, Some(&mcp)));
-        assert!(!valid_editor_token("short", None));
-        assert!(valid_editor_token(&owner, Some(&mcp)));
+        assert!(!valid_owner_token(&mcp, Some(&mcp)));
+        assert!(!valid_owner_token("short", None));
+        assert!(valid_owner_token(&owner, Some(&mcp)));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/owner/editor", listener.local_addr().unwrap());
         let secret = owner.clone();
@@ -1090,6 +1175,7 @@ mod tests {
                     rt.clone(),
                     Some(&regular),
                     (i > 0).then_some(secret.as_str()),
+                    None,
                 )
                 .await
                 .unwrap();
@@ -1246,6 +1332,7 @@ mod tests {
                         stream,
                         McpServer::new(rt_srv.clone(), "studio"),
                         rt_srv.clone(),
+                        None,
                         None,
                         None,
                     )

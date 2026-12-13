@@ -17,6 +17,7 @@ import argparse
 import json
 import logging
 import sys
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -234,6 +235,68 @@ class ToggleAPIHandler(APIHandler):
         self.wfile.write(json.dumps(response).encode())
 
 
+class FixedChatHandler(APIHandler):
+    """Expose a single resident text model to one local streaming client."""
+
+    _slot = threading.BoundedSemaphore(1)
+
+    def handle_models_request(self):
+        name = self.response_generator.cli_args.fixed_model_id
+        self._set_completion_headers(200)
+        self.end_headers()
+        self.wfile.write(json.dumps({"object": "list", "data": [{"id": name, "object": "model"}]}).encode())
+
+    def do_POST(self):
+        if self.path != "/v1/chat/completions" or self.headers.get("Origin") is not None:
+            self.send_error(403)
+            return
+        length = self.headers.get("Content-Length", "")
+        if not length.isdecimal() or len(length) > 6 or not 0 < int(length) <= 98304:
+            self.send_error(413)
+            return
+        if not self._slot.acquire(blocking=False):
+            self.send_error(429)
+            return
+        try:
+            self.connection.settimeout(10)
+            # mlx-lm 0.32.2 stops the generation context in its streaming
+            # handler's finally block, including when a client disconnects.
+            super().do_POST()
+        except (BrokenPipeError, ConnectionResetError, TimeoutError):
+            pass
+        finally:
+            self._slot.release()
+
+    def validate_model_parameters(self):
+        # Reject model, adapter, draft and multimodal overrides *before*
+        # the parent handler can inline URLs or dispatch to ModelProvider.
+        if set(self.body) - {
+            "model", "messages", "stream", "stream_options", "temperature",
+            "max_tokens", "chat_template_kwargs",
+        }:
+            raise ValueError("Unexpected chat parameter")
+        args = self.response_generator.cli_args
+        if self.requested_model != args.fixed_model_id or self.stream is not True:
+            raise ValueError("Expected the resident model with streaming enabled")
+        if type(self.max_tokens) is not int or not 1 <= self.max_tokens <= args.max_tokens:
+            raise ValueError("Invalid token budget")
+        if self.stream_options not in (None, {"include_usage": True}):
+            raise ValueError("Unsupported stream options")
+        kwargs = self.chat_template_kwargs
+        if (not isinstance(kwargs, dict) or set(kwargs) != {"enable_thinking"}
+                or type(kwargs["enable_thinking"]) is not bool):
+            raise ValueError("An explicit boolean thinking mode is required")
+        messages = self.body.get("messages")
+        if not isinstance(messages, list) or not messages or not all(
+            isinstance(m, dict) and set(m) == {"role", "content"}
+            and m["role"] in ("system", "user", "assistant")
+            and isinstance(m["content"], str)
+            for m in messages
+        ):
+            raise ValueError("Expected text messages")
+        super().validate_model_parameters()
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="ISR Toggleable MLX OpenAI-compatible Server (Standard <-> Abliterated)."
@@ -261,6 +324,10 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Optional runtime override for ablation projection scale (default: bundle meta scale)",
+    )
+    parser.add_argument(
+        "--fixed-model-id",
+        help="Serve one preinstalled checkpoint under this exact ID, loopback text chat only",
     )
     parser.add_argument("--adapter-path", type=str, default=None)
     parser.add_argument("--host", type=str, default="127.0.0.1")
@@ -304,7 +371,18 @@ def build_parser() -> argparse.ArgumentParser:
 def main() -> int:
     parser = build_parser()
     args = parser.parse_args()
-    args.model = resolve_model_preset(args.model)
+    if args.fixed_model_id:
+        if (args.host != "127.0.0.1" or args.trust_remote_code or args.adapter_path
+                or args.draft_model or not Path(args.model).is_dir()):
+            parser.error("Fixed chat requires an installed local model and literal loopback")
+        args.ws_port = 0
+        args.prompt_cache_size = 0
+        args.allowed_origins = []
+        args.decode_concurrency = args.prompt_concurrency = 1
+        # Upstream debug and bad-JSON logging can include request bodies.
+        args.log_level = "CRITICAL"
+    else:
+        args.model = resolve_model_preset(args.model)
     _ = maybe_set_recommended_wired_limit()
 
     logging.basicConfig(
@@ -312,7 +390,11 @@ def main() -> int:
         format="%(asctime)s - %(levelname)s - %(message)s",
     )
 
-    provider = ToggleAbliterationModelProvider(args)
+    if args.fixed_model_id:
+        provider = ModelProvider(args)
+        provider._model_map[args.fixed_model_id] = args.model
+    else:
+        provider = ToggleAbliterationModelProvider(args)
     prompt_cache = LRUPromptCache(provider.cli_args.prompt_cache_size)
     response_generator = ResponseGenerator(provider, prompt_cache)
 
@@ -326,7 +408,7 @@ def main() -> int:
         args.port,
         response_generator,
         server_class=ThreadingHTTPServer,
-        handler_class=ToggleAPIHandler,
+        handler_class=FixedChatHandler if args.fixed_model_id else ToggleAPIHandler,
     )
     return 0
 

@@ -49,16 +49,14 @@ fi
 echo "[isr-mlx] Starting toggleable MLX server on http://${HOST}:${PORT}/v1"
 echo "[isr-mlx] Standard    : ${MODEL} (safeties ON)"
 echo "[isr-mlx] Abliterated : ${MODEL}:abliterated (safeties OFF; press 'a' in ISR TUI to toggle)"
-echo "[isr-mlx] Extra args  : ${EXTRA_ARGS[*]:-} $*"
 
 export PATH="${HOME}/.local/bin:/opt/homebrew/bin:${PATH}"
 
+PYTHON=python3
 if command -v uvx >/dev/null 2>&1; then
-  exec uvx --from mlx-lm python "${REPO_ROOT}/ops/mlx_toggle_server.py" \
-    --model "${MODEL}" --host "${HOST}" --port "${PORT}" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"
-else
-  exec python3 "${REPO_ROOT}/ops/mlx_toggle_server.py" \
-    --model "${MODEL}" --host "${HOST}" --port "${PORT}" \
-    ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"
+  PYTHON="$(uvx --from mlx-lm==0.32.2 python -B -c 'import sys; print(sys.executable)')"
 fi
+exec "$PYTHON" -B "${REPO_ROOT}/ops/mlx_toggle_server.py" \
+  --model "${MODEL}" --host "${HOST}" --port "${PORT}" \
+  --chat-template-args '{"enable_thinking":false}' \
+  ${EXTRA_ARGS[@]+"${EXTRA_ARGS[@]}"} "$@"

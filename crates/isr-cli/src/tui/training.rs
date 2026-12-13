@@ -537,6 +537,7 @@ pub(super) fn footer(app: &AppState, p: Palette, width: u16) -> Line<'static> {
             key("r", " run ASR ");
         }
     }
+    key("7", " commands ");
     key("1–5", " tabs ");
     key("Space", " cut ");
     key("p", " private ");

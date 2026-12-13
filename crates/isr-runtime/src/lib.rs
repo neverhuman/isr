@@ -14,6 +14,8 @@ mod gateway;
 mod hub;
 mod memory;
 mod selfstate;
+mod session;
+pub use session::{is_session_query, SessionAnswer};
 mod shortcuts;
 pub use gateway::{Dispatch, PendingReceipt};
 mod link;
@@ -213,7 +215,6 @@ struct RuntimeState {
     memory: PromotionMemory,
     tools: ToolRegistry,
     operations: OperationJournal,
-    history: Vec<ChatMessage>,
     theme_seed: ThemeSeed,
     theme_preview_prev: Option<ThemeSeed>,
     solved_theme: SolvedTheme,
@@ -337,6 +338,7 @@ impl RuntimeHandle {
         let conversation_id = format!("c_{}", Uuid::new_v4().simple());
         let config_sha = cfg.config_sha256()?;
         let mut tools = ToolRegistry::with_builtins();
+        tools.register(session::spec(), true);
 
         // Load VoiceCards from `./tools` if present.
         let tools_dir = Path::new("tools");
@@ -533,7 +535,6 @@ impl RuntimeHandle {
             memory,
             tools,
             operations: OperationJournal::default(),
-            history: Vec::new(),
             theme_seed,
             theme_preview_prev: None,
             solved_theme,
@@ -593,25 +594,6 @@ impl RuntimeHandle {
         if let Ok(mut guard) = self.state.lock() {
             guard.last_spoken_text = spoken.to_owned();
             guard.last_unspoken_text = unspoken.to_owned();
-        }
-    }
-
-    pub fn push_history(&self, user_text: &str, assistant_text: &str) {
-        if let Ok(mut guard) = self.state.lock() {
-            if !user_text.trim().is_empty() {
-                guard
-                    .history
-                    .push(ChatMessage::new(ChatRole::User, user_text));
-            }
-            if !assistant_text.trim().is_empty() {
-                guard
-                    .history
-                    .push(ChatMessage::new(ChatRole::Assistant, assistant_text));
-            }
-            if guard.history.len() > 64 {
-                let excess = guard.history.len() - 64;
-                guard.history.drain(..excess);
-            }
         }
     }
 
@@ -684,6 +666,9 @@ impl RuntimeHandle {
                 .state
                 .lock()
                 .map_err(|_| "runtime mutex poisoned".to_owned())?;
+            if guard.private_mode != enabled {
+                guard.clear_dialogue();
+            }
             guard.private_mode = enabled;
             let _ = guard.settings.set("privacy.private_mode", json!(enabled));
             (
@@ -882,6 +867,16 @@ impl RuntimeHandle {
         low_conf_words: &[TapeWordConfidence],
         codec: CodecKind,
     ) -> Result<ServedPrompt, String> {
+        self.scoped_prompt(utterance, low_conf_words, codec, true)
+    }
+
+    fn scoped_prompt(
+        &self,
+        utterance: &str,
+        low_conf_words: &[TapeWordConfidence],
+        codec: CodecKind,
+        use_owner_memory: bool,
+    ) -> Result<ServedPrompt, String> {
         let editor = self.editor.lock().map_err(|_| "editor lock")?;
         let mut guard = self
             .state
@@ -906,18 +901,28 @@ impl RuntimeHandle {
                     .is_none_or(|src| guard.hub.status(src) == "live")
             },
         );
-        let (fact_ids, facts): (Vec<_>, Vec<_>) = guard
-            .memory
-            .retrieve_facts(utterance, 6)
-            .into_iter()
-            .map(|m| (m.id, m.text))
-            .unzip();
-        let (lesson_ids, lessons): (Vec<_>, Vec<_>) = guard
-            .memory
-            .promoted_lessons()
-            .into_iter()
-            .map(|l| (l.id.clone(), l.text.clone()))
-            .unzip();
+        let privacy_revision = self.tape.turn_revisions().1;
+        let (mut fact_ids, mut facts, mut lesson_ids, mut lessons) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let history = if guard.private_mode || !use_owner_memory {
+            Vec::new()
+        } else {
+            for m in guard.memory.retrieve_facts(utterance, 6) {
+                fact_ids.push(m.id);
+                facts.push(m.text);
+            }
+            for l in guard.memory.promoted_lessons() {
+                lesson_ids.push(l.id.clone());
+                lessons.push(l.text.clone());
+            }
+            session::dialogue(
+                self.tape.session_turns()?.as_ref(),
+                &guard,
+                utterance,
+                &mut fact_ids,
+                &mut facts,
+            )
+        };
         let context = TapePayload::MemoryContext {
             fact_ids,
             lesson_ids,
@@ -935,7 +940,7 @@ impl RuntimeHandle {
             retrieved_tools: &retrieved,
             promoted_lessons: &lessons,
             slow_pinned_state: &digest.slow_pinned,
-            history: &guard.history,
+            history: &history,
             volatile_state_delta: &digest.volatile_delta,
             retrieved_facts: &facts,
             user_utterance: utterance,
@@ -944,6 +949,9 @@ impl RuntimeHandle {
             max_history_turns: 12,
         })
         .map_err(|error| error.to_string())?;
+        if self.tape.turn_revisions().1 != privacy_revision {
+            return Err("Session changed during prompt compilation.".into());
+        }
         // A prompt is not evidence of delivery.
         Ok(ServedPrompt {
             binding: editor.binding(&guard.persona, Some(guard.cards.digest_sha256()))?,
@@ -963,6 +971,11 @@ impl RuntimeHandle {
         cited_seq: Option<u64>,
         turn_id: Option<&str>,
     ) -> Result<Option<ActionReceipt>, String> {
+        if is_session_query(utterance) {
+            return self
+                .session_tool(&json!({"query":utterance}), actor, false)
+                .map(Some);
+        }
         let (action, fired_meta) = if let Some(kernel) = match_reflex(utterance) {
             (Some(kernel), None)
         } else {
@@ -1091,6 +1104,12 @@ impl RuntimeHandle {
                 || (!owner_channel_approved && !matches!(actor, "tui_key" | "user_typed")))
         {
             return Err("Use local owner controls to lift privacy or read-only mode.".into());
+        }
+        if tool_name == "session.recall" {
+            if macro_depth != 0 {
+                return Err("Invoke session recall directly.".into());
+            }
+            return self.session_tool(&args, actor, owner_channel_approved);
         }
         // Handle special tools that need TapeStore / RuntimeHandle directly outside the state mutex.
         if tool_name == "privacy.private_mode" {
@@ -1572,7 +1591,7 @@ impl RuntimeHandle {
     ) -> Result<TurnView, String> {
         let turn_id = format!("t_{}", Uuid::new_v4().simple());
         let trace_id = new_trace_id();
-        let (sid, cid, gen, private_mode) = {
+        let (sid, cid, gen, private_mode, host_directed) = {
             let mut guard = self
                 .state
                 .lock()
@@ -1585,9 +1604,15 @@ impl RuntimeHandle {
                 guard.conversation_id.clone(),
                 guard.generation_id,
                 guard.private_mode,
+                guard.lease_holder.is_some()
+                    || src.starts_with("mcp:")
+                    || matches!(src, "isr-host" | "isr-ws"),
             )
         };
 
+        // A leased writer supplies its own holder string. Never accept it
+        // as local provenance or use its text to select owner memory.
+        let src = if host_directed { "isr-host" } else { src };
         self.tape.append(
             sid.clone(),
             cid.clone(),
@@ -1620,7 +1645,7 @@ impl RuntimeHandle {
             context,
             binding,
             ..
-        } = self.served_prompt(user_text, &[], CodecKind::RouteJson)?;
+        } = self.scoped_prompt(user_text, &[], CodecKind::RouteJson, !host_directed)?;
         self.tape.append(
             sid.clone(),
             cid.clone(),
@@ -1832,15 +1857,9 @@ impl RuntimeHandle {
                 .lock()
                 .map_err(|_| "runtime mutex poisoned".to_owned())?;
             guard.floor.agent = AgentTrack::Idle;
-            guard.last_spoken_text = spoken_text.clone();
-            guard.last_unspoken_text.clear();
-            guard
-                .history
-                .push(ChatMessage::new(ChatRole::User, user_text));
-            if !spoken_text.is_empty() {
-                guard
-                    .history
-                    .push(ChatMessage::new(ChatRole::Assistant, spoken_text));
+            if !private_mode && !guard.private_mode && !host_directed {
+                guard.last_spoken_text = spoken_text.clone();
+                guard.last_unspoken_text.clear();
             }
         }
 
@@ -2839,8 +2858,7 @@ fn execute_builtin_v1(
         }
         "convo.new" => {
             state.conversation_id = format!("c_{}", Uuid::new_v4().simple());
-            state.history.clear();
-            state.last_unspoken_text.clear();
+            state.clear_dialogue();
             Ok(ActionReceipt {
                 ok: true,
                 tool_name: name.to_owned(),

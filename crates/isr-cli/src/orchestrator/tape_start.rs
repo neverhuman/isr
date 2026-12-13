@@ -121,7 +121,6 @@ impl VoiceOrchestrator {
         // Turns created without ownership are transient. Do not carry their
         // text or any in-progress audio into the first recorded prompt.
         if reconnecting {
-            self.history.clear();
             self.training_loader.invalidate();
             self.edit_gate.clear();
         }
@@ -139,6 +138,12 @@ impl VoiceOrchestrator {
                 self.cfg.retain_training_audio || startup.config.audio.retain_audio == "keep";
             asr.capture_evidence(app.training.retain_audio, phones);
         }
+        let Ok((session, conversation, _)) = rt.current_ids() else {
+            app.training.error = Some("Cannot read session identity".into());
+            return;
+        };
+        self.session_id = session;
+        self.conversation_id = conversation;
         self.voice_rx = Some(rt.subscribe_voice());
         if !servers.is_empty() {
             let recovery = hub.clone();

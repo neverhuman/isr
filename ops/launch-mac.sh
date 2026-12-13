@@ -5,6 +5,9 @@
 # 3. Launches the full-duplex ISR voice TUI.
 #
 # Usage:
+#   ./ops/deep-mlx-mac.sh install           # explicit 35B download to playground
+#   ./ops/launch-mac.sh 4b --deep 35b       # opt-in second local MLX process
+#   ./ops/launch-mac.sh 4b --deep tunnel    # existing SSH forward on 127.0.0.1:18902
 #   ./ops/launch-mac.sh                 # defaults to Qwen3.5-4B-4bit (preset 4b), 1.50x TTS speed
 #   ./ops/launch-mac.sh 35b             # Qwen3.5-35B-A3B-4bit (35B MoE, 3B active, ~19 GB)
 #   ./ops/launch-mac.sh 30b             # Qwen3-30B-A3B-Instruct-2507-4bit (30B MoE, 3B active, ~16 GB)
@@ -22,10 +25,11 @@ ISR_BIN="${REPO_ROOT}/target/release/isr"
 
 for arg in "$@"; do
   if [ "${arg}" = "--help" ] || [ "${arg}" = "-h" ]; then
+    echo 'Mac options: --deep 35b (managed), --deep tunnel (existing loopback forward), --ws, --rebuild'
     if [ -x "${ISR_BIN}" ]; then
       exec "${ISR_BIN}" --help
     fi
-    break
+    exit 0
   fi
 done
 
@@ -39,11 +43,18 @@ if [ "${1:-}" = "--" ]; then
 fi
 
 # Also support passing `--model <preset>`, `--fast-model <preset>`, `--rebuild`, or `--ws` as flags.
+DEEP=""
 USE_WS=0
 FORCE_REBUILD=0
 TUI_ARGS=()
 while [ $# -gt 0 ]; do
   case "$1" in
+    --deep)
+      [ "$#" -ge 2 ] || { echo "Choose --deep 35b or --deep tunnel." >&2; exit 2; }
+      [[ "$2" = 35b || "$2" = tunnel ]] || { echo "Choose --deep 35b or --deep tunnel." >&2; exit 2; }
+      DEEP="$2"
+      shift 2
+      ;;
     --ws)
       USE_WS=1
       shift
@@ -77,6 +88,23 @@ done
 
 PORT="${ISR_FAST_PORT:-8080}"
 HOST="${ISR_FAST_HOST:-127.0.0.1}"
+DEEP_PORT="${ISR_DEEP_PORT:-18902}"
+DEEP_MLX="$REPO_ROOT/ops/deep-mlx-mac.sh"
+if [ -n "$DEEP" ]; then
+  # A failed explicit selection must never revive an inherited route.
+  unset ISR_DEEP_URL ISR_DEEP_MODEL ISR_DEEP_TUNNEL ISR_DEEP_ENABLED
+  if [[ "$PRESET" != 4b || "$HOST" != 127.0.0.1 ]]; then
+    echo "[isr-mac] Dual mode expects local 4b and --deep 35b or --deep tunnel." >&2
+    exit 2
+  fi
+  DEEP_MODEL="$("$DEEP_MLX" id)"
+  if ! [[ "$PORT" =~ ^[1-9][0-9]{0,4}$ ]] || [ "$PORT" -gt 65535 ] ||
+     [ "$DEEP_PORT" = "$PORT" ] || [ "$DEEP_PORT" = "${ISR_FAST_WS_PORT:-$((PORT + 1))}" ] ||
+     [ "$DEEP_PORT" = 18910 ] || [ "$DEEP_PORT" = 18911 ]; then
+    echo "[isr-mac] Use a distinct ISR_DEEP_PORT for the second model." >&2
+    exit 2
+  fi
+fi
 JSR_DIR="${ISOSYLL_MODEL:-${HOME}/.local/share/isosyll/model}"
 XSR_DIR="${XSR_MODEL:-${HOME}/.local/share/xsr/model}"
 
@@ -86,20 +114,25 @@ if [ ! -f "${JSR_DIR}/arch.json" ] || [ ! -f "${XSR_DIR}/MANIFEST.json" ]; then
 fi
 
 SERVER_PID=""
-cleanup() {
-  if [ -n "${SERVER_PID}" ] && kill -0 "${SERVER_PID}" 2>/dev/null; then
-    echo ""
-    echo "[isr-mac] Stopping managed mlx_lm.server (pid ${SERVER_PID})..."
-    kill "${SERVER_PID}" 2>/dev/null || true
-    wait "${SERVER_PID}" 2>/dev/null || true
+DEEP_PID=""
+stop_worker() {
+  if [ -n "$1" ] && kill -0 "$1" 2>/dev/null; then
+    kill "$1" 2>/dev/null || true
+    wait "$1" 2>/dev/null || true
   fi
 }
-trap cleanup EXIT INT TERM
+cleanup() {
+  stop_worker "$DEEP_PID"
+  stop_worker "$SERVER_PID"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
-if curl -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+if curl --noproxy '*' --max-time 3 -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
   echo "[isr-mac] Reusing existing OpenAI-compatible server on http://${HOST}:${PORT}/v1"
 else
-  LOG_FILE="${TMPDIR:-/tmp}/isr-mlx-server.log"
+  LOG_FILE="$(mktemp -t isr-mlx-fast.XXXXXXXX)"
   echo "[isr-mac] Starting mlx_lm.server (preset=${PRESET}) -> log: ${LOG_FILE}"
   "${REPO_ROOT}/ops/start-fast-llm-mac.sh" "${PRESET}" >"${LOG_FILE}" 2>&1 &
   SERVER_PID=$!
@@ -107,7 +140,7 @@ else
   echo -n "[isr-mac] Waiting for local fast LLM server"
   READY=0
   for _ in $(seq 1 180); do
-    if curl -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
+    if curl --noproxy '*' --max-time 3 -fsS "http://${HOST}:${PORT}/v1/models" >/dev/null 2>&1; then
       echo " ready!"
       READY=1
       break
@@ -153,6 +186,43 @@ if [ "${USE_WS}" -eq 1 ]; then
   FAST_URL="ws://${HOST}:${WS_PORT}/v1/ws"
 else
   FAST_URL="http://${HOST}:${PORT}/v1"
+fi
+
+start_deep() {
+  if [ "$DEEP" = 35b ]; then
+    "$DEEP_MLX" admit || return 1
+    local log
+    log="$(mktemp -t isr-mlx-deep.XXXXXXXX)" || return 1
+    echo "[isr-mac] Starting an offline 35B worker. Log: $log"
+    "$DEEP_MLX" serve >"$log" 2>&1 &
+    DEEP_PID=$!
+    for _ in $(seq 1 180); do
+      kill -0 "$DEEP_PID" 2>/dev/null || return 1
+      # A busy port cannot silently redirect the local profile to a tunnel.
+      if lsof -nP -a -p "$DEEP_PID" -iTCP:"$DEEP_PORT" -sTCP:LISTEN >/dev/null 2>&1; then
+        break
+      fi
+      sleep 1
+    done
+    lsof -nP -a -p "$DEEP_PID" -iTCP:"$DEEP_PORT" -sTCP:LISTEN >/dev/null 2>&1 || return 1
+  fi
+  "$DEEP_MLX" probe || return 1
+  if [ "$DEEP" = tunnel ]; then
+    export ISR_DEEP_TUNNEL=1
+  fi
+  export ISR_DEEP_URL="http://127.0.0.1:${DEEP_PORT}/v1" ISR_DEEP_MODEL="$DEEP_MODEL"
+  echo "[isr-mac] 4B + 35B ready ($DEEP, port $DEEP_PORT)."
+}
+
+if [ -n "$DEEP" ]; then
+  # Verify the requested fast model before estimating headroom. Never fall
+  # back to a different model on an occupied fast service port.
+  ISR_DEEP_PORT="$PORT" "$DEEP_MLX" probe-fast
+  if ! start_deep; then
+    stop_worker "$DEEP_PID"
+    DEEP_PID=""
+    echo "[isr-mac] 35B unavailable. Continuing with 4B." >&2
+  fi
 fi
 
 # Do not `exec` here so `trap cleanup EXIT` reliably stops our managed mlx_lm.server on TUI exit.

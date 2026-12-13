@@ -546,7 +546,7 @@ export function createStudioServer(options: StudioOptions = {}): http.Server {
     }
     if (req.url === "/health") {
       res.writeHead(200, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ ok: true, version: "2.0.0", isrdUrl }));
+      res.end(JSON.stringify({ ok: true, version: "2.1.0-rc.1", isrdUrl }));
       return;
     }
     if (req.method !== "GET" || !["/", "/docs/persona", "/docs/mission"].includes(req.url ?? "")) {

@@ -1,25 +1,46 @@
-//! Stateful streaming speech sanitizer & route-tag interceptor.
-//!
-//! Ensures XSR never speaks raw `<think>...</think>` blocks, markdown syntax (`**`, `` ` ``, `#`),
-//! or internal `[[ROUTE:...]]` tags even when tags are split arbitrarily across SSE token deltas.
-
+//! Turn-local speech and control demultiplexer. Buffer only an ambiguous
+//! marker suffix, a bounded route frame, or the end of a hidden block.
 use isr_core::RoutedTool;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FilterAction {
-    /// Clean spoken text delta ready to feed directly into `XsrStream::push_text`.
     Speak(String),
-    /// Fast model requested a route/tool call instead of direct speech.
     Route(RoutedTool),
 }
 
-#[derive(Debug, Default)]
+const MAX_ROUTE_BYTES: usize = 4096;
+const CLOSE: &str = "</think>";
+const MARKERS: &[&str] = &[
+    "<think>",
+    CLOSE,
+    "[[",
+    "<tool",
+    "</tool",
+    "<function",
+    "</function",
+    "<|",
+    "<analysis>",
+    "<reasoning>",
+];
+
+#[derive(Default)]
 pub struct SpeechTextFilter {
-    in_think: bool,
     pending: String,
-    in_route: bool,
-    route_buf: String,
-    last_was_space: bool,
+    hidden: bool,
+    last_space: bool,
+    committed: bool,
+    stopped: bool,
+    protocol_error: bool,
+    forbid_routes: bool,
+}
+
+impl std::fmt::Debug for SpeechTextFilter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SpeechTextFilter")
+            .field("hidden", &self.hidden)
+            .field("stopped", &self.stopped)
+            .finish_non_exhaustive()
+    }
 }
 
 impl SpeechTextFilter {
@@ -27,178 +48,169 @@ impl SpeechTextFilter {
         Self::default()
     }
 
-    /// Feed a raw streaming delta from the LLM and return 0+ actions.
+    pub(crate) fn answer_only() -> Self {
+        Self {
+            forbid_routes: true,
+            ..Self::default()
+        }
+    }
+
+    pub(crate) fn stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub(crate) fn malformed(&self) -> bool {
+        self.protocol_error
+    }
+
+    pub(crate) fn awaiting_route(&self) -> bool {
+        self.pending.starts_with("[[")
+    }
+
+    fn reject(&mut self) {
+        self.protocol_error = true;
+        self.stopped = true;
+        self.pending.clear();
+    }
+
+    /// A deep vote must precede any text or tool. Ordinary tool frames retain
+    /// their legacy inline ordering and still require the runtime policy gate.
     pub fn push(&mut self, delta: &str) -> Vec<FilterAction> {
-        self.pending.push_str(delta);
-        self.drain(false)
-    }
-
-    /// Flush any buffered tail at end of stream.
-    pub fn finish(&mut self) -> Vec<FilterAction> {
-        self.drain(true)
-    }
-
-    fn drain(&mut self, eof: bool) -> Vec<FilterAction> {
         let mut actions = Vec::new();
-        let mut speak_out = String::new();
-
-        loop {
-            if self.in_think {
-                if let Some(idx) = self.pending.find("</think>") {
-                    self.pending.drain(..idx + "</think>".len());
-                    self.in_think = false;
+        if self.stopped {
+            return actions;
+        }
+        self.pending.push_str(delta);
+        while !self.pending.is_empty() {
+            if self.hidden {
+                if let Some(i) = self.pending.find(CLOSE) {
+                    self.pending.drain(..i + CLOSE.len());
+                    self.hidden = false;
                     continue;
                 }
-                // Keep at most 8 bytes in case `</think>` spans chunks.
-                if !eof && self.pending.len() > 8 {
-                    let cut = floor_char_boundary(&self.pending, self.pending.len() - 8);
-                    self.pending.drain(..cut);
-                } else if eof {
-                    self.pending.clear();
-                }
+                let discard = self.pending.len() - partial_suffix(&self.pending, &[CLOSE]);
+                self.pending.drain(..discard);
                 break;
             }
-
-            if self.in_route {
-                if let Some(end) = self.pending.find("]]") {
-                    self.route_buf.push_str(&self.pending[..end]);
-                    self.pending.drain(..end + 2);
-                    self.in_route = false;
-                    if let Some(tool) = parse_route_payload(&self.route_buf) {
-                        if !speak_out.is_empty() {
-                            actions.push(FilterAction::Speak(std::mem::take(&mut speak_out)));
-                        }
-                        actions.push(FilterAction::Route(tool));
-                    }
-                    self.route_buf.clear();
-                    continue;
-                }
-                if eof {
-                    // Incomplete route tag at EOF -> drop cleanly rather than speaking brackets.
-                    self.pending.clear();
-                    self.route_buf.clear();
-                    self.in_route = false;
-                } else if self.pending.len() > 2 {
-                    let cut = floor_char_boundary(&self.pending, self.pending.len() - 2);
-                    self.route_buf.push_str(&self.pending[..cut]);
-                    self.pending.drain(..cut);
-                }
-                break;
-            }
-
-            // Look for earliest special marker: `<think>` or `[[ROUTE:`
-            let next_think = self.pending.find("<think>");
-            let next_route = self.pending.find("[[ROUTE:");
-            let earliest = match (next_think, next_route) {
-                (Some(a), Some(b)) => Some((a.min(b), a <= b)),
-                (Some(a), None) => Some((a, true)),
-                (None, Some(b)) => Some((b, false)),
-                (None, None) => None,
-            };
-
-            if let Some((pos, is_think)) = earliest {
-                if pos > 0 {
-                    let prefix = self.pending[..pos].to_owned();
-                    self.sanitize_append(&prefix, &mut speak_out);
-                }
-                if is_think {
-                    self.pending.drain(..pos + "<think>".len());
-                    self.in_think = true;
-                } else {
-                    self.pending.drain(..pos + "[[ROUTE:".len());
-                    self.in_route = true;
-                    self.route_buf.clear();
-                }
+            if self.pending.starts_with("<think>") {
+                self.pending.drain(.."<think>".len());
+                self.hidden = true;
                 continue;
             }
-
-            if eof {
-                if !self.pending.is_empty() {
-                    let rest = std::mem::take(&mut self.pending);
-                    self.sanitize_append(&rest, &mut speak_out);
+            if self.awaiting_route() {
+                if self.forbid_routes {
+                    self.reject();
+                    break;
                 }
+                let Some(end) = self.pending.find("]]") else {
+                    if self.pending.len() > MAX_ROUTE_BYTES {
+                        self.reject();
+                    }
+                    break;
+                };
+                let Some(tool) = parse_frame(&self.pending[..end]) else {
+                    self.reject();
+                    break;
+                };
+                self.pending.drain(..end + 2);
+                if matches!(tool.name.as_str(), "think" | "escalate_deep") {
+                    // Drop everything after a vote, including a second route
+                    // or a speculative answer in the same HTTP chunk.
+                    if !self.committed {
+                        actions.push(FilterAction::Route(tool));
+                    }
+                    self.pending.clear();
+                    self.stopped = true;
+                    break;
+                }
+                self.committed = true;
+                actions.push(FilterAction::Route(tool));
+                continue;
+            }
+            let first = MARKERS.iter().filter_map(|m| self.pending.find(m)).min();
+            if first == Some(0) {
+                // Native tools, stray closing tags and reserved control tokens
+                // are never a spoken answer or an authorized invocation.
+                self.reject();
                 break;
             }
-
-            // Hold back only a short suffix if it could be the start of `<think>` or `[[ROUTE:`.
-            let hold = partial_marker_suffix_len(&self.pending);
-            if self.pending.len() > hold {
-                let emit_end = floor_char_boundary(&self.pending, self.pending.len() - hold);
-                if emit_end > 0 {
-                    let slice = self.pending[..emit_end].to_owned();
-                    self.pending.drain(..emit_end);
-                    self.sanitize_append(&slice, &mut speak_out);
+            let n = first
+                .unwrap_or_else(|| self.pending.len() - partial_suffix(&self.pending, MARKERS));
+            if n == 0 {
+                break;
+            }
+            let mut speech = String::new();
+            for ch in self.pending.drain(..n) {
+                if ch.is_whitespace() {
+                    if self.committed && !self.last_space {
+                        speech.push(' ');
+                        self.last_space = true;
+                    }
+                } else if !ch.is_control() {
+                    self.committed = true;
+                    if !matches!(ch, '*' | '`' | '#' | '_' | '~') {
+                        self.last_space = false;
+                        speech.push(ch);
+                    }
                 }
             }
-            break;
-        }
-
-        if !speak_out.is_empty() {
-            actions.push(FilterAction::Speak(speak_out));
+            if !speech.is_empty() {
+                actions.push(FilterAction::Speak(speech));
+            }
         }
         actions
     }
 
-    fn sanitize_append(&mut self, raw: &str, out: &mut String) {
-        for ch in raw.chars() {
-            match ch {
-                '*' | '`' | '#' | '_' | '~' => continue,
-                '\n' | '\r' | '\t' | ' ' => {
-                    if !self.last_was_space {
-                        out.push(' ');
-                        self.last_was_space = true;
-                    }
-                }
-                _ => {
-                    out.push(ch);
-                    self.last_was_space = false;
-                }
-            }
+    /// Any pending suffix is an incomplete control. Never speak it at EOF.
+    pub fn finish(&mut self) -> Vec<FilterAction> {
+        if !self.pending.is_empty() || self.hidden {
+            self.reject();
         }
+        Vec::new()
     }
 }
 
-fn partial_marker_suffix_len(s: &str) -> usize {
-    const MARKERS: [&str; 2] = ["<think>", "[[ROUTE:"];
-    let mut best = 0usize;
-    for marker in MARKERS {
-        let max_len = s.len().min(marker.len().saturating_sub(1));
-        for len in 1..=max_len {
-            if s.ends_with(&marker[..len]) {
-                best = best.max(len);
-            }
-        }
-    }
-    best
+pub(crate) fn partial_suffix(s: &str, markers: &[&str]) -> usize {
+    // All markers are ASCII. Never slice incoming text at an arbitrary offset.
+    markers
+        .iter()
+        .map(|m| {
+            (1..m.len())
+                .rev()
+                .find(|&n| s.ends_with(&m[..n]))
+                .unwrap_or(0)
+        })
+        .max()
+        .unwrap_or(0)
 }
 
-fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
-}
-
-fn parse_route_payload(payload: &str) -> Option<RoutedTool> {
-    let trimmed = payload.trim();
-    if trimmed.is_empty() {
+fn parse_frame(frame: &str) -> Option<RoutedTool> {
+    if frame.len() > MAX_ROUTE_BYTES || frame[2..].contains("[[") {
         return None;
     }
-    let (name, arg) = match trimmed.split_once('|') {
-        Some((n, q)) => (n.trim(), q.trim()),
-        None => (trimmed, ""),
-    };
-    if name.is_empty() {
+    let payload = frame.strip_prefix("[[ROUTE:")?;
+    let (name, raw) = payload.split_once('|').unwrap_or((payload, ""));
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|x| x.is_ascii_alphanumeric() || b"._-".contains(&x))
+    {
         return None;
     }
-    let arguments = if arg.starts_with('{') && arg.ends_with('}') {
-        match serde_json::from_str::<serde_json::Value>(arg) {
-            Ok(v) if v.is_object() => v,
-            _ => serde_json::json!({ "query": arg }),
+    let arg = raw.trim();
+    let arguments = match name {
+        // The caller owns the original user request, never a paraphrase.
+        "think" if payload != "think|" => return None,
+        "escalate_deep" if !payload.contains('|') => return None,
+        "think" | "escalate_deep" => serde_json::json!({"query": ""}),
+        _ if arg.starts_with('{') => {
+            let value: serde_json::Value = serde_json::from_str(arg).ok()?;
+            if !value.is_object() {
+                return None;
+            }
+            value
         }
-    } else {
-        serde_json::json!({ "query": arg })
+        _ => serde_json::json!({"query": arg}),
     };
     Some(RoutedTool {
         name: name.to_owned(),
@@ -210,73 +222,85 @@ fn parse_route_payload(payload: &str) -> Option<RoutedTool> {
 mod tests {
     use super::*;
 
+    fn feed(chunks: &[&str]) -> (String, Vec<RoutedTool>, bool) {
+        let mut f = SpeechTextFilter::new();
+        let mut text = String::new();
+        let mut tools = Vec::new();
+        for chunk in chunks {
+            for a in f.push(chunk) {
+                match a {
+                    FilterAction::Speak(s) => text.push_str(&s),
+                    FilterAction::Route(tool) => tools.push(tool),
+                }
+            }
+        }
+        assert!(f.finish().is_empty());
+        (text, tools, f.malformed())
+    }
+
     #[test]
     fn strips_split_think_tags_and_markdown() {
-        let mut f = SpeechTextFilter::new();
-        let chunks = [
+        let (text, tools, bad) = feed(&[
             "<thi",
-            "nk>internal chain of thought</th",
+            "nk>hidden 🚗</th",
             "ink> **Hello**, `world`!\n- Ready.",
-        ];
-        let mut spoken = String::new();
-        for c in chunks {
-            for act in f.push(c) {
-                if let FilterAction::Speak(s) = act {
-                    spoken.push_str(&s);
-                }
-            }
-        }
-        for act in f.finish() {
-            if let FilterAction::Speak(s) = act {
-                spoken.push_str(&s);
-            }
-        }
-        assert_eq!(spoken.trim(), "Hello, world! - Ready.");
+        ]);
+        assert_eq!(text.trim(), "Hello, world! - Ready.");
+        assert!(tools.is_empty() && !bad);
     }
 
     #[test]
-    fn intercepts_split_route_tag_without_speaking_it() {
-        let mut f = SpeechTextFilter::new();
-        let chunks = [
-            "Let me check. [[ROU",
-            "TE:escalate_deep|explain quantum error correction]]",
-        ];
-        let mut spoken = String::new();
-        let mut routes = Vec::new();
-        for c in chunks {
-            for act in f.push(c) {
-                match act {
-                    FilterAction::Speak(s) => spoken.push_str(&s),
-                    FilterAction::Route(r) => routes.push(r),
-                }
+    fn leading_vote_once_for_all_splits() {
+        for tag in ["[[ROUTE:think|]]", "[[ROUTE:escalate_deep|replace me]]"] {
+            let raw = format!("  \n{tag}[[ROUTE:memory_save|bad]]discard");
+            for i in 0..=raw.len() {
+                let (text, tools, bad) = feed(&[&raw[..i], &raw[i..]]);
+                assert!(text.is_empty() && !bad);
+                assert_eq!(tools.len(), 1);
+                assert!(matches!(tools[0].name.as_str(), "think" | "escalate_deep"));
+                assert_eq!(tools[0].arguments["query"], "");
             }
         }
-        for act in f.finish() {
-            match act {
-                FilterAction::Speak(s) => spoken.push_str(&s),
-                FilterAction::Route(r) => routes.push(r),
-            }
-        }
-        assert_eq!(spoken.trim(), "Let me check.");
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].name, "escalate_deep");
-        assert_eq!(
-            routes[0].arguments["query"],
-            "explain quantum error correction"
-        );
     }
 
     #[test]
-    fn parses_json_object_route_arguments() {
-        let mut f = SpeechTextFilter::new();
-        let mut routes = Vec::new();
-        for act in f.push("Checking now. [[ROUTE:fleet.get_run_status|{\"node\":\"xbabe2\"}]]") {
-            if let FilterAction::Route(r) = act {
-                routes.push(r);
-            }
+    fn never_switch_after_speech_or_action() {
+        let (text, tools, bad) = feed(&["Answer. [[ROU", "TE:think|]]Another answer"]);
+        assert_eq!(text.trim(), "Answer.");
+        assert!(tools.is_empty() && !bad);
+        let (_, tools, _) = feed(&["[[ROUTE:get_time|]][[ROUTE:think|]]"]);
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "get_time");
+    }
+
+    #[test]
+    fn parses_inline_json_object_route_arguments() {
+        let (text, tools, bad) =
+            feed(&["Checking now. [[ROUTE:fleet.get_run_status|{\"node\":\"unit\"}]]"]);
+        assert!(!bad);
+        assert_eq!(text.trim(), "Checking now.");
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "fleet.get_run_status");
+        assert_eq!(tools[0].arguments["node"], "unit");
+    }
+
+    #[test]
+    fn rejects_bad_or_truncated_control() {
+        for prefix in [
+            "[[ROUTE:think|rewrite]]",
+            "[[ROUTE:escalate_deep]]",
+            "[[ROU",
+            "[[ROUTE:think",
+            "[[oops]]",
+            "<thi",
+            "<tool_call>",
+            "<|im_start|>",
+            "<think>secret",
+        ] {
+            let (text, tools, bad) = feed(&[prefix]);
+            assert!(bad && text.is_empty() && tools.is_empty());
         }
-        assert_eq!(routes.len(), 1);
-        assert_eq!(routes[0].name, "fleet.get_run_status");
-        assert_eq!(routes[0].arguments["node"], "xbabe2");
+        let large = format!("[[ROUTE:think|{}", "x".repeat(MAX_ROUTE_BYTES));
+        assert!(feed(&[&large]).2);
     }
 }

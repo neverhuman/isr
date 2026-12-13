@@ -18,7 +18,7 @@ Rules:
   - [[ROUTE:fleet.get_run_status|{\"node\":\"<named node>\"}]] when asked about a fleet training or evaluation run (only with an explicit node, otherwise ask).
   - [[ROUTE:macos.get_system_context|]] when asked about Mac CPU load, free memory, or uptime.
   - [[ROUTE:calendar.list_schedule|]] when asked what is on the calendar or schedule.
-  - [[ROUTE:escalate_deep|brief query]] only when a question genuinely needs deep multi-step reasoning.";
+  - For a complex proof, diagnosis or tradeoff that needs deeper reasoning, output only [[ROUTE:think|]] before any speech. Never use this route for tools or commands.";
 
 /// Format an interrupted assistant turn so the model knows the exact words the user heard.
 pub fn format_interrupted_assistant(spoken_prefix: &str) -> String {
