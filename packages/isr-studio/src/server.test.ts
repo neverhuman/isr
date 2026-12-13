@@ -71,3 +71,68 @@ test("owner proxy scopes credentials and forwards one conditional command withou
   assert.equal(await conflict.text(), "");
   assert.deepEqual(seen, ["GET /owner/editor ", "POST /owner/editor " + body]);
 });
+
+test("another surface cannot re-arm Save or move an unsent idea into another draft", async () => {
+  const { runInNewContext } = await import("node:vm");
+  const { mountEditor } = await import("./panels.js");
+  const nodes = new Map<string, ReturnType<typeof makeNode>>();
+  function makeNode(id: string) {
+    return {
+      hidden: false, disabled: false, value: "", textContent: "", dataset: { edit: id },
+      onclick: () => {}, querySelectorAll: () => [element("review changes"), element("save")]
+    };
+  }
+  function element(id: string): ReturnType<typeof makeNode> {
+    if (!nodes.has(id)) nodes.set(id, makeNode(id));
+    return nodes.get(id)!;
+  }
+  const commands: string[] = [];
+  const view = { revision: "one", document: "mission.md", current: "current", additions: "note", review: true };
+  let poll = () => {};
+  const lock = runInNewContext("(" + mountEditor.toString() + ")()", {
+    AbortController,
+    document: { getElementById: element, addEventListener: () => {} },
+    window: { confirm: () => true, addEventListener: () => {}, setInterval: (fn: () => void) => { poll = fn; } },
+    fetch: (_url: string, init: {body?: string}) => {
+      if (init.body) {
+        commands.push((JSON.parse(init.body) as {text: string}).text);
+        view.revision = "two";
+      }
+      return Response.json(view);
+    }
+  }) as () => void;
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  element("owner-key").value = "x".repeat(32);
+  element("unlock").onclick();
+  await flush();
+  assert.equal(element("save").disabled, true);
+  element("review changes").onclick();
+  await flush();
+  assert.equal(element("save").disabled, false);
+  view.revision = "three";
+  poll();
+  await flush();
+  assert.equal(element("save").disabled, true);
+  element("save").onclick();
+  view.document = "personality.md";
+  view.review = false;
+  view.revision = "four";
+  poll();
+  await flush();
+  element("idea").value = "keep this local";
+  view.document = "mission.md";
+  view.revision = "five";
+  poll();
+  await flush();
+  assert.equal(element("actions").disabled, true);
+  element("reload").onclick();
+  await flush();
+  assert.equal(element("idea").value, "");
+  assert.equal(element("unsent").textContent, "keep this local");
+  assert.deepEqual(commands, ["review changes"]);
+  poll();
+  lock();
+  await flush();
+  assert.equal(element("editor-session").hidden, true);
+  for (const id of ["current", "additions", "unsent"]) assert.equal(element(id).textContent, "");
+});

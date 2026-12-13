@@ -94,7 +94,7 @@ export function renderStudioHtml(isrdUrl: string): string {
       <span class="pill" id="kpi-private">Mode: normal</span>
       <button type="button" id="btn-undo">Undo (U)</button>
       <button type="button" id="btn-refresh">Refresh (R)</button>
-      <button type="button" id="btn-private">Toggle Private (P)</button>
+      <button type="button" id="btn-private">Enable Private (P)</button>
     </div>
   </header>
   <main role="main">
@@ -164,7 +164,7 @@ export function renderStudioHtml(isrdUrl: string): string {
     </div>
   </main>
   <script type="module">
-    (${mountEditor.toString()})();
+    const lockEditor = (${mountEditor.toString()})();
     const ISRD = ${JSON.stringify(safeUrl)};
     async function callIsr(name, args = {}) {
       const r = await fetch(ISRD + "/mcp", {
@@ -237,6 +237,8 @@ export function renderStudioHtml(isrdUrl: string): string {
         applySolvedTheme(theme);
         if (health) {
           privateMode = Boolean(health.private_mode);
+          if (privateMode) lockEditor();
+          document.getElementById("btn-private").disabled = privateMode;
           document.getElementById("kpi-seq").textContent = "Tape seq: " + String(health.tape_head_seq ?? 0);
           document.getElementById("kpi-tools").textContent = "Tools: " + String(health.registered_tools ?? 0);
           const privEl = document.getElementById("kpi-private");
@@ -407,7 +409,8 @@ export function renderStudioHtml(isrdUrl: string): string {
       await refresh();
     });
     document.getElementById("btn-private").addEventListener("click", async () => {
-      await callIsr("isr_private_mode", { enabled: !privateMode });
+      lockEditor();
+      await callIsr("isr_private_mode", { enabled: true });
       await refresh();
     });
     document.querySelectorAll("[data-theme-mode]").forEach((btn) => {
@@ -475,7 +478,7 @@ export function renderStudioHtml(isrdUrl: string): string {
       const k = ev.key.toLowerCase();
       if (k === "r") void refresh();
       if (k === "u") { void callIsr("isr_undo", {}).then(refresh); }
-      if (k === "p") { void callIsr("isr_private_mode", { enabled: !privateMode }).then(refresh); }
+      if (k === "p") document.getElementById("btn-private").click();
       if (k === "a") void vote("A");
       if (k === "b") void vote("B");
       if (k === "t") void vote("tie");

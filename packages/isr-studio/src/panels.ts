@@ -1,6 +1,6 @@
 /** Server-rendered owner panel. Document contents arrive only after unlock. */
 export const editorPanel = `
-<section id="editor" aria-labelledby="editor-title">
+<section id="editor" aria-labelledby="editor-title" translate="no" spellcheck="false">
   <h2 id="editor-title">Personality and mission</h2>
   <div id="credentials">
     <label for="owner-key">Owner token</label>
@@ -11,6 +11,10 @@ export const editorPanel = `
     <div class="theme-row">
       <button id="lock">Lock</button><button id="reload">Refresh draft</button>
       <span id="version" class="pill"></span>
+    </div>
+    <div id="held" hidden>
+      Unsent idea from a previous revision. Copy it manually if it still applies.
+      <pre id="unsent"></pre><button id="clear-held">Clear unsent idea</button>
     </div>
     <fieldset id="actions">
       <legend id="document"></legend>
@@ -26,7 +30,7 @@ export const editorPanel = `
         </div>
         <div id="ideas">
           <label for="idea">One idea at a time</label>
-          <input type="text" id="idea" autocomplete="off" maxlength="16383" />
+          <input type="text" id="idea" autocomplete="off" autocorrect="off" spellcheck="false" maxlength="16383" />
           <button id="append">Add idea</button>
           <button data-edit="undo sentence">Undo last idea</button>
         </div>
@@ -34,7 +38,7 @@ export const editorPanel = `
         <span id="review">
           <button data-edit="try it">Try it</button>
           <button data-edit="keep editing">Keep editing</button>
-          <button data-edit="save">Save changes</button>
+          <button id="save" disabled data-edit="save">Save changes</button>
         </span>
         <button data-edit="discard">Discard draft</button>
       </div>
@@ -53,12 +57,13 @@ interface EditorView {
 }
 
 /** Self-contained browser entry point. Never interpolate secrets into the shell. */
-export function mountEditor(): void {
+export function mountEditor(): () => void {
   const el = (id: string) => document.getElementById(id)!;
   const key = el("owner-key") as HTMLInputElement;
   const idea = el("idea") as HTMLInputElement;
   const actions = el("actions") as HTMLFieldSetElement;
   const status = el("impact");
+  const save = el("save") as HTMLButtonElement;
   let token = "";
   let revision = "";
   let pending: AbortController | undefined;
@@ -68,13 +73,23 @@ export function mountEditor(): void {
     pending?.abort();
     pending = undefined;
     token = revision = key.value = idea.value = "";
+    stale = false;
+    save.disabled = el("held").hidden = true;
+    el("unsent").textContent = "";
     for (const name of ["document", "version", "current", "additions"]) el(name).textContent = "";
     el("credentials").hidden = false;
     el("editor-session").hidden = true;
     status.textContent = message;
   }
 
-  function render(view: EditorView) {
+  function render(view: EditorView, command?: string) {
+    // A review made on another surface cannot silently enable local Save.
+    save.disabled = !view.review || !(command === "review changes" || (command === "try it" && !save.disabled));
+    if (view.revision !== revision && idea.value) {
+      el("unsent").textContent = idea.value;
+      el("held").hidden = false;
+      idea.value = "";
+    }
     revision = view.revision;
     stale = actions.disabled = false;
     el("credentials").hidden = true;
@@ -91,7 +106,7 @@ export function mountEditor(): void {
   }
 
   async function request(text?: string, poll = false) {
-    if (!token || (stale && text)) return;
+    if (!token || (stale && text) || (text === "save" && save.disabled)) return;
     if (pending) {
       if (poll || actions.disabled) return;
       pending.abort();
@@ -120,7 +135,7 @@ export function mountEditor(): void {
         return;
       }
       if (text && !el("ideas").hidden && idea.value.trim() === text) idea.value = "";
-      render(view);
+      render(view, text);
     } catch {
       if (!controller.signal.aborted) lock("Connection interrupted. Unlock to check the latest revision before retrying.");
     } finally {
@@ -133,8 +148,15 @@ export function mountEditor(): void {
     key.value = "";
     void request();
   };
+  el("clear-held").onclick = () => {
+    el("unsent").textContent = "";
+    el("held").hidden = true;
+  };
   el("lock").onclick = () => lock("Locked.");
   window.addEventListener("pagehide", () => lock("Locked."));
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden && token) lock("Editor locked while the tab was hidden.");
+  });
   el("reload").onclick = () => void request();
   el("append").onclick = () => {
     const text = idea.value.trim();
@@ -147,6 +169,10 @@ export function mountEditor(): void {
   actions.querySelectorAll<HTMLButtonElement>("[data-edit]").forEach((button) => {
     button.onclick = () => {
       const text = button.dataset.edit!;
+      if (idea.value) {
+        status.textContent = "Add or clear your unsent idea first.";
+        return;
+      }
       if (["restore previous", "discard", "save"].includes(text) && !window.confirm(button.textContent + "?")) return;
       void request(text);
     };
@@ -154,4 +180,5 @@ export function mountEditor(): void {
   window.setInterval(() => {
     if (revision && !document.hidden) void request(undefined, true);
   }, 1000);
+  return () => lock("Editor locked for private mode.");
 }

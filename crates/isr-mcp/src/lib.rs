@@ -266,10 +266,13 @@ impl McpServer {
                     .map(|()| json!({ "id": id, "state": "quarantined" }))
             }
             "isr_private_mode" => {
-                let enabled = args.get("enabled").and_then(Value::as_bool).unwrap_or(true);
-                self.rt
-                    .set_private_mode(enabled, &self.caller_id)
-                    .map(|ev| json!({ "seq": ev.seq, "private_mode": enabled }))
+                if args.get("enabled").and_then(Value::as_bool) != Some(true) {
+                    Err("leaving private mode requires the local owner".into())
+                } else {
+                    self.rt
+                        .set_private_mode(true, &self.caller_id)
+                        .map(|ev| json!({ "seq": ev.seq, "private_mode": true }))
+                }
             }
             "isr_undo" => {
                 let token = args.get("token").cloned();
@@ -329,6 +332,14 @@ impl McpServer {
             }
             "isr_do" => (|| -> Result<Value, String> {
                 let utt = args.get("utterance").and_then(Value::as_str).unwrap_or("");
+                if isr_tools::match_reflex(utt).is_some_and(|action| {
+                    matches!(
+                        action.tool_name.as_str(),
+                        "privacy.private_mode" | "safety.read_only"
+                    ) && action.args.get("enabled").and_then(Value::as_bool) != Some(true)
+                }) {
+                    return Err("unlocking privacy or writes requires the local owner".into());
+                }
                 match self.rt.try_reflex(utt, &self.caller_id, Some(1), None)? {
                     Some(rec) => serde_json::to_value(rec).map_err(|e| e.to_string()),
                     None => Ok(json!({
@@ -865,7 +876,7 @@ fn outward_tool_definitions() -> Value {
         { "name": "isr_memory_quarantine", "description": "Quarantine a memory fact or lesson so it is excluded from prompts.", "inputSchema": { "type": "object", "properties": { "id": { "type": "string" } }, "required": ["id"] } },
         { "name": "isr_memory_search", "description": "Search promoted user facts.", "inputSchema": { "type": "object", "properties": { "query": { "type": "string" }, "limit": { "type": "integer" } } } },
         { "name": "isr_notify", "description": "Offer proactive notification through the Initiative Gate.", "inputSchema": { "type": "object", "properties": { "title": { "type": "string" }, "level": { "type": "string" }, "allow_page": { "type": "boolean" } }, "required": ["title"] } },
-        { "name": "isr_private_mode", "description": "Toggle zero-leak Private Mode on the Tape.", "inputSchema": { "type": "object", "properties": { "enabled": { "type": "boolean" } }, "required": ["enabled"] } },
+        { "name": "isr_private_mode", "description": "Enable Private Mode. Only the local owner can disable it.", "inputSchema": { "type": "object", "properties": { "enabled": { "const": true } }, "required": ["enabled"] } },
         { "name": "isr_say", "description": "Speak concise text through XSR and record on the Tape.", "inputSchema": { "type": "object", "properties": { "text": { "type": "string" }, "priority": { "type": "string" } }, "required": ["text"] } },
         { "name": "isr_state_get", "description": "Read the live World State tree.", "inputSchema": { "type": "object", "properties": {} } },
         { "name": "isr_state_put", "description": "Push a typed value into World State and Tape known lane.", "inputSchema": { "type": "object", "properties": { "path": { "type": "string" }, "value": {}, "priority": { "type": "string" }, "ttl_ms": { "type": "integer" } }, "required": ["path", "value"] } },
@@ -894,6 +905,55 @@ mod tests {
     use super::*;
     use isr_config::LayeredConfig;
     use isr_core::PersonaConfig;
+
+    #[test]
+    fn ordinary_mcp_cannot_read_notes_or_unlock_private_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = LayeredConfig::default();
+        cfg.paths.data_dir = dir.path().display().to_string();
+        let rt = RuntimeHandle::start(cfg, PersonaConfig::default()).unwrap();
+        let mcp = McpServer::new(rt.clone(), "mcp:http");
+        let call = |name: &str, arguments: Value| {
+            mcp.handle_jsonrpc(&json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments }
+        }))
+        };
+        let private_note = "reserved owner detail";
+        for command in [
+            "edit mission",
+            private_note,
+            "review changes",
+            "save",
+            "edit mission",
+            private_note,
+        ] {
+            rt.owner_edit(command, true).unwrap();
+        }
+        for uri in [
+            "isr://persona",
+            "isr://tape/tail",
+            "isr://conversation/current",
+        ] {
+            let resource = mcp.handle_jsonrpc(&json!({
+                "jsonrpc":"2.0", "id":1, "method":"resources/read", "params":{"uri":uri}
+            }));
+            assert!(resource["result"]["contents"].is_array());
+            assert!(!resource.to_string().contains(private_note));
+        }
+        assert_eq!(
+            call("isr_private_mode", json!({"enabled":true}))["result"]["isError"],
+            false
+        );
+        for (tool, args) in [
+            ("isr_private_mode", json!({"enabled":false})),
+            ("isr_do", json!({"utterance":"back on the record"})),
+            ("isr_do", json!({"utterance":"unlock writes"})),
+        ] {
+            assert_eq!(call(tool, args)["result"]["isError"], true);
+            assert!(rt.is_private_mode().unwrap());
+            assert!(rt.editor_request(None, None).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn editor_requires_distinct_loopback_owner_and_exact_revision() {
