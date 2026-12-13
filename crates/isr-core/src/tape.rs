@@ -143,6 +143,12 @@ pub enum TapePayload {
         mic_label: String,
         sink_label: String,
     },
+    /// Active document hashes for a session (no turn ID) or an individual turn.
+    /// A separate event preserves the exact serialization of legacy hash preimages.
+    ProfileBound {
+        persona_sha256: String,
+        mission_sha256: String,
+    },
     ClockAnchor {
         t_mono_ns: u64,
         mic_sample: u64,
@@ -518,6 +524,7 @@ impl TapePayload {
             | Self::TtsPlayed { .. }
             | Self::Earcon { .. } => TapeLane::Said,
             Self::SessionStart { .. }
+            | Self::ProfileBound { .. }
             | Self::ClockAnchor { .. }
             | Self::TurnOpen { .. }
             | Self::TurnClose { .. }
@@ -543,6 +550,7 @@ impl TapePayload {
     pub fn kind_name(&self) -> &'static str {
         match self {
             Self::SessionStart { .. } => "session.start",
+            Self::ProfileBound { .. } => "profile.bound",
             Self::ClockAnchor { .. } => "clock.anchor",
             Self::TurnOpen { .. } => "turn.open",
             Self::TurnClose { .. } => "turn.close",
@@ -914,6 +922,24 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profile_binding_preserves_legacy_turn_open_bytes() {
+        let legacy = r#"{"kind":"turn_open","trigger":"typed"}"#;
+        let old: TapePayload = serde_json::from_str(legacy).expect("old payload");
+        assert_eq!(serde_json::to_string(&old).unwrap(), legacy);
+        let payload = TapePayload::ProfileBound {
+            persona_sha256: sha256_hex(b"persona"),
+            mission_sha256: sha256_hex(b"mission"),
+        };
+        assert_eq!(payload.lane(), TapeLane::Meta);
+        assert_eq!(payload.kind_name(), "profile.bound");
+        let bytes = serde_json::to_vec(&payload).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<TapePayload>(&bytes).unwrap(),
+            payload
+        );
+    }
 
     #[test]
     fn tape_event_hash_chain_and_turn_view_projection_work() {
