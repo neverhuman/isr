@@ -69,6 +69,7 @@ pub(super) fn key(k: KeyEvent, orch: &mut VoiceOrchestrator, app: &mut AppState)
                 orch.reset_command_audio(app);
             }
             Char('t') if editable => orch.begin_command_practice(app),
+            Char('a' | 'e' | 't' | 'd' | 'r') | Enter if lab.busy() => {}
             Char('a' | 'e' | 't' | 'd') => {
                 lab.note = "Editing needs writable playground storage and normal mode.".into()
             }
@@ -358,7 +359,7 @@ pub(super) fn draw(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             );
             if full {
                 put(
-                    "Enter saves and trains. Backspace redoes the last take.".into(),
+                    "Enter saves and retrains. Backspace redoes the last take.".into(),
                     p.ok,
                 );
             } else {
@@ -432,13 +433,18 @@ pub(super) fn draw(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
                 ),
                 p.accent,
             );
+            if !lab.training.is_empty() {
+                put(lab.training.clone(), if lab.busy() { p.warn } else { p.ok });
+            }
             if !lab.outcome.is_empty() {
                 put(lab.outcome.clone(), p.ok);
             }
             if !lab.preview.is_empty() {
                 put(lab.preview.clone(), p.teacher);
             }
-            put(lab.note.clone(), if lab.ready { p.dim } else { p.warn });
+            if !lab.note.is_empty() {
+                put(lab.note.clone(), if lab.ready { p.dim } else { p.warn });
+            }
             put(String::new(), p.dim);
             put(
                 format!("Practice   {} takes    − / + to adjust", lab.goal),

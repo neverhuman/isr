@@ -4,16 +4,16 @@ use super::{
 };
 use crate::commands::{
     self,
-    acoustic::{Encoder, Prediction},
+    acoustic::Prediction,
     practice::Mode,
+    stream::{resolve_audio, Tracker},
     Entry, AUDIT,
 };
 use tokio::sync::oneshot;
 
 #[derive(Default)]
 pub(super) struct Commands {
-    pub(super) encoder: Encoder,
-    since_preview: usize,
+    pub(super) tracker: Tracker,
     job: Option<Job>,
     pub(super) playback: Option<Playback>,
 }
@@ -23,6 +23,13 @@ pub(super) struct Playback {
     pub(super) text: String,
     turn: String,
 }
+#[derive(Clone, Copy)]
+enum MatchSource {
+    Exact,
+    Agreement,
+    Confirmed,
+}
+
 struct Job {
     turn: String,
     input: String,
@@ -33,8 +40,7 @@ struct Job {
 
 impl VoiceOrchestrator {
     pub(crate) fn reset_command_audio(&mut self, app: &mut AppState) {
-        self.commands.encoder.reset();
-        self.commands.since_preview = 0;
+        self.commands.tracker.reset();
         app.live_partial.clear();
         app.commands.preview.clear();
         if let Some(asr) = &mut self.asr {
@@ -77,40 +83,49 @@ impl VoiceOrchestrator {
         {
             return;
         }
-        self.commands.encoder.push(pcm);
-        self.commands.since_preview += pcm.len();
-        if app.commands_visible() && self.commands.since_preview >= 2560 {
-            self.commands.since_preview = 0;
-            app.commands.preview = self
-                .command_prediction(app)
-                .and_then(|p| {
-                    app.commands
-                        .entries()
-                        .iter()
-                        .find(|e| e.id == p.label)
-                        .map(|e| {
-                            format!(
-                                "Listening   {}   similarity {:.2}   margin {:.2}",
-                                e.label, p.score, p.margin
-                            )
-                        })
-                })
-                .unwrap_or_default();
+        if self
+            .commands
+            .tracker
+            .push(pcm, &app.commands.lib.classifier)
+            && app.commands_visible()
+        {
+            app.commands.preview = self.commands.tracker.preview(app.commands.entries());
         }
     }
-    fn command_prediction(&self, app: &AppState) -> Option<Prediction> {
-        app.commands
-            .lib
-            .classifier
-            .predict(&self.commands.encoder.finish())
+
+    pub(super) fn can_fast_endpoint(&self, app: &AppState) -> bool {
+        !self.private_mode
+            && !app.private_mode
+            && !app.muted
+            && !app.commands.busy()
+            && !app.commands.modal()
+            && !app.input_mode
+            && !app.command_palette_open
+            && app.pending_approvals.is_empty()
+            && app.editor.is_none()
+            && self.active.is_none()
+            && !self.sink.is_playing()
+            && !app.live_partial.is_empty()
+            && self.commands.tracker.fast_endpoint(
+                &app.live_partial,
+                &app.commands.lib.index,
+                app.commands.entries(),
+            )
+            && !self
+                .runtime
+                .as_ref()
+                .is_some_and(|rt| rt.is_editor_input(&app.live_partial))
+            && self.cfg.wake_word.as_ref().is_none_or(|ww| {
+                self.wake_window_until.is_some_and(|u| u > Instant::now())
+                    || super::match_wake_word(&app.live_partial, ww).is_some()
+            })
     }
+
     pub(super) fn end_command(&mut self, app: &mut AppState) -> Option<Prediction> {
-        let prediction = self.command_prediction(app);
-        self.commands.encoder.reset();
-        self.commands.since_preview = 0;
         app.commands.preview.clear();
-        prediction
+        self.commands.tracker.finish(&app.commands.lib.classifier)
     }
+
     pub(super) fn route_local(
         &mut self,
         input: &str,
@@ -129,34 +144,9 @@ impl VoiceOrchestrator {
         let key = commands::normalize(input);
         let control = commands::control(&key);
         let exact = app.commands.lib.index.find(&key);
-        let predicted = prediction.filter(|p| {
-            p.accepted
-                && !key.is_empty()
-                && !key.split_whitespace().any(|w| {
-                    matches!(
-                        w,
-                        "no" | "dont"
-                            | "never"
-                            | "not"
-                            | "and"
-                            | "then"
-                            | "cancel"
-                            | "stop"
-                            | "instead"
-                            | "without"
-                            | "except"
-                            | "why"
-                            | "explain"
-                            | "if"
-                    )
-                })
-        });
-        let candidate = predicted.and_then(|p| {
-            app.commands
-                .entries()
-                .iter()
-                .position(|e| e.id == p.label)
-                .map(|i| (i, p))
+        let candidate = prediction.and_then(|p| {
+            resolve_audio(&key, &p, &app.commands.lib.index, app.commands.entries())
+                .map(|(i, auto)| (i, auto, p))
         });
         if control.is_none() && exact.is_none() && candidate.is_none() {
             return false;
@@ -181,9 +171,18 @@ impl VoiceOrchestrator {
             if entry.action == AUDIT {
                 self.confirm_command(i, "Matched the complete phrase.".into(), app);
             } else {
-                self.launch_command(entry, input.to_owned(), false, app);
+                self.launch_command(entry, input.to_owned(), MatchSource::Exact, app);
             }
-        } else if let Some((i, p)) = candidate {
+        } else if let Some((i, automatic, p)) = candidate {
+            if automatic {
+                self.launch_command(
+                    app.commands.entries()[i].clone(),
+                    input.to_owned(),
+                    MatchSource::Agreement,
+                    app,
+                );
+                return true;
+            }
             self.confirm_command(
                 i,
                 format!(
@@ -238,9 +237,19 @@ impl VoiceOrchestrator {
             );
             return;
         }
-        self.launch_command(e.clone(), e.label, confirmed, app);
+        self.launch_command(
+            e.clone(),
+            e.label,
+            if confirmed {
+                MatchSource::Confirmed
+            } else {
+                MatchSource::Exact
+            },
+            app,
+        );
     }
-    fn launch_command(&mut self, e: Entry, input: String, confirmed: bool, app: &mut AppState) {
+    fn launch_command(&mut self, e: Entry, input: String, source: MatchSource, app: &mut AppState) {
+        let confirmed = matches!(source, MatchSource::Confirmed);
         if e.action == AUDIT
             && (!confirmed
                 || app.safety_read_only
@@ -267,10 +276,10 @@ impl VoiceOrchestrator {
                 "isr-commands",
                 TapePayload::CommandFired {
                     command_id: id.clone(),
-                    matched_by: if confirmed {
-                        "keyboard-confirmed"
-                    } else {
-                        "exact"
+                    matched_by: match source {
+                        MatchSource::Confirmed => "keyboard-confirmed",
+                        MatchSource::Agreement => "audio-text-agreement",
+                        MatchSource::Exact => "exact",
                     }
                     .into(),
                     phase: "endpoint".into(),
@@ -428,6 +437,7 @@ mod tests {
             score: 0.93,
             margin: 0.25,
             accepted: true,
+            centroid_agrees: true,
         });
         for input in [
             "",

@@ -6,6 +6,7 @@ fn fixture() -> (tempfile::TempDir, Store, Library) {
     let store = Store {
         base: dir.path().to_owned(),
         name: "test".into(),
+        features: Default::default(),
     };
     let seed = Manifest::default();
     assert!(store.apply(&seed, Update::Load).is_err());
@@ -179,7 +180,7 @@ fn retrain_rename_reload_and_delete_a_personal_command() {
     for (seed, c) in (1..).zip(clips) {
         let bytes = fs::read(clip_path(&store.root(), &c.sha256)).unwrap();
         assert_eq!(sha256_hex(&bytes), c.sha256);
-        assert_eq!(unpack(&bytes).unwrap(), take(seed));
+        assert_eq!(store.recording(c).unwrap(), take(seed));
     }
     let removed = store
         .apply(&restored.manifest, Update::Remove(user.id.clone()))
@@ -209,6 +210,7 @@ fn load_rejects_corrupt_bytes_and_wrong_wav_format_even_with_matching_digest() {
     let mut data = fs::read(&path).unwrap();
     data[44] ^= 1;
     fs::write(&path, &data).unwrap();
+    assert!(store.recording(c).is_err());
     assert!(store.apply(&Manifest::default(), Update::Load).is_err());
     data[24..28].copy_from_slice(&8000u32.to_le_bytes());
     c.sha256 = sha256_hex(&data);
@@ -293,4 +295,83 @@ fn practice_recorder_segments_unique_takes_and_skips_long_or_quiet_audio() {
     assert_eq!(rec.takes.len(), 6);
     let last = take(6);
     assert!(rec.takes[5].windows(last.len()).any(|x| x == last));
+}
+
+#[tokio::test]
+async fn each_save_publishes_the_new_index_and_model_without_a_reload() {
+    use crate::commands::practice::Lab;
+    use std::time::Duration;
+    async fn finish(lab: &mut Lab, revision: u64) {
+        assert!(lab.busy());
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while lab.busy() {
+                lab.tick();
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("command refresh");
+        assert!(lab.ready, "{}", lab.note);
+        assert_eq!(lab.lib.manifest.revision, revision);
+        assert!(lab.training.contains(&format!("Model r{revision}")));
+        assert!(lab.training.contains("ms training"));
+    }
+
+    let (_tmp, store, _) = fixture();
+    let mut lab = Lab::default();
+    lab.attach_store(store.clone());
+    finish(&mut lab, 1).await;
+    let mut user = alias("Run junker eye review");
+    lab.update(Update::Edit(user.clone()));
+    finish(&mut lab, 2).await;
+    assert_eq!(lab.current().id, user.id);
+    assert!(!lab.lib.classifier.contains(&user.id));
+
+    lab.update(record(&user.id, 1..7));
+    assert!(lab.training.contains("Saving 6 takes"));
+    assert_eq!(lab.lib.sample_count, 0);
+    finish(&mut lab, 3).await;
+    assert!(lab.training.contains("Saved 6 takes"));
+    assert!(lab.lib.classifier.contains(&user.id));
+    assert_eq!(lab.lib.sample_count, 6);
+    assert_eq!(store.features.lock().unwrap().len(), 6);
+    let held_out = acoustic::features(&take(0));
+    let prediction = lab.lib.classifier.predict(&held_out).unwrap();
+    assert!(prediction.accepted && prediction.label == user.id);
+
+    lab.update(record(&user.id, 7..13));
+    finish(&mut lab, 4).await;
+    assert_eq!(lab.lib.sample_count, WINDOW);
+    assert_eq!(lab.current().clips.len(), 12);
+    let first_sha = &lab.current().clips[0].sha256;
+    assert!(!store.features.lock().unwrap().contains_key(first_sha));
+    let samples = store.samples(&lab.lib.manifest).unwrap();
+    assert_eq!(samples.len(), WINDOW);
+    assert_eq!(samples[0].1, acoustic::features(&take(12)));
+    assert_eq!(samples[WINDOW - 1].1, acoustic::features(&take(3)));
+
+    let old_label = std::mem::replace(&mut user.label, "Run Jankurai review".into());
+    lab.update(Update::Edit(user.clone()));
+    finish(&mut lab, 5).await;
+    assert_eq!(lab.current().label, user.label);
+    assert!(lab.lib.index.find(&normalize(&old_label)).is_none());
+    assert!(lab.lib.classifier.contains(&user.id));
+
+    lab.update(Update::Remove(user.id.clone()));
+    finish(&mut lab, 6).await;
+    assert!(!lab.lib.classifier.contains(&user.id));
+    assert!(lab.lib.index.find(&normalize(&user.label)).is_none());
+    assert!(store.features.lock().unwrap().is_empty());
+}
+
+#[test]
+fn stale_same_revision_manifest_cannot_reassign_a_batch() {
+    let (_tmp, store, lib) = fixture();
+    let mut other = lib.manifest.clone();
+    other.entries.insert(0, alias("Review my checkout"));
+    let bytes = serde_json::to_vec(&other).unwrap();
+    fs::write(store.root().join("commands.json"), &bytes).unwrap();
+    assert!(store.apply(&lib.manifest, record(AUDIT, 1..7)).is_err());
+    assert_eq!(manifest_bytes(&store), bytes);
+    assert_eq!(fs::read_dir(store.root().join("clips")).unwrap().count(), 0);
 }

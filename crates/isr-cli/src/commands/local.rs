@@ -6,6 +6,40 @@ use chrono::{Local, Utc};
 mod downloads;
 mod system;
 
+/// A close ASR reading needs independent agreement on the sound. Keep
+/// names, custom actions, network access and audit writes out of this path.
+pub(super) fn safe_on_agreement(id: &str) -> bool {
+    matches!(
+        id,
+        "downloads.count"
+            | "downloads.folders"
+            | "downloads.size"
+            | "downloads.large"
+            | "downloads.audio"
+            | "downloads.video"
+            | "downloads.images"
+            | "downloads.pdf"
+            | "downloads.archives"
+            | "storage.free"
+            | "storage.playground"
+            | "storage.mounted"
+            | "system.cores"
+            | "system.memory"
+            | "system.chip"
+            | "system.version"
+            | "system.load"
+            | "system.uptime"
+            | "system.boot"
+            | "system.displays"
+            | "power.battery"
+            | "power.source"
+            | "clock.local"
+            | "clock.date"
+            | "clock.utc"
+            | "clock.offset"
+    )
+}
+
 // Define each route and its examples together, so an added command cannot
 // appear in the tutor without also having an implementation.
 macro_rules! commands {

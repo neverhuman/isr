@@ -43,7 +43,7 @@ fn usage() {
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
-           isr commands      <SUBCMD>    list | init | bench | match PHRASE | ask PHRASE | predict FILE.wav\n  \
+           isr commands      <SUBCMD>    list | init | bench | evaluate [--latest-session] [--jsr] [--negatives DIR] [--json] | match PHRASE | ask PHRASE | predict FILE.wav\n  \
            isr training-storage --to DIR [--on-next-start]   Move the training dataset to an external directory\n  \
            isr training-asr [--turn ID]   Transcribe pending retained turns locally with Whisper large-v3\n  \
            isr tape training-export --turn ID --out NEW_DIR    Prepare a local ASR + review bundle\n  \

@@ -482,7 +482,7 @@ impl VoiceOrchestrator {
         self.cancel_command(app);
         app.commands.mode = CommandMode::Browse;
         app.commands.outcome.clear();
-        self.commands.encoder.reset();
+        self.commands.tracker.reset();
         app.commands.preview.clear();
         // Never complete a private utterance into a public ASR clip after a toggle.
         if let Some(asr) = self.asr.as_mut() {
@@ -986,7 +986,11 @@ impl VoiceOrchestrator {
         self.sync_privacy(app.private_mode, app);
 
         // 1. Poll audio capture + barge-in + JSR streaming ASR
+        let pending_model = app.commands.busy();
         app.commands.tick();
+        if pending_model && !app.commands.busy() {
+            self.commands.tracker.model_changed();
+        }
         self.poll_audio_and_asr(app);
         self.poll_commands(app);
 
@@ -1212,7 +1216,7 @@ impl VoiceOrchestrator {
         // Record explicit `mic.gap` on The Tape whenever capture dropped chunks due to backpressure.
         let cur_drops = self.capture.dropped_chunks();
         if cur_drops > self.last_dropped_chunks {
-            self.commands.encoder.reset();
+            self.commands.tracker.reset();
             if let CommandMode::Practice(rec) = &mut app.commands.mode {
                 rec.clear_take();
                 rec.message = "Audio gap. Repeat this take.".into();
@@ -1504,7 +1508,7 @@ impl VoiceOrchestrator {
                                 self.feed_asr_pcm(&clean_pcm, app);
                             }
                             SleepEvent::EnterSleep => {
-                                self.commands.encoder.reset();
+                                self.commands.tracker.reset();
                                 app.commands.preview.clear();
                                 if let Some(asr) = self.asr.as_mut() {
                                     asr.reset_active();
@@ -1637,6 +1641,17 @@ impl VoiceOrchestrator {
             }
         };
         self.handle_asr_events(events, app);
+        // Always let JSR consume this packet first. Native endpoints clear
+        // the tracker, so an early endpoint cannot deliver a second turn.
+        if self.can_fast_endpoint(app) {
+            if let Some(asr) = &mut self.asr {
+                match asr.flush(|| Uuid::new_v4().to_string()) {
+                    Ok(Some(ev)) => self.handle_asr_events([ev], app),
+                    Ok(None) => self.reset_command_audio(app),
+                    Err(e) => app.last_error = Some(format!("JSR ASR: {e}")),
+                }
+            }
+        }
     }
 
     fn handle_asr_events(
@@ -2893,7 +2908,7 @@ impl VoiceOrchestrator {
                     self.teacher_worker.submit_turn(record);
                 }
                 self.barge_in.reset_turn();
-                self.commands.encoder.reset();
+                self.commands.tracker.reset();
                 if let Some(asr) = self.asr.as_mut() {
                     asr.reset_active();
                 }
@@ -3131,7 +3146,7 @@ impl VoiceOrchestrator {
             self.play_chime(ChimeKind::Interrupt);
         }
         app.state = TurnState::Interrupted;
-        self.commands.encoder.reset();
+        self.commands.tracker.reset();
         if let Some(asr) = self.asr.as_mut() {
             asr.reset_active();
         }

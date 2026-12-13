@@ -4,10 +4,12 @@ use super::{acoustic, Entry, Index};
 use isr_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs::{self, File},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 const MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -23,11 +25,11 @@ pub struct Clip {
     pub recorded_utc: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, Eq, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     version: u32,
-    revision: u64,
+    pub(crate) revision: u64,
     pub entries: Vec<Entry>,
 }
 impl Default for Manifest {
@@ -40,16 +42,19 @@ impl Default for Manifest {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Store {
     base: PathBuf,
     name: String,
+    // Only live across this TUI's background saves. No derived voice data on disk.
+    features: Arc<Mutex<HashMap<String, acoustic::Features>>>,
 }
 pub struct Library {
     pub manifest: Manifest,
     pub index: Index,
     pub classifier: acoustic::Classifier,
     pub sample_count: usize,
+    pub(super) training_time: Duration,
 }
 impl Library {
     pub fn builtin() -> Self {
@@ -59,6 +64,7 @@ impl Library {
             manifest,
             classifier: acoustic::Classifier::default(),
             sample_count: 0,
+            training_time: Duration::ZERO,
         }
     }
 }
@@ -84,6 +90,7 @@ impl Store {
         Ok(Self {
             base: PathBuf::from(VOLUME),
             name,
+            features: Default::default(),
         })
     }
     pub fn root(&self) -> PathBuf {
@@ -148,23 +155,49 @@ impl Store {
     pub fn labels(&self) -> Result<Vec<Entry>, String> {
         self.manifest(false).map(|m| m.entries)
     }
-    fn library(&self, manifest: Manifest) -> Result<Library, String> {
-        let index = Index::build(&manifest.entries)?;
+    pub(crate) fn recording(&self, clip: &Clip) -> Result<Vec<i16>, String> {
+        unpack(&verified_wave(&self.prepare(false)?, clip)?)
+    }
+    /// Verify each active recording even on a cache hit. Rebuild the cache
+    /// from the current window so removed and superseded features drop out.
+    pub(crate) fn samples(
+        &self,
+        manifest: &Manifest,
+    ) -> Result<Vec<(String, acoustic::Features)>, String> {
+        let mut cache = self
+            .features
+            .lock()
+            .map_err(|_| "Command feature cache unavailable")?;
+        let mut previous = std::mem::take(&mut *cache);
         let mut samples = Vec::new();
+        let root = self.prepare(false)?;
         for e in &manifest.entries {
             for c in e.clips.iter().rev().take(WINDOW) {
-                let wav = read(&clip_path(&self.root(), &c.sha256), (LIMIT * 2 + 44) as u64)?;
-                if sha256_hex(&wav) != c.sha256 {
-                    return Err("Recording failed checksum verification".into());
-                }
-                samples.push((e.id.clone(), acoustic::features(&unpack(&wav)?)));
+                let features = match previous.remove(&c.sha256) {
+                    Some(features) => {
+                        verified_wave(&root, c)?;
+                        features
+                    }
+                    None => acoustic::features(&self.recording(c)?),
+                };
+                cache.insert(c.sha256.clone(), features.clone());
+                samples.push((e.id.clone(), features));
             }
         }
+        Ok(samples)
+    }
+    fn library(&self, manifest: Manifest) -> Result<Library, String> {
+        let index = Index::build(&manifest.entries)?;
+        let samples = self.samples(&manifest)?;
+        let sample_count = samples.len();
+        let start = Instant::now();
+        let classifier = acoustic::Classifier::train(samples);
         Ok(Library {
             index,
             manifest,
-            sample_count: samples.len(),
-            classifier: acoustic::Classifier::train(samples),
+            sample_count,
+            classifier,
+            training_time: start.elapsed(),
         })
     }
     pub fn apply(&self, expected: &Manifest, update: Update) -> Result<Library, String> {
@@ -183,7 +216,7 @@ impl Store {
             .try_lock()
             .map_err(|_| "Another command edit is in progress")?;
         let mut m = self.manifest(init)?;
-        if !init && m.revision != expected.revision {
+        if !init && &m != expected {
             return Err("Commands changed on disk. Reload before editing.".into());
         }
         let mut removed = vec![];
@@ -280,6 +313,16 @@ impl Store {
 }
 fn io(e: std::io::Error) -> String {
     format!("Command storage · {e}")
+}
+fn verified_wave(root: &Path, clip: &Clip) -> Result<Vec<u8>, String> {
+    if clip.sha256.len() != 64 || !clip.sha256.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid command recording".into());
+    }
+    let wav = read(&clip_path(root, &clip.sha256), (LIMIT * 2 + 44) as u64)?;
+    if sha256_hex(&wav) != clip.sha256 {
+        return Err("Recording failed checksum verification".into());
+    }
+    Ok(wav)
 }
 fn clip_path(root: &Path, sha: &str) -> PathBuf {
     root.join("clips").join(format!("{sha}.wav"))

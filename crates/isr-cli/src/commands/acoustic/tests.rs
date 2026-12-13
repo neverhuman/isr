@@ -91,7 +91,7 @@ fn inconsistent_repetitions_do_not_create_a_command() {
     let mut samples = Vec::new();
     for band in 0..5 {
         // Orthogonal spectral patterns with the same nominal duration.
-        let mut row = [0.; BANDS];
+        let mut row = [0.; BANDS * 2];
         row[band] = 1.;
         let sample = Features {
             rows: vec![row; STEPS],

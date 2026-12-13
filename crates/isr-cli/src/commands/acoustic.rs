@@ -5,7 +5,7 @@ use std::sync::{Arc, OnceLock};
 use ultra_frontend::{GlobalCmvn, TrainerLogMel, TrainerMelConfig, MEL_BINS};
 
 const BANDS: usize = MEL_BINS / 4;
-const STEPS: usize = 32;
+const STEPS: usize = 48;
 const WINDOW: usize = 800; // 8 seconds of 10 ms frames, independent of idle time.
 const MIN_TAKES: usize = 5;
 const MAX_TAKES: usize = 10;
@@ -16,7 +16,7 @@ type Row = [f32; BANDS];
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Features {
-    rows: Vec<Row>,
+    rows: Vec<[f32; BANDS * 2]>,
     duration: usize,
 }
 
@@ -28,6 +28,7 @@ pub(crate) struct Encoder {
 }
 
 impl Encoder {
+    #[cfg(test)]
     pub(crate) fn reset(&mut self) {
         *self = Self::default();
     }
@@ -104,21 +105,40 @@ impl Encoder {
                 *v -= m;
             }
             let offset = row.iter().sum::<f32>() * (0.8 / BANDS as f32);
-            let mut norm = 0.;
             for v in row.iter_mut() {
                 *v -= offset;
-                norm += *v * *v;
-            }
-            variation += norm;
-            let scale = 1. / norm.max(1.).sqrt();
-            for v in row {
-                *v *= scale;
+                variation += *v * *v;
             }
         }
         if variation < (STEPS * BANDS) as f32 * 0.45 {
             return Features::default();
         }
-        Features { rows, duration }
+        // Time derivatives help distinguish phrases that differ by short
+        // consonants. Use one-sided differences at the edges.
+        let expanded = (0..STEPS)
+            .map(|i| {
+                let left = i.saturating_sub(1);
+                let right = (i + 1).min(STEPS - 1);
+                let mut out = [0f32; 2 * BANDS];
+                let mut norm = 0f32;
+                for j in 0..BANDS {
+                    let value = rows[i][j];
+                    let grad = (rows[right][j] - rows[left][j]) * (0.75 / (right - left) as f32);
+                    out[j] = value;
+                    out[BANDS + j] = grad;
+                    norm += value * value + grad * grad;
+                }
+                let scale = 1. / norm.max(1.).sqrt();
+                for x in &mut out {
+                    *x *= scale;
+                }
+                out
+            })
+            .collect();
+        Features {
+            rows: expanded,
+            duration,
+        }
     }
 }
 
@@ -141,12 +161,13 @@ pub(crate) struct Prediction {
     pub score: f32,
     pub margin: f32,
     pub accepted: bool,
+    pub centroid_agrees: bool,
 }
 
 /// Unit-vector cosine cost on a narrow diagonal band. Both ends must match.
 /// Penalize insertions to avoid matching arbitrary words with the same suffix.
 fn similarity(a: &Features, b: &Features) -> f32 {
-    const BAND: usize = 4;
+    const BAND: usize = 6;
     let ratio = a.duration.min(b.duration) as f32 / a.duration.max(b.duration) as f32;
     if ratio < 0.58 {
         return 0.;
@@ -156,7 +177,18 @@ fn similarity(a: &Features, b: &Features) -> f32 {
     for (i, row) in a.rows.iter().enumerate() {
         let mut next = [f32::INFINITY; STEPS + 1];
         for j in i.saturating_sub(BAND)..(i + BAND + 1).min(STEPS) {
-            let dot = row.iter().zip(&b.rows[j]).map(|(x, y)| x * y).sum::<f32>();
+            let mut sums = [0f32; 4];
+            for (x, y) in row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(b.rows[j].as_chunks::<4>().0)
+            {
+                for k in 0..4 {
+                    sums[k] += x[k] * y[k];
+                }
+            }
+            let dot = sums.into_iter().sum::<f32>();
             let prior = prev[j].min(next[j].min(prev[j + 1]) + 0.18);
             let cost = (1. - dot).max(0.);
             next[j + 1] = prior + cost * (0.8 + cost);
@@ -171,6 +203,7 @@ struct Class {
     label: String,
     takes: Vec<Features>,
     threshold: f32,
+    center: Vec<f32>,
 }
 
 fn support(scores: impl Iterator<Item = f32>) -> f32 {
@@ -229,8 +262,15 @@ impl Classifier {
                 continue;
             }
             let threshold = (median - 0.06).max(FLOOR);
+            let mut center = vec![0.; STEPS * BANDS * 2];
+            for sample in &takes {
+                for (dst, src) in center.iter_mut().zip(sample.rows.as_flattened()) {
+                    *dst += *src / takes.len() as f32;
+                }
+            }
             classes.push(Class {
                 label,
+                center,
                 takes,
                 threshold,
             });
@@ -242,13 +282,64 @@ impl Classifier {
         self.classes.iter().any(|class| class.label == label)
     }
 
+    /// Squared Euclidean distance to a class mean or its closest example.
+    /// This pass ranks proposals and never authorizes a command by itself.
+    pub(crate) fn nearest(&self, input: &Features, by_take: bool) -> Option<(&str, f32)> {
+        if !usable(input) {
+            return None;
+        }
+        let dist = |rows: &[f32]| {
+            let mut lanes = [0.0f32; 8];
+            for (a, b) in rows
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(input.rows.as_flattened().as_chunks::<8>().0)
+            {
+                for i in 0..8 {
+                    let delta = a[i] - b[i];
+                    lanes[i] += delta * delta;
+                }
+            }
+            lanes.iter().sum::<f32>() / STEPS as f32
+        };
+        self.classes
+            .iter()
+            .map(|class| {
+                let distance = if by_take {
+                    class
+                        .takes
+                        .iter()
+                        .map(|f| dist(f.rows.as_flattened()))
+                        .fold(f32::INFINITY, f32::min)
+                } else {
+                    dist(&class.center)
+                };
+                (class.label.as_str(), distance)
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+    }
+
     pub(crate) fn predict(&self, input: &Features) -> Option<Prediction> {
+        self.predict_excluding(input, None)
+    }
+
+    // Classes are trained independently. Ignoring the withheld class here
+    // is equivalent to retraining on all the others for each unknown probe.
+    pub(crate) fn predict_excluding(
+        &self,
+        input: &Features,
+        omit: Option<&str>,
+    ) -> Option<Prediction> {
         if !usable(input) {
             return None;
         }
         let mut best = None;
         let (mut score, mut second) = (0., 0.);
         for class in &self.classes {
+            if Some(class.label.as_str()) == omit {
+                continue;
+            }
             let value = support(class.takes.iter().map(|x| similarity(input, x)));
             if value > score {
                 best = Some(class);
@@ -265,6 +356,10 @@ impl Classifier {
             score,
             margin,
             accepted: score >= class.threshold && margin >= MARGIN,
+            centroid_agrees: omit.is_none()
+                && self
+                    .nearest(input, false)
+                    .is_some_and(|(id, _)| id == class.label),
         })
     }
 }

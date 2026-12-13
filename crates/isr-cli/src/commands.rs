@@ -7,9 +7,11 @@ pub(crate) mod acoustic;
 mod admiralty;
 mod audit;
 mod cli;
+mod evaluation;
 mod local;
 pub(crate) mod practice;
 pub(crate) mod store;
+pub(crate) mod stream;
 pub(crate) use cli::{lookup, run};
 
 #[derive(Clone, Copy, Debug)]
@@ -169,6 +171,11 @@ impl Index {
             }
         }
         Ok(out)
+    }
+    pub(crate) fn has_continuation(&self, key: &str) -> bool {
+        self.0
+            .keys()
+            .any(|s| s.strip_prefix(key).is_some_and(|t| t.starts_with(' ')))
     }
     pub fn find(&self, key: &str) -> Option<usize> {
         self.0.get(key).copied()

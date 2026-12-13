@@ -98,20 +98,27 @@ pub enum Mode {
         reason: String,
     },
 }
+struct Refresh {
+    reply: oneshot::Receiver<Result<Library, String>>,
+    focus: String,
+    receipt: String,
+    started: Instant,
+}
+
 pub struct Lab {
     pub lib: Library,
     pub mode: Mode,
     pub cursor: usize,
     pub goal: usize,
     pub note: String,
+    pub training: String,
     pub ready: bool,
     pub preview: String,
     pub confirmation_visible: bool,
     pub practice_visible: bool,
     pub outcome: String,
     pub location: String,
-    work: Option<oneshot::Receiver<Result<Library, String>>>,
-    focus: Option<String>,
+    work: Option<Refresh>,
     store: Option<Store>,
 }
 impl Default for Lab {
@@ -122,6 +129,7 @@ impl Default for Lab {
             cursor: 0,
             goal: 6,
             note: String::new(),
+            training: String::new(),
             ready: false,
             preview: String::new(),
             confirmation_visible: false,
@@ -129,7 +137,6 @@ impl Default for Lab {
             outcome: String::new(),
             location: String::new(),
             work: None,
-            focus: None,
             store: None,
         }
     }
@@ -152,13 +159,14 @@ impl Lab {
     }
     pub fn open_store(&mut self) {
         match Store::configured() {
-            Ok(s) => {
-                self.location = s.root().display().to_string();
-                self.store = Some(s);
-                self.update(Update::Load);
-            }
+            Ok(s) => self.attach_store(s),
             Err(e) => self.note = e,
         }
+    }
+    pub(super) fn attach_store(&mut self, store: Store) {
+        self.location = store.root().display().to_string();
+        self.store = Some(store);
+        self.update(Update::Load);
     }
     pub fn update(&mut self, update: Update) {
         if self.busy() {
@@ -168,13 +176,29 @@ impl Lab {
             self.note = "Practice storage unavailable for this session.".into();
             return;
         };
-        self.focus = match &update {
-            Update::Edit(e) => Some(e.id.clone()),
-            _ => Some(self.current().id.clone()),
+        let (focus, receipt) = match &update {
+            Update::Edit(e) => (e.id.clone(), "Phrase saved".into()),
+            Update::Record { label, takes } => {
+                (label.clone(), format!("Saved {} takes", takes.len()))
+            }
+            Update::Remove(id) => (id.clone(), "Removed".into()),
+            Update::Load | Update::Init => (self.current().id.clone(), "Loaded".into()),
         };
-        let (tx, rx) = oneshot::channel();
-        self.work = Some(rx);
-        self.note = "Checking recordings and training on playground…".into();
+        let (tx, reply) = oneshot::channel();
+        self.work = Some(Refresh {
+            reply,
+            focus,
+            receipt,
+            started: Instant::now(),
+        });
+        self.training = match &update {
+            Update::Load | Update::Init => "Checking recordings and training…".into(),
+            Update::Record { takes, .. } => format!("Saving {} takes and retraining…", takes.len()),
+            _ => "Updating commands and retraining…".into(),
+        };
+        self.note.clear();
+        self.outcome.clear();
+        self.preview.clear();
         let expected = self.lib.manifest.clone();
         tokio::task::spawn_blocking(move || {
             let _ = tx.send(store.apply(&expected, update));
@@ -187,22 +211,33 @@ impl Lab {
                 self.note = "Confirmation expired.".into();
             }
         }
-        let Some(rx) = &mut self.work else {
+        let Some(mut refresh) = self.work.take() else {
             return;
         };
-        let result = match rx.try_recv() {
+        let result = match refresh.reply.try_recv() {
             Ok(r) => r,
-            Err(oneshot::error::TryRecvError::Empty) => return,
+            Err(oneshot::error::TryRecvError::Empty) => {
+                self.work = Some(refresh);
+                return;
+            }
             Err(_) => Err("Command worker stopped".into()),
         };
-        self.work = None;
+        self.preview.clear();
         match result {
             Ok(lib) => {
+                // Publish the exact-phrase index and trained classifier together.
+                self.training = format!(
+                    "{}  ·  Model r{}  ·  {:.1} ms training  ·  {:.0} ms total",
+                    refresh.receipt,
+                    lib.manifest.revision,
+                    lib.training_time.as_secs_f64() * 1000.,
+                    refresh.started.elapsed().as_secs_f64() * 1000.,
+                );
                 self.lib = lib;
                 self.cursor = self
                     .entries()
                     .iter()
-                    .position(|e| Some(&e.id) == self.focus.as_ref())
+                    .position(|e| e.id == refresh.focus)
                     .unwrap_or(0);
                 self.ready = true;
                 self.note = if self.current().clips.len() >= 5
@@ -218,7 +253,7 @@ impl Lab {
                 self.lib = Library::builtin();
                 self.ready = false;
                 self.cursor = 0;
-                self.preview.clear();
+                self.training.clear();
                 self.note = format!("{e} Press r to reload.");
             }
         }
@@ -255,7 +290,12 @@ mod tests {
     fn stream_while_loading_and_drop_stale_labels_after_a_failed_reload() {
         let (tx, rx) = oneshot::channel();
         let mut lab = Lab {
-            work: Some(rx),
+            work: Some(Refresh {
+                reply: rx,
+                focus: String::new(),
+                receipt: "Loaded".into(),
+                started: Instant::now(),
+            }),
             ..Default::default()
         };
         assert!(lab.needs_audio());

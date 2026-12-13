@@ -24,6 +24,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let store = Store::configured()?;
     let cmd = args.first().map_or("list", String::as_str);
     match cmd {
+        "evaluate" => super::evaluation::run(&store, &args[1..])?,
         "init" if args.len() == 1 => {
             let lib = store.apply(&Manifest::default(), Update::Init)?;
             println!(
@@ -108,7 +109,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             println!("{} commands · {} distinct phrases · {} negative checks · {} lookups · p50 {} ns · p95 {} ns · p99 {} ns",entries.len(),index.0.len(),negative.len(),times.len(),times[times.len()/2],times[times.len()*95/100],times[times.len()*99/100]);
         }
         _ => return Err(
-            "Use isr commands init | list | bench | match PHRASE | ask PHRASE | predict FILE.wav"
+            "Use isr commands init | list | bench | evaluate [--latest-session] [--jsr] [--negatives DIR] [--json] | match PHRASE | ask PHRASE | predict FILE.wav"
                 .into(),
         ),
     }

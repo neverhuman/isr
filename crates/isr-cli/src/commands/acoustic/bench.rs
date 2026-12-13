@@ -134,6 +134,10 @@ fn corpus_scores(model: &Classifier, noisy_model: &Classifier, unique: &mut Hash
                 if p.label == key {
                     hits += 1;
                 } else {
+                    println!(
+                        "False acceptance {voice} {rate} {key} as {} score {:.3} margin {:.3}",
+                        p.label, p.score, p.margin
+                    );
                     false_accepts += 1;
                 }
             }
