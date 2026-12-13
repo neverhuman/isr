@@ -600,7 +600,27 @@ impl TapeStore {
 
     /// List all `memory.transition` events in chronological order for startup `PromotionMemory` hydration.
     pub fn list_memory_transitions(&self) -> Result<Vec<TapeEvent>, String> {
-        self.query_by_kind("memory.transition", 50_000, true)
+        self.query_by_kind("memory.transition", usize::MAX, true)
+    }
+
+    /// Include pins in the same ordered read as transitions. Truncating this
+    /// stream can resurrect a forgotten or quarantined fact after a restart.
+    pub fn replay_memory(
+        &self,
+        mut apply: impl FnMut(TapeEvent) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        let mut stmt = guard.conn.prepare(
+            "SELECT raw_json FROM events WHERE kind IN ('memory.transition','memory.pin') ORDER BY seq ASC"
+        ).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| e.to_string())?;
+        for row in rows {
+            let raw = row.map_err(|e| e.to_string())?;
+            apply(serde_json::from_str(&raw).map_err(|e| format!("decode memory event: {e}"))?)?;
+        }
+        Ok(())
     }
 
     /// List recent `critic.review` events (newest first).
@@ -1062,6 +1082,8 @@ fn append_locked(
             | TapePayload::ToolCall { .. }
             | TapePayload::ToolResult { .. }
             | TapePayload::Consent { .. }
+            | TapePayload::MemoryTransition { .. }
+            | TapePayload::MemoryPin { .. }
             | TapePayload::StateSnapshot { .. }
     );
     if force_sync {
