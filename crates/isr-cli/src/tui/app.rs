@@ -21,16 +21,18 @@ pub enum InspectorTab {
     State,
     Tape,
     Hub,
+    Training,
 }
 
 impl InspectorTab {
-    pub fn all() -> [Self; 5] {
+    pub fn all() -> [Self; 6] {
         [
             Self::Core,
             Self::Actions,
             Self::State,
             Self::Tape,
             Self::Hub,
+            Self::Training,
         ]
     }
 
@@ -41,6 +43,7 @@ impl InspectorTab {
             Self::State => "3:State",
             Self::Tape => "4:Tape",
             Self::Hub => "5:Hub",
+            Self::Training => "6:Training",
         }
     }
 
@@ -51,6 +54,7 @@ impl InspectorTab {
             '3' => Some(Self::State),
             '4' => Some(Self::Tape),
             '5' => Some(Self::Hub),
+            '6' => Some(Self::Training),
             _ => None,
         }
     }
@@ -183,6 +187,9 @@ pub struct AppState {
     pub zen_mode: bool,
     pub show_inspector: bool,
     pub inspector_tab: InspectorTab,
+    pub training: crate::training::ReviewFeed,
+    /// Snapshot of the last frame, so a feed update cannot retarget a review keystroke.
+    pub(super) displayed_training: Option<super::training::DisplayedRecord>,
     pub input_mode: bool,
     pub input_buf: String,
     pub command_palette_open: bool,
@@ -285,6 +292,8 @@ impl AppState {
             zen_mode: false,
             show_inspector: true,
             inspector_tab: InspectorTab::Core,
+            training: Default::default(),
+            displayed_training: None,
             input_mode: false,
             input_buf: String::new(),
             command_palette_open: false,
@@ -349,6 +358,10 @@ impl AppState {
             dataset_reviewed: 0,
             dataset_interrupted: 0,
         }
+    }
+
+    pub fn training_visible(&self) -> bool {
+        self.show_inspector && !self.zen_mode && self.inspector_tab == InspectorTab::Training
     }
 
     pub fn active_palette(&self) -> Palette {

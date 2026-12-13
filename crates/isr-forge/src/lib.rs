@@ -6,7 +6,7 @@
 //!   DPO preference pairs (`dpo_preferences.jsonl`)
 //! - Registered promotion gates `G1-G7` + atomic `AdapterRegistry` with instant rollback.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -58,6 +58,7 @@ pub fn build_snapshot(
     let mut sessions = HashMap::new();
     let mut bindings = HashMap::new();
     let mut human_edits = HashMap::new();
+    let mut discarded = HashSet::new();
     // Meta events are ascending, while recent_turns selects newest first. Scan the
     // whole cut in pages so late turns never silently lose labels or attribution.
     let mut after_seq = 0;
@@ -112,11 +113,33 @@ pub fn build_snapshot(
                 }
                 TapePayload::HumanLabel {
                     target_turn_id,
-                    edited_text: Some(ed),
+                    decision,
+                    edited_text,
                     ..
                 } if selected.contains_key(target_turn_id.as_str()) => {
-                    let clean = ed.trim();
-                    if !matches!(clean, "" | "[private]" | "[redacted]") {
+                    let edit = edited_text
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !matches!(*s, "" | "[private]" | "[redacted]"));
+                    // Only explicit choices supersede a discard. Studio calibration
+                    // votes can arrive later, including from another session.
+                    match decision.as_str() {
+                        "discarded" | "bad" => {
+                            discarded.insert(target_turn_id);
+                            continue;
+                        }
+                        "accepted" | "good" | "edited" => {
+                            human_edits.remove(&target_turn_id);
+                            if edit.is_none() && (decision == "edited" || edited_text.is_some()) {
+                                // An unavailable edit must never select the live reply.
+                                discarded.insert(target_turn_id);
+                                continue;
+                            }
+                            discarded.remove(&target_turn_id);
+                        }
+                        _ => {}
+                    }
+                    if let Some(clean) = edit {
                         human_edits.insert(target_turn_id, clean.to_owned());
                     }
                 }
@@ -134,6 +157,9 @@ pub fn build_snapshot(
     let mut excluded = 0usize;
 
     for tv in turns {
+        if discarded.contains(&tv.turn_id) {
+            continue;
+        }
         if tv.outcome == Some(TurnOutcome::Private)
             || tape.is_tombstoned(&tv.turn_id)?
             || tv
@@ -156,7 +182,7 @@ pub fn build_snapshot(
         let Some(prompt_blob) = tv.prompt_blob_sha256.clone() else {
             continue;
         };
-        if tv.spoken_text.trim().is_empty() {
+        if matches!(tv.spoken_text.trim(), "" | "[private]" | "[redacted]") {
             continue;
         }
 
@@ -742,6 +768,94 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    fn append_spoken_turn(tape: &TapeStore, push: impl Fn(TapePayload)) {
+        push(TapePayload::LlmRequest {
+            role: "reflex".into(),
+            model_id: "4b".into(),
+            adapter_gen: None,
+            prompt_format_id: "route_json".into(),
+            prompt_blob_sha256: tape.put_blob(b"[]").unwrap(),
+            catalog_sha256: "c".into(),
+            digest_sha256: "d".into(),
+            state_digest_preview: String::new(),
+            evidence_level: InputEvidenceLevel::IsrRequestExact,
+            observed_through_seq: 1,
+        });
+        push(TapePayload::TtsPlayed {
+            spoken_text: "Complete.".into(),
+            unspoken_text: String::new(),
+            played_samples: 16000,
+            alignment: DeliveryAlignment::Marks,
+            evidence_grade: DeliveryEvidenceGrade::ObservedLoopback,
+            device_latency_ms: 5.,
+            loopback_wer: None,
+        });
+    }
+
+    #[test]
+    fn latest_explicit_label_controls_every_snapshot_file() {
+        let dir = std::env::temp_dir().join(format!("isr-forge-label-{}", uuid::Uuid::new_v4()));
+        let tape = TapeStore::open(&dir).unwrap();
+        let push = |session, payload| {
+            tape.append(
+                session,
+                "conv_train_1",
+                Some("t1".into()),
+                1,
+                "tr",
+                "actor",
+                payload,
+            )
+            .unwrap();
+        };
+        append_spoken_turn(&tape, |payload| push("initial", payload));
+        let label = |decision: &str, edit: Option<&str>| {
+            push(
+                "review",
+                TapePayload::HumanLabel {
+                    target_turn_id: "t1".into(),
+                    decision: decision.into(),
+                    edited_text: edit.map(str::to_owned),
+                    blind_pair_choice: None,
+                },
+            );
+        };
+        let assert_empty = |id: &str| {
+            let snap = dir.join(id);
+            let manifest = build_snapshot(&tape, id, &snap).unwrap();
+            for file in manifest.file_sha256s.keys() {
+                assert_eq!(fs::metadata(snap.join(file)).unwrap().len(), 0, "{file}");
+            }
+        };
+        label("edited", Some("Earlier correction."));
+        label("discarded", None);
+        label("calibrated", None);
+        assert_empty("discard");
+
+        label("accepted", None);
+        let snap = dir.join("keep");
+        let manifest = build_snapshot(&tape, "keep", &snap).unwrap();
+        assert_eq!(manifest.sft_train_rows + manifest.sft_valid_rows, 1);
+        assert_eq!(manifest.dpo_pairs, 0);
+        let canonical = snap.join(format!("{}.jsonl", conversation_split("conv_train_1")));
+        let row: ForgeExample =
+            serde_json::from_str(fs::read_to_string(canonical).unwrap().trim()).unwrap();
+        assert_eq!(row.source, "accepted");
+        assert_eq!(render_trace_as_assistant_text(&row.chosen), "Complete.");
+
+        label("discarded", Some("Discard even with text."));
+        assert_empty("discard-again");
+        label("edited", None);
+        assert_empty("missing-target");
+        label("edited", Some("[redacted]"));
+        assert_empty("masked-target");
+        label("edited", Some("Final correction."));
+        let manifest = build_snapshot(&tape, "edited", &dir.join("edited")).unwrap();
+        assert_eq!(manifest.dpo_pairs, 1);
+        drop(tape);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn legacy_turn_does_not_inherit_session_hash_and_conflicting_bindings_fail_closed() {
         let dir = std::env::temp_dir().join(format!("isr-forge-profile-{}", uuid::Uuid::new_v4()));
@@ -764,33 +878,7 @@ mod tests {
             instant_table_sha256: None,
         };
         push(None, binding("session-start"));
-        push(
-            Some("legacy"),
-            TapePayload::LlmRequest {
-                role: "reflex".into(),
-                model_id: "4b".into(),
-                adapter_gen: None,
-                prompt_format_id: "route_json".into(),
-                prompt_blob_sha256: tape.put_blob(b"[]").unwrap(),
-                catalog_sha256: "c".into(),
-                digest_sha256: "d".into(),
-                state_digest_preview: String::new(),
-                evidence_level: InputEvidenceLevel::IsrRequestExact,
-                observed_through_seq: 1,
-            },
-        );
-        push(
-            Some("legacy"),
-            TapePayload::TtsPlayed {
-                spoken_text: "Complete.".into(),
-                unspoken_text: String::new(),
-                played_samples: 16000,
-                alignment: DeliveryAlignment::Marks,
-                evidence_grade: DeliveryEvidenceGrade::ObservedLoopback,
-                device_latency_ms: 5.,
-                loopback_wer: None,
-            },
-        );
+        append_spoken_turn(&tape, |payload| push(Some("legacy"), payload));
         let snap = dir.join("legacy");
         build_snapshot(&tape, "legacy", &snap).unwrap();
         let canonical = snap.join(format!("{}.jsonl", conversation_split("conv_train_1")));

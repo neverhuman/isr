@@ -19,9 +19,7 @@ use isr_floor::{classify_played_overlap, score_end_of_turn};
 use isr_llm::{build_fast_messages, format_interrupted_assistant, FastLlmClient, StreamDelta};
 use isr_mcp::McpClientHub;
 use isr_runtime::{LiveVoiceCommand, RuntimeHandle};
-use isr_teacher::{
-    export_mlx_datasets, DatasetStore, TeacherClient, TeacherWorker, TeacherWorkerEvent,
-};
+use isr_teacher::{DatasetStore, TeacherClient, TeacherWorker, TeacherWorkerEvent};
 use isr_tts::{AlignmentTracker, TtsEvent, TtsWorker};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -80,6 +78,8 @@ pub struct VoiceOrchestrator {
     fast_llm: FastLlmClient,
     deliberate: Option<TeacherClient>,
     ds_store: DatasetStore,
+    training_loader: crate::training::ReviewLoader,
+    private_turns: std::collections::HashSet<String>,
     teacher_worker: TeacherWorker,
     history: Vec<ChatMessage>,
     active: Option<ActiveTurn>,
@@ -385,7 +385,9 @@ impl VoiceOrchestrator {
                     .jsr_model_dir
                     .as_ref()
                     .is_some_and(|d| d.join("phone_head.safetensors").is_file());
-            asr.capture_evidence(layered_cfg.audio.retain_audio == "keep", phones);
+            app.training.retain_audio =
+                cfg.retain_training_audio || layered_cfg.audio.retain_audio == "keep";
+            asr.capture_evidence(app.training.retain_audio, phones);
         }
         let deliberate =
             if let Some(spec) = layered_cfg.providers.get(&layered_cfg.roles.deliberate) {
@@ -466,6 +468,7 @@ impl VoiceOrchestrator {
         };
         let (pending_mcp_tx, pending_mcp_rx) = mpsc::channel(32);
 
+        app.training.retain_audio &= runtime.is_some();
         let orch = Self {
             cfg,
             session_id,
@@ -486,6 +489,8 @@ impl VoiceOrchestrator {
             fast_llm,
             deliberate,
             ds_store,
+            training_loader: Default::default(),
+            private_turns: Default::default(),
             teacher_worker,
             history: Vec::new(),
             active: None,
@@ -504,7 +509,7 @@ impl VoiceOrchestrator {
             last_power_publish: Instant::now(),
             edit_gate: Default::default(),
             edit_nonce: String::new(),
-            private_mode: false,
+            private_mode: app.private_mode,
             last_dropped_chunks: 0,
         };
         Ok((orch, app))
@@ -540,9 +545,28 @@ impl VoiceOrchestrator {
         app.status_toast = Some(format!("Barge-in: {}", next.label()));
     }
 
+    fn sync_privacy(&mut self, enabled: bool, app: &mut AppState) {
+        app.private_mode = enabled;
+        if enabled == self.private_mode {
+            return;
+        }
+        self.private_mode = enabled;
+        // Never complete a private utterance into a public ASR clip after a toggle.
+        if let Some(asr) = self.asr.as_mut() {
+            asr.reset_active();
+        }
+        if let Some(act) = &self.active {
+            self.private_turns.insert(act.turn_id.clone());
+        }
+        self.history.clear();
+        app.live_partial.clear();
+        self.training_loader.invalidate();
+        app.training.rows.clear();
+        app.training.follow();
+    }
+
     pub fn toggle_private_mode(&mut self, app: &mut AppState) {
-        self.private_mode = !self.private_mode;
-        app.private_mode = self.private_mode;
+        self.sync_privacy(!self.private_mode, app);
         if let Some(rt) = &self.runtime {
             let _ = rt.set_private_mode(self.private_mode, "tui_key");
         }
@@ -746,31 +770,87 @@ impl VoiceOrchestrator {
     }
 
     pub fn set_selected_turn_override(&mut self, train_worthy: bool, app: &mut AppState) {
-        if let Some(turn_id) = app.apply_human_override(train_worthy) {
+        let training = app.training_visible();
+        let id = if training {
+            app.training
+                .current()
+                .filter(|r| !r.active && app.training.error.is_none())
+                .map(|r| r.turn_id.clone())
+        } else {
+            app.inspected_turn().map(|t| t.turn_id.clone())
+        };
+        let Some(turn_id) = id else {
+            return;
+        };
+        if self.private_mode || app.private_mode || self.private_turns.contains(&turn_id) {
+            return;
+        }
+        // The Training tab binds an explicit accept to the displayed offline proposal.
+        // A background review by itself never supplies a human label.
+        let target = app
+            .training
+            .current()
+            .filter(|r| {
+                training && train_worthy && !r.offline_asr.is_empty() && !r.target.is_empty()
+            })
+            .map(|r| r.target.clone());
+        let save = || -> Result<(), String> {
             if let Some(rt) = &self.runtime {
+                if training {
+                    crate::training::reviewable(rt.tape(), &turn_id)?;
+                } else if rt.tape().is_private_mode()? || rt.tape().is_tombstoned(&turn_id)? {
+                    return Err("Turn unavailable".into());
+                }
                 let decision = if train_worthy {
                     "accepted"
                 } else {
                     "discarded"
                 };
-                let _ = rt.record_human_label(&turn_id, decision, None, None, "tui_key");
+                rt.record_human_label(&turn_id, decision, target.clone(), None, "tui_key")?;
+            } else if training {
+                return Err("Tape is unavailable".into());
             }
-            self.teacher_worker
-                .submit_human_override(turn_id, train_worthy, None);
-            app.status_toast = Some(
-                if train_worthy {
-                    "Marked turn TRAIN-WORTHY (saved to Tape + turns.jsonl)"
-                } else {
-                    "Marked turn SKIP for training (saved to Tape + turns.jsonl)"
-                }
-                .into(),
-            );
+            self.ds_store
+                .append(&isr_core::DatasetEntry::HumanOverride {
+                    turn_id: turn_id.clone(),
+                    train_worthy,
+                    edited_ideal_response: target.clone(),
+                })
+                .map_err(|e| format!("Dataset label failed to save: {e}"))
+        };
+        self.training_loader.invalidate();
+        if let Err(e) = save() {
+            app.last_error = Some(e);
+            return;
         }
+        if training {
+            app.training.selected = Some(turn_id.clone());
+            if let Some(t) = app.turns.iter_mut().find(|t| t.turn_id == turn_id) {
+                t.human_override = Some(train_worthy);
+            }
+        } else {
+            app.apply_human_override(train_worthy);
+        }
+        if let Some(row) = app.training.rows.iter_mut().find(|r| r.turn_id == turn_id) {
+            row.label = Some(train_worthy);
+        }
+        app.status_toast = Some(
+            if train_worthy {
+                "Marked turn TRAIN-WORTHY"
+            } else {
+                "Marked turn SKIP for training"
+            }
+            .into(),
+        );
     }
 
     pub fn export_dataset_now(&self, app: &mut AppState) {
         let out_dir = self.cfg.data_dir.join("exports");
-        match export_mlx_datasets(&self.ds_store, &out_dir) {
+        let Some(rt) = &self.runtime else {
+            app.last_error = Some("Tape unavailable for export".into());
+            return;
+        };
+        match crate::training::export_dataset(rt.tape(), &self.ds_store, &out_dir) {
             Ok(sum) => {
                 app.status_toast = Some(format!(
                     "Exported SFT {}/{} + DPO {} -> {}",
@@ -946,7 +1026,7 @@ impl VoiceOrchestrator {
             );
         }
         let turn_id = Uuid::new_v4().to_string();
-        self.start_fast_turn(turn_id, clean, 0.0, None, app);
+        self.start_fast_turn(turn_id, clean, 0.0, None, Instant::now(), app);
     }
 
     /// Non-blocking single tick called at ~50–60 Hz from the TUI event loop.
@@ -954,6 +1034,7 @@ impl VoiceOrchestrator {
         // 0. Poll live inbound WebSocket pipe commands (--ws-bridge) & RuntimeHub live voice bridge
         self.poll_ws_bridge(app);
         self.poll_runtime_hub(app);
+        self.sync_privacy(app.private_mode, app);
 
         // 1. Poll audio capture + barge-in + JSR streaming ASR
         self.poll_audio_and_asr(app);
@@ -995,6 +1076,9 @@ impl VoiceOrchestrator {
                 if !app.turns.iter().any(|t| t.turn_id == refinement.turn_id) {
                     continue;
                 }
+                if self.private_mode || self.private_turns.contains(&refinement.turn_id) {
+                    continue;
+                }
                 if let Some(rt) = &self.runtime {
                     let words: Vec<TapeWordConfidence> = refinement
                         .words
@@ -1017,9 +1101,6 @@ impl VoiceOrchestrator {
                     );
                 }
                 app.attach_commit_refinement(&refinement.turn_id, refinement.commit_text.clone());
-                if self.private_mode {
-                    continue;
-                }
                 self.teacher_worker.submit_commit_update(
                     refinement.turn_id,
                     refinement.commit_text,
@@ -1040,6 +1121,7 @@ impl VoiceOrchestrator {
                             }
                         }
                     }
+                    self.training_loader.invalidate();
                     app.attach_teacher_review(*rev);
                 }
                 TeacherWorkerEvent::Error { message, .. } => {
@@ -1069,6 +1151,43 @@ impl VoiceOrchestrator {
                     rt.publish_process_sample(p.cpu_pct, p.rss_mb, p.sleep_duty_pct, p.wake_count);
             }
             self.last_power_publish = Instant::now();
+        }
+        self.poll_training(app);
+    }
+
+    fn poll_training(&mut self, app: &mut AppState) {
+        if self.private_mode || app.private_mode {
+            self.training_loader.invalidate();
+            app.training.rows.clear();
+            app.training.follow();
+            return;
+        }
+        if !app.training_visible() {
+            return;
+        }
+        let Some(rt) = &self.runtime else {
+            app.training.error =
+                Some("Tape unavailable. Close any other ISR writer and restart.".into());
+            return;
+        };
+        self.training_loader
+            .tick(&mut app.training, rt.tape(), &self.ds_store);
+        if let Some(active) = &self.active {
+            if let Some(row) = app
+                .training
+                .rows
+                .iter_mut()
+                .find(|r| r.turn_id == active.turn_id && r.active)
+            {
+                row.generated.clone_from(&active.full_response);
+                row.status = if active.speaking_started_at.is_some() {
+                    row.latency_ms = Some(active.latencies.e2e_speech_to_audio_ms);
+                    "Speaking"
+                } else {
+                    "Thinking"
+                }
+                .into();
+            }
         }
     }
 
@@ -1501,6 +1620,7 @@ impl VoiceOrchestrator {
                     live_text,
                     live_ms,
                 } => {
+                    let endpoint_at = Instant::now();
                     app.live_partial.clear();
                     if let Some(log) = self.interrupt_log.as_mut() {
                         log.record_post_interrupt_transcript(&turn_id, &live_text);
@@ -1580,7 +1700,7 @@ impl VoiceOrchestrator {
                             },
                         );
                     }
-                    self.start_fast_turn(turn_id, query, live_ms, Some(samples), app);
+                    self.start_fast_turn(turn_id, query, live_ms, Some(samples), endpoint_at, app);
                 }
             }
         }
@@ -1711,8 +1831,7 @@ impl VoiceOrchestrator {
                     app.speaker_id = speaker;
                 }
                 LiveVoiceCommand::PrivateModeSync { enabled } => {
-                    self.private_mode = enabled;
-                    app.private_mode = enabled;
+                    self.sync_privacy(enabled, app);
                     if enabled {
                         self.edit_gate.clear();
                         if app.editor.take().is_some() {
@@ -1800,6 +1919,7 @@ impl VoiceOrchestrator {
         user_text: String,
         asr_live_ms: f64,
         samples: Option<(u64, u64)>,
+        endpoint_at: Instant,
         app: &mut AppState,
     ) {
         app.last_error = None;
@@ -1878,6 +1998,9 @@ impl VoiceOrchestrator {
             }
         }
 
+        if self.private_mode || app.private_mode {
+            self.private_turns.insert(turn_id.clone());
+        }
         // A reflex must cite the actual input, even when it never reaches a model.
         let heard_seq = self.runtime.as_ref().and_then(|rt| {
             let payload = if let Some((mic_sample_start, mic_sample_end)) = samples {
@@ -1991,7 +2114,6 @@ impl VoiceOrchestrator {
                     human_override: None,
                     tool_badge: Some(format!("reflex:{}", receipt.tool_name)),
                 });
-                app.dataset_turns += 1;
                 if !spoken.is_empty() {
                     app.status_toast = Some(spoken.clone());
                     self.speak_direct(&spoken, app);
@@ -2198,7 +2320,7 @@ impl VoiceOrchestrator {
             catalog: catalog_sha,
             route: "fast".into(),
             memory_context: mem_facts,
-            endpoint_at: Instant::now(),
+            endpoint_at,
             speaking_started_at: None,
             llm_done: false,
             tts_synth_done: self.tts.is_none(),
@@ -2600,6 +2722,7 @@ impl VoiceOrchestrator {
         });
         if ready_to_finish {
             if let Some(act) = self.active.take() {
+                let private = self.private_mode || self.private_turns.contains(&act.turn_id);
                 let (measured, grade) = delivery(&self.sink, act.gen);
                 let played_ms = self.sink.turn_played_ms();
                 let spoken = act.full_response.trim().to_owned();
@@ -2616,7 +2739,7 @@ impl VoiceOrchestrator {
                 if let Some(log) = self.interrupt_log.as_mut() {
                     log.record_clean_turn_complete(&act.turn_id, played_ms, &spoken);
                 }
-                if !spoken.is_empty() {
+                if !private && !spoken.is_empty() {
                     self.history
                         .push(ChatMessage::new(ChatRole::Assistant, spoken.clone()));
                 }
@@ -2629,7 +2752,11 @@ impl VoiceOrchestrator {
                         "live-turn-complete",
                         "isr-tts",
                         TapePayload::TtsPlayed {
-                            spoken_text: spoken.clone(),
+                            spoken_text: if private {
+                                String::new()
+                            } else {
+                                spoken.clone()
+                            },
                             unspoken_text: String::new(),
                             played_samples: measured,
                             alignment: DeliveryAlignment::Interp,
@@ -2646,7 +2773,7 @@ impl VoiceOrchestrator {
                         "live-turn-complete",
                         "isr-cli",
                         TapePayload::TurnClose {
-                            outcome: if self.private_mode {
+                            outcome: if private {
                                 TurnOutcome::Private
                             } else {
                                 TurnOutcome::Completed
@@ -2672,8 +2799,8 @@ impl VoiceOrchestrator {
                     act.routed_tool,
                     act.latencies,
                 );
-                app.dataset_turns += 1;
-                if !self.private_mode {
+                if !private {
+                    app.dataset_turns += 1;
                     record.served_state = Some(act.served_state);
                     record.catalog_sha256 = Some(act.catalog);
                     record.route = Some(act.route);
@@ -2786,6 +2913,7 @@ impl VoiceOrchestrator {
         self.escalation_rx = None;
 
         if let Some(act) = self.active.take() {
+            let private = self.private_mode || self.private_turns.contains(&act.turn_id);
             act.cancel.cancel();
             let interrupted_ms = (played_samples * 1000) / u64::from(self.sink.input_sample_rate());
             let spoken_prefix = act
@@ -2812,10 +2940,12 @@ impl VoiceOrchestrator {
             };
 
             // Record exact heard prefix into conversation history so the next turn recovers naturally!
-            self.history.push(ChatMessage::new(
-                ChatRole::Assistant,
-                format_interrupted_assistant(&spoken_prefix),
-            ));
+            if !private {
+                self.history.push(ChatMessage::new(
+                    ChatRole::Assistant,
+                    format_interrupted_assistant(&spoken_prefix),
+                ));
+            }
 
             if let Some(rt) = &self.runtime {
                 let _ = rt.tape().append(
@@ -2826,8 +2956,16 @@ impl VoiceOrchestrator {
                     "live-turn-interrupt",
                     "isr-tts",
                     TapePayload::TtsPlayed {
-                        spoken_text: spoken_prefix.clone(),
-                        unspoken_text: unspoken.clone(),
+                        spoken_text: if private {
+                            String::new()
+                        } else {
+                            spoken_prefix.clone()
+                        },
+                        unspoken_text: if private {
+                            String::new()
+                        } else {
+                            unspoken.clone()
+                        },
                         played_samples: measured,
                         alignment: DeliveryAlignment::Interp,
                         evidence_grade: grade,
@@ -2843,7 +2981,7 @@ impl VoiceOrchestrator {
                     "live-turn-interrupt",
                     "isr-cli",
                     TapePayload::TurnClose {
-                        outcome: if self.private_mode {
+                        outcome: if private {
                             TurnOutcome::Private
                         } else {
                             TurnOutcome::Interrupted
@@ -2879,9 +3017,9 @@ impl VoiceOrchestrator {
                 act.routed_tool,
                 act.latencies,
             );
-            app.dataset_turns += 1;
-            app.dataset_interrupted += 1;
-            if !self.private_mode {
+            if !private {
+                app.dataset_turns += 1;
+                app.dataset_interrupted += 1;
                 record.served_state = Some(act.served_state);
                 record.catalog_sha256 = Some(act.catalog);
                 record.route = Some(act.route);

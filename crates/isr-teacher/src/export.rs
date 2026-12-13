@@ -39,30 +39,35 @@ struct DpoPreferenceRow {
 /// Join append-only ledger entries and export `sft/train.jsonl`, `sft/valid.jsonl`, and
 /// `dpo/preferences.jsonl` inside `out_dir`.
 pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<ExportSummary, String> {
+    export_filtered(store, out_dir, |_| Ok(true))
+}
+
+/// Consult the owning Tape before emitting any legacy training examples.
+pub fn export_filtered(
+    store: &DatasetStore,
+    out_dir: &Path,
+    include: impl Fn(&str) -> Result<bool, String>,
+) -> Result<ExportSummary, String> {
     let entries = store.read_all()?;
     let mut turns: Vec<TurnRecord> = Vec::new();
-    let mut turn_idx: HashMap<String, usize> = HashMap::new();
+    let mut commits = HashMap::new();
     let mut reviews: HashMap<String, TeacherReview> = HashMap::new();
     let mut overrides: HashMap<String, (bool, Option<String>)> = HashMap::new();
 
     for entry in entries {
         match entry {
             DatasetEntry::Turn(t) => {
-                let idx = turns.len();
-                turn_idx.insert(t.turn_id.clone(), idx);
-                turns.push(*t);
+                if include(&t.turn_id)? {
+                    turns.push(*t);
+                }
             }
             DatasetEntry::AsrCommitUpdate {
                 turn_id,
                 asr_commit,
-                asr_words,
-                commit_ms,
+                ..
             } => {
-                if let Some(&idx) = turn_idx.get(&turn_id) {
-                    turns[idx].asr_commit = Some(asr_commit);
-                    turns[idx].asr_words = asr_words;
-                    turns[idx].latencies.asr_commit_ms = Some(commit_ms);
-                }
+                // JSR often finishes before the voice turn is appended.
+                commits.insert(turn_id, asr_commit);
             }
             DatasetEntry::TeacherReview(r) => {
                 reviews.insert(r.turn_id.clone(), *r);
@@ -104,7 +109,7 @@ pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<Expor
             continue;
         }
 
-        // Build clean target assistant turn: human edit > teacher route > teacher ideal > fast reply.
+        // Keeping a turn makes it eligible for review. It does not supply an ideal reply.
         let target_assistant = if let Some((_, Some(edited))) = ov {
             edited.clone()
         } else if let Some(r) = rev {
@@ -119,18 +124,21 @@ pub fn export_mlx_datasets(store: &DatasetStore, out_dir: &Path) -> Result<Expor
                 r.ideal_response.clone()
             }
         } else {
-            turn.fast_response_full.clone()
+            continue;
         };
-        if target_assistant.trim().is_empty() {
+        if matches!(target_assistant.trim(), "" | "[private]" | "[redacted]") {
             continue;
         }
 
         // Upgrade the final user message with higher-accuracy commit ASR if available.
         let mut prompt = turn.prompt_messages.clone();
-        if let Some(commit_text) = &turn.asr_commit {
+        if let Some(commit_text) = commits.get(&turn.turn_id).or(turn.asr_commit.as_ref()) {
             if let Some(last_user) = prompt.iter_mut().rev().find(|m| m.role == ChatRole::User) {
-                if !commit_text.trim().is_empty() {
-                    last_user.content = commit_text.clone();
+                // Preserve the exact state, tool and memory prefix that the model saw.
+                if !matches!(commit_text.trim(), "" | "[private]" | "[redacted]") {
+                    if let Some(prefix) = last_user.content.strip_suffix(&turn.asr_live) {
+                        last_user.content = format!("{prefix}{commit_text}");
+                    }
                 }
             }
         }
@@ -202,6 +210,50 @@ mod tests {
     use super::*;
     use chrono::Utc;
     use isr_core::{LatencyStats, TeacherScores};
+
+    #[test]
+    fn human_keep_requires_a_target_and_later_discard_removes_both_exports() {
+        let base = std::env::temp_dir().join(format!("isr-export-label-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = DatasetStore::open(&base).unwrap();
+        let out = base.join("exports");
+        let turn = TurnRecord::new(
+            "t1".into(),
+            "s1".into(),
+            "User request".into(),
+            vec![ChatMessage::new(ChatRole::User, "User request")],
+            vec![],
+            "model".into(),
+            "Fast reply".into(),
+            "Fast reply".into(),
+            false,
+            None,
+            None,
+            LatencyStats::default(),
+        );
+        store.append(&DatasetEntry::Turn(Box::new(turn))).unwrap();
+        let label = |train_worthy: bool, edited: Option<&str>| {
+            store
+                .append(&DatasetEntry::HumanOverride {
+                    turn_id: "t1".into(),
+                    train_worthy,
+                    edited_ideal_response: edited.map(str::to_owned),
+                })
+                .unwrap();
+            let summary = export_mlx_datasets(&store, &out).unwrap();
+            (
+                summary.sft_train_rows + summary.sft_valid_rows,
+                summary.dpo_preference_rows,
+            )
+        };
+        assert_eq!(label(true, None), (0, 0));
+        assert_eq!(label(true, Some("[private]")), (0, 0));
+        assert_eq!(label(true, Some("Better answer")), (1, 1));
+        assert_eq!(label(false, None), (0, 0));
+        assert_eq!(label(true, None), (0, 0));
+        assert_eq!(label(true, Some("Final answer")), (1, 1));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn exports_mlx_sft_and_dpo_from_append_only_ledger() {

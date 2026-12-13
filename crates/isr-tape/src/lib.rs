@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -203,6 +204,8 @@ struct TapeInner {
 pub struct TapeStore {
     inner: Arc<Mutex<TapeInner>>,
     bus: broadcast::Sender<TapeEvent>,
+    turn_revision: Arc<AtomicU64>,
+    privacy_revision: Arc<AtomicU64>,
 }
 
 impl TapeStore {
@@ -265,6 +268,8 @@ impl TapeStore {
                 _lease: lease,
             })),
             bus,
+            turn_revision: Arc::default(),
+            privacy_revision: Arc::default(),
         };
         if !indexed {
             store.rebuild_index()?;
@@ -286,6 +291,9 @@ impl TapeStore {
             .inner
             .lock()
             .map_err(|_| "tape store mutex poisoned".to_owned())?;
+        if enabled != guard.private_mode {
+            self.privacy_revision.fetch_add(1, Ordering::Release);
+        }
         guard.private_mode = enabled;
         Ok(())
     }
@@ -410,6 +418,9 @@ impl TapeStore {
             (ev, ckpt)
         };
 
+        if event.turn_id.is_some() {
+            self.turn_revision.fetch_add(1, Ordering::Release);
+        }
         let _ = self.bus.send(event.clone());
         if let Some(c) = ckpt_event {
             let _ = self.bus.send(c);
@@ -526,6 +537,34 @@ impl TapeStore {
             ..Default::default()
         })?;
         Ok(TurnView::project(turn_id, &events))
+    }
+
+    /// In-process invalidation for nonblocking views. Redactions can leave head_seq unchanged.
+    pub fn turn_revisions(&self) -> (u64, u64) {
+        (
+            self.turn_revision.load(Ordering::Acquire),
+            self.privacy_revision.load(Ordering::Acquire),
+        )
+    }
+
+    /// Use the kind/seq index. Reviewing an older model turn must not reorder the queue.
+    pub fn recent_model_ids(&self, limit: usize) -> Result<Vec<String>, String> {
+        let guard = self.inner.lock().map_err(|_| "tape store mutex poisoned")?;
+        if guard.private_mode {
+            return Ok(vec![]);
+        }
+        let mut stmt = guard
+            .conn
+            .prepare(
+                "SELECT turn_id FROM events e WHERE kind = 'llm.request' AND turn_id IS NOT NULL
+             AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id=e.turn_id)
+             ORDER BY seq DESC LIMIT ?1",
+            )
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params![limit.min(512) as i64], |r| r.get(0))
+            .map_err(|e| e.to_string())?;
+        rows.collect::<Result<_, _>>().map_err(|e| e.to_string())
     }
 
     pub fn recent_turns(&self, limit: usize) -> Result<Vec<TurnView>, String> {
@@ -847,6 +886,9 @@ impl TapeStore {
                     prompt_blob_sha256, ..
                 } => blobs_to_delete.push(prompt_blob_sha256.clone()),
                 TapePayload::AudioClipRef { sha256, .. } => blobs_to_delete.push(sha256.clone()),
+                TapePayload::TrainingReview { report_blob_sha256 } => {
+                    blobs_to_delete.push(report_blob_sha256.clone())
+                }
                 TapePayload::CriticSignals { dossier_sha256, .. } => {
                     blobs_to_delete.push(dossier_sha256.clone())
                 }
@@ -871,6 +913,7 @@ impl TapeStore {
                 params![turn_id, reason, Utc::now().to_rfc3339()],
             )
             .map_err(|e| format!("record tombstone: {e}"))?;
+        self.privacy_revision.fetch_add(1, Ordering::Release);
         index::cascade_redaction(&guard.conn, turn_id)?;
 
         let mut deleted = 0usize;
@@ -1087,6 +1130,8 @@ fn append_locked(
     let force_sync = matches!(
         ev.payload,
         TapePayload::TurnClose { .. }
+            | TapePayload::TrainingReview { .. }
+            | TapePayload::HumanLabel { .. }
             | TapePayload::ToolCall { .. }
             | TapePayload::ToolResult { .. }
             | TapePayload::Consent { .. }
@@ -1116,7 +1161,17 @@ fn put_blob_locked(blobs_dir: &Path, bytes: &[u8]) -> Result<String, String> {
     let path = subdir.join(&digest);
     if !path.exists() {
         let tmp = subdir.join(format!("{digest}.tmp"));
-        fs::write(&tmp, bytes).map_err(|e| format!("write blob tmp: {e}"))?;
+        let mut options = OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        options
+            .open(&tmp)
+            .and_then(|mut f| f.write_all(bytes))
+            .map_err(|e| format!("write blob tmp: {e}"))?;
         fs::rename(&tmp, &path).map_err(|e| format!("rename blob: {e}"))?;
     }
     Ok(digest)
@@ -1190,6 +1245,9 @@ fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {
 fn sanitize_payload(payload: TapePayload, marker: &str) -> TapePayload {
     let m = marker.to_owned();
     match payload {
+        TapePayload::TrainingReview { .. } => TapePayload::TrainingReview {
+            report_blob_sha256: sha256_hex(marker.as_bytes()),
+        },
         TapePayload::AsrPhones { .. } => TapePayload::AsrPhones {
             phones: m,
             sample_start: 0,

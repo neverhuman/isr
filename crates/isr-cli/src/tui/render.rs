@@ -21,6 +21,14 @@ fn apple_audio_label(mode: BargeInMode) -> &'static str {
 }
 
 pub fn draw(f: &mut Frame<'_>, app: &AppState) {
+    draw_frame(f, app);
+}
+
+pub(super) fn draw_frame(
+    f: &mut Frame<'_>,
+    app: &AppState,
+) -> Option<super::training::DisplayedRecord> {
+    let mut displayed = None;
     let p = app.active_palette();
     let area = f.area();
 
@@ -37,7 +45,9 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
 
     render_header(f, root[0], app, p);
 
-    if app.zen_mode && area.width >= 76 {
+    if app.training_visible() {
+        displayed = super::training::draw(f, root[1], app, p);
+    } else if app.zen_mode && area.width >= 76 {
         // JARVIS Zen Mode: Hero Arc Core left + spacious live Conversation right
         let body = Layout::default()
             .direction(Direction::Horizontal)
@@ -46,7 +56,7 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
         render_zen_presence(f, body[0], app, p);
         render_conversation(f, body[1], app, p);
     } else if app.show_inspector && area.width >= 96 {
-        // Studio Mode: Conversation left + 5-Tab Hub Inspector right
+        // Studio Mode: Conversation left + Hub Inspector right
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .constraints([Constraint::Percentage(59), Constraint::Percentage(41)])
@@ -57,11 +67,19 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
         render_conversation(f, root[1], app, p);
     }
 
-    if let Some(panel) = app.surface_panel.as_ref().filter(|_| !app.private_mode) {
+    if let Some(panel) = app
+        .surface_panel
+        .as_ref()
+        .filter(|_| !app.private_mode && !app.training_visible())
+    {
         let region = root[1];
         f.render_widget(Clear, region);
         crate::tui::panels::render_surface_panel(f, region, panel, &app.solved_theme);
-    } else if let Some(view) = app.editor.as_ref().filter(|_| !app.private_mode) {
+    } else if let Some(view) = app
+        .editor
+        .as_ref()
+        .filter(|_| !app.private_mode && !app.training_visible())
+    {
         let region = root[1];
         f.render_widget(Clear, region);
         let panes = Layout::default()
@@ -121,6 +139,7 @@ pub fn draw(f: &mut Frame<'_>, app: &AppState) {
     if app.command_palette_open {
         render_command_palette(f, area, app, p);
     }
+    displayed
 }
 
 fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
@@ -149,7 +168,7 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
         Style::default().fg(p.fg)
     };
 
-    let line = Line::from(vec![
+    let mut line = Line::from(vec![
         Span::styled(
             format!(" {icon} {} ", app.state.badge()),
             Style::default()
@@ -260,15 +279,22 @@ fn render_header(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             ),
             Style::default().fg(p.user),
         ),
-        Span::raw("   "),
-        Span::styled(
+    ]);
+    if app.training_visible() {
+        // Keep complete status fields. Timing belongs to the selected record below.
+        while line.width() > usize::from(area.width.saturating_sub(2)) {
+            line.spans.pop();
+        }
+    } else {
+        line.push_span("   ");
+        line.push_span(Span::styled(
             format!(
                 "TTFT {:.0}ms │ TTFA {:.0}ms │ E2E {:.0}ms",
                 lat.llm_ttft_ms, lat.tts_ttfa_ms, lat.e2e_speech_to_audio_ms
             ),
             Style::default().fg(p.teacher),
-        ),
-    ]);
+        ));
+    }
 
     let block = Block::default()
         .borders(Borders::ALL)
@@ -629,12 +655,17 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
         .constraints([Constraint::Length(1), Constraint::Min(10)])
         .split(area);
 
-    // 5-Tab Hub Inspector Header
+    // Hub Inspector Header
     let mut tab_spans = Vec::new();
+    let padded = area.width >= 54;
     for tab in InspectorTab::all() {
         let active = app.inspector_tab == tab;
         tab_spans.push(Span::styled(
-            format!(" {} ", tab.label()),
+            if padded {
+                format!(" {} ", tab.label())
+            } else {
+                format!("{} ", tab.label())
+            },
             if active {
                 Style::default()
                     .fg(p.bg)
@@ -644,7 +675,6 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
                 Style::default().fg(p.dim).bg(p.panel)
             },
         ));
-        tab_spans.push(Span::raw(" "));
     }
     f.render_widget(
         Paragraph::new(Line::from(tab_spans)).style(Style::default().bg(p.bg)),
@@ -657,6 +687,7 @@ fn render_studio_inspector(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Pal
         InspectorTab::State => render_inspector_state(f, outer[1], app, p),
         InspectorTab::Tape => render_inspector_tape(f, outer[1], app, p),
         InspectorTab::Hub => render_inspector_hub(f, outer[1], app, p),
+        InspectorTab::Training => {} // Uses the whole workspace in draw_frame.
     }
 }
 
@@ -1361,6 +1392,8 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             Span::styled(&app.input_buf, Style::default().fg(p.fg)),
             Span::styled("▍  (Enter send · Esc cancel)", Style::default().fg(p.dim)),
         ])
+    } else if app.training_visible() {
+        super::training::footer(app, p, area.width)
     } else {
         let toast = app
             .status_toast
@@ -1373,6 +1406,11 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" cut ", Style::default().fg(p.dim)),
+            Span::styled(
+                "6",
+                Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(" training ", Style::default().fg(p.dim)),
             Span::styled(
                 "z",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
@@ -1436,7 +1474,7 @@ fn render_footer(f: &mut Frame<'_>, area: Rect, app: &AppState, p: Palette) {
             ),
             Span::styled(" light/dark ", Style::default().fg(p.dim)),
             Span::styled(
-                "1-5",
+                "1-6",
                 Style::default().fg(p.accent).add_modifier(Modifier::BOLD),
             ),
             Span::styled(" tabs ", Style::default().fg(p.dim)),

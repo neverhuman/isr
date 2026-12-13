@@ -12,6 +12,7 @@ mod interrupt_log;
 mod orchestrator;
 mod power;
 mod speech_study;
+mod training;
 mod tui;
 mod ws_bridge;
 
@@ -26,7 +27,7 @@ use isr_core::{
     validate_tts_speed, BargeInMode, FastBackend, IsrConfig, TeacherProvider, DEFAULT_TTS_SPEED,
     MAX_TTS_SPEED, MIN_TTS_SPEED,
 };
-use isr_teacher::{export_mlx_datasets, DatasetStore};
+use isr_teacher::DatasetStore;
 
 use crate::tui::theme::ThemeKind;
 
@@ -41,6 +42,8 @@ fn usage() {
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
+           isr tape training-export --turn ID --out NEW_DIR    Prepare a local ASR + review bundle\n  \
+           isr tape training-review --file FILE                Import an offline proposal\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
            isr forge snapshot [--id ID]   Build immutable sealed-split (TRAIN/DEV/CONFIRM) snapshot\n  \
            isr adapter        <SUBCMD>    status | rollback (atomic adapter registry)\n  \
@@ -68,6 +71,8 @@ fn usage() {
            --fast-model MODEL             Model ID or preset: 35b | 30b | 4b | 2b | 1b (default 4b = Qwen3.5-4B-4bit)\n  \
            --abliterated-model MODEL      Explicit abliterated (unsafe) model ID (default <fast-model>:abliterated)\n  \
            --abliterated                  Start in abliterated (safeties OFF) mode (live toggle: 'a')\n  \
+           --fast-max-tokens N            Fast model output budget including thinking (default 160)\n  \
+           --retain-training-audio        Keep ASR input clips for local review in the TUI (default off)\n  \
            --enable-thinking              Turn thinking ON for fast path (default: false)\n  \
            --teacher-provider NAME        openai | anthropic | gemini | mock | disabled\n  \
            --teacher-model MODEL          Large reasoning model name for async QA\n  \
@@ -222,6 +227,16 @@ fn parse_common_config(rest: &[String]) -> Result<IsrConfig, String> {
     if has_flag("--abliterated") {
         cfg.abliterated = true;
     }
+    cfg.retain_training_audio = has_flag("--retain-training-audio");
+    if rest.last().is_some_and(|s| s == "--fast-max-tokens") {
+        return Err("--fast-max-tokens requires a positive integer".into());
+    }
+    if let Some(limit) = get_opt("--fast-max-tokens") {
+        cfg.fast_max_tokens = limit
+            .parse::<std::num::NonZeroU32>()
+            .map_err(|e| format!("--fast-max-tokens: {e}"))?
+            .get();
+    }
     if has_flag("--enable-thinking") {
         cfg.enable_thinking = true;
     }
@@ -302,7 +317,11 @@ async fn run() -> Result<(), String> {
         "export-dataset" => {
             let out_dir = PathBuf::from(get_opt("--out").unwrap_or_else(|| "exports".into()));
             let store = DatasetStore::open(&cfg.data_dir)?;
-            let summary = export_mlx_datasets(&store, &out_dir)?;
+            let summary = training::export_dataset(
+                &isr_tape::TapeStore::open(&cfg.data_dir)?,
+                &store,
+                &out_dir,
+            )?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&summary)
@@ -470,6 +489,19 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             println!("OK: Rebuilt index.sqlite with {n} events");
             Ok(())
         }
+        "training-export" | "training-review" => {
+            let arg = |key:&str| rest.windows(2).find(|w| w[0] == key).map(|w|w[1].as_str()).ok_or_else(||format!("Missing {key}"));
+            let dataset=DatasetStore::open(data_dir)?;
+            store.verify_chain()?;
+            if sub=="training-export" {
+                training::export(&store,&dataset,arg("--turn")?,std::path::Path::new(arg("--out")?))?;
+                println!("Saved local clip.wav, record.json and review.json");
+            } else {
+                training::import(&store,&dataset,std::path::Path::new(arg("--file")?))?;
+                println!("Offline proposal saved for review in Training");
+            }
+            Ok(())
+        }
         "speech-study" => { println!("{}",speech_study::evaluate(&store)?); Ok(()) },
         "mine-reflexes" => {
             let head = store.verify_chain()?;
@@ -509,7 +541,7 @@ fn run_tape_cmd(rest: &[String], data_dir: &std::path::Path) -> Result<(), Strin
             Ok(())
         }
         other => Err(format!(
-            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|mine-reflexes|redact)"
+            "unknown `isr tape` subcommand '{other}' (expected verify|rebuild-index|migrate-v1|speech-study|mine-reflexes|training-export|training-review|redact)"
         )),
     }
 }
@@ -1009,6 +1041,29 @@ fn run_persona_cmd(rest: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn audio_retention_and_reasoning_budget_are_explicit() {
+        let cfg = parse_common_config(&[]).unwrap();
+        assert!(!cfg.retain_training_audio);
+        assert!(!cfg.enable_thinking);
+        assert_eq!(cfg.fast_max_tokens, 160);
+        for bad in [
+            "--fast-max-tokens",
+            "--fast-max-tokens=0",
+            "--fast-max-tokens=-4",
+        ] {
+            assert!(parse_common_config(&[bad.into()]).is_err());
+        }
+        let cfg = parse_common_config(&[
+            "--fast-max-tokens".into(),
+            "8192".into(),
+            "--retain-training-audio".into(),
+        ])
+        .unwrap();
+        assert!(cfg.retain_training_audio);
+        assert_eq!(cfg.fast_max_tokens, 8192);
+    }
 
     #[test]
     fn apple_path_is_explicit_and_rejects_conflicting_devices() {

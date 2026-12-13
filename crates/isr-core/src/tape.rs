@@ -439,6 +439,10 @@ pub enum TapePayload {
     },
 
     // ── Learning / Meta events ───────────────────────────────────────────────
+    /// A local, provisional ASR/target proposal. It grants no training or tool authority.
+    TrainingReview {
+        report_blob_sha256: String,
+    },
     CriticSignals {
         turn_id: String,
         signals: Vec<String>,
@@ -604,6 +608,7 @@ impl TapePayload {
             | Self::Consent { .. }
             | Self::TapeOverflow { .. }
             | Self::LegacyTurn { .. }
+            | Self::TrainingReview { .. }
             | Self::CriticSignals { .. }
             | Self::CriticVerdict { .. }
             | Self::CriticEgress { .. }
@@ -674,6 +679,7 @@ impl TapePayload {
             Self::TtsCancel { .. } => "tts.cancel",
             Self::TtsPlayed { .. } => "tts.played",
             Self::Earcon { .. } => "earcon",
+            Self::TrainingReview { .. } => "training.review",
             Self::CriticSignals { .. } => "critic.signals",
             Self::CriticVerdict { .. } => "critic.verdict",
             Self::CriticEgress { .. } => "critic.egress",

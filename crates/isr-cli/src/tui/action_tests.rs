@@ -60,10 +60,19 @@ fn send_str(s: &str, orch: &mut VoiceOrchestrator, app: &mut AppState) {
 }
 
 fn render_frame(app: &AppState) -> String {
-    let backend = TestBackend::new(132, 38);
+    render_sized(app, 132, 38).0
+}
+
+fn render_sized(
+    app: &AppState,
+    width: u16,
+    height: u16,
+) -> (String, Option<super::training::DisplayedRecord>) {
+    let backend = TestBackend::new(width, height);
     let mut terminal = Terminal::new(backend).expect("create test terminal");
+    let mut displayed = None;
     terminal
-        .draw(|f| render::draw(f, app))
+        .draw(|f| displayed = render::draw_frame(f, app))
         .expect("draw test frame");
     let buf = terminal.backend().buffer();
     let mut out = String::new();
@@ -73,7 +82,7 @@ fn render_frame(app: &AppState) -> String {
         }
         out.push('\n');
     }
-    out
+    (out, displayed)
 }
 
 fn build_harness(tag: &str) -> (TempDirGuard, VoiceOrchestrator, AppState) {
@@ -558,19 +567,23 @@ async fn layout_inspector_tabs_turn_curation_and_export() {
     dispatch_key_event(key(KeyCode::Char('t')), &mut orch, &mut app);
     assert_ne!(app.show_inspector, after_t);
 
-    // Digits '1'..'5' switch all 5 Studio Inspector tabs and exit Zen mode
+    // Digit shortcuts select an inspector tab and exit Zen mode
     for (digit, expected_tab) in [
         ('1', InspectorTab::Core),
         ('2', InspectorTab::Actions),
         ('3', InspectorTab::State),
         ('4', InspectorTab::Tape),
         ('5', InspectorTab::Hub),
+        ('6', InspectorTab::Training),
     ] {
         dispatch_key_event(key(KeyCode::Char(digit)), &mut orch, &mut app);
         assert_eq!(app.inspector_tab, expected_tab);
         assert!(app.show_inspector);
         assert!(!app.zen_mode);
     }
+
+    dispatch_key_event(key(KeyCode::Char('1')), &mut orch, &mut app);
+    assert!(!app.training_visible());
 
     // Seed two turns and test Up/k, Down/j, Home/End/g, 'y' (TRAIN), 'n' (SKIP), 'x' (Export)
     for id in ["curate-1", "curate-2"] {
@@ -961,6 +974,13 @@ async fn plugin_review_requires_visible_complete_subject() {
     });
     let full = ratatui::layout::Rect::new(0, 0, 132, 38);
     assert!(render_frame(&app).contains(&sha));
+    app.training = demo_training();
+    app.training.older();
+    send_str("6yn", &mut orch, &mut app);
+    assert!(app.training.current().unwrap().label.is_none());
+    let (under_approval, displayed) = render_sized(&app, 132, 38);
+    assert!(under_approval.contains(&sha));
+    assert!(displayed.is_none());
     assert_eq!(
         render::displayed_plugin(full, &app).as_deref(),
         Some("plugin_example")
@@ -973,4 +993,252 @@ async fn plugin_review_requires_visible_complete_subject() {
     assert_eq!(app.pending_approvals.len(), 1);
     app.pending_approvals[0].args = json!({"body":"x".repeat(5000)});
     assert!(render::displayed_plugin(full, &app).is_none());
+}
+
+/// Synthetic records for headless rendering only.
+fn demo_training() -> crate::training::ReviewFeed {
+    use crate::training::{ReviewFeed, TrainingRow};
+    ReviewFeed {
+        rows: vec![
+            TrainingRow {
+                turn_id: "demo-active".into(),
+                time: "09:17:35".into(),
+                status: "Listening".into(),
+                active: true,
+                live: "What about tomorrow".into(),
+                ..Default::default()
+            },
+            TrainingRow {
+                turn_id: "demo-interrupted".into(),
+                time: "09:17:21".into(),
+                status: "Recorded".into(),
+                route: "Local reasoning".into(),
+                audio: "2.4 s  ·  16 kHz mono  ·  abcdef012345".into(),
+                live: "Is there time for a walk for lunch".into(),
+                refined: "Is there time for a walk before lunch?".into(),
+                state: "Free until 12:00. Calendar last synced at 09:15.".into(),
+                persona: "Helpful and direct".into(),
+                goals: "Give one concrete option and leave a buffer for travel.".into(),
+                model: "Local model (demo)".into(),
+                generated: "Yes, you have nearly three hours before lunch.".into(),
+                spoken: "Yes, you have".into(),
+                target: "Yes. A 30-minute walk at 11 leaves half an hour to get back.".into(),
+                reviewer: "Local reviewer (demo)".into(),
+                critique: "Offer a start time and leave room to return.".into(),
+                latency_ms: Some(486.2),
+                interrupted: true,
+                clip_sha: Some("abcdef0123456789".repeat(4)),
+                ..Default::default()
+            },
+            TrainingRow {
+                turn_id: "demo-labeled".into(),
+                time: "09:17:03".into(),
+                status: "Recorded".into(),
+                offline_asr: "When is lunch?".into(),
+                label: Some(true),
+                ..Default::default()
+            },
+        ],
+        retain_audio: true,
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn training_reviews_full_and_stacked_layouts_without_leaking_private_records() {
+    let (_td, mut orch, mut app) = build_harness("training_layout");
+    send_str("6", &mut orch, &mut app);
+    assert!(app.training_visible());
+    assert!(render_frame(&app).contains("Waiting for the first turn"));
+    app.training = demo_training();
+    app.state = TurnState::Listening;
+    app.status_toast = None;
+    assert!(render_frame(&app).contains("In progress"));
+    send_str("j", &mut orch, &mut app);
+    let (wide, shown) = render_sized(&app, 132, 38);
+    assert!(shown.is_some());
+    for text in [
+        "6 Training",
+        "Recent turns  2/3",
+        "Audio saving on",
+        "Recent 3",
+        "Clips 1",
+        "Targets 1",
+        "Labeled 1",
+        "LIVE",
+        "KEEP",
+        "Endpoint → first PCM   486 ms",
+        "Interrupted",
+        "2.4 s",
+        "JSR commit",
+        "Offline ASR  Pending",
+        "Local reasoning",
+        "Local model (demo)",
+        "Generated",
+        "Played",
+        "Local reviewer",
+        "Offer a start",
+        "Target",
+        "Calendar last synced",
+        "Helpful and direct",
+        "Give one concrete",
+        "demo-interrupted",
+        "abcdef012345",
+        "accept/skip",
+    ] {
+        assert!(wide.contains(text), "missing {text:?}\n{wide}");
+    }
+    let (small, shown) = render_sized(&app, 72, 24);
+    assert!(shown.is_some());
+    assert!(small.contains("Endpoint → first PCM"));
+    assert!(small.contains("PgUp/PgDn"));
+    assert!(render_sized(&app, 26, 10).1.is_none());
+    app.training.error = Some("demo read failure".into());
+    assert!(render_frame(&app).contains("demo read failure"));
+    app.training.error = None;
+    app.last_error = Some("demo label save failed".into());
+    assert!(render_frame(&app).contains("demo label save failed"));
+    app.private_mode = true;
+    app.status_toast = Some("sensitive reminder".into());
+    for (w, h) in [(132, 38), (72, 24)] {
+        let (hidden, displayed) = render_sized(&app, w, h);
+        assert!(displayed.is_none());
+        assert!(hidden.contains("Training records hidden"));
+        for secret in [
+            "demo",
+            "abcdef",
+            "lunch",
+            "09:17",
+            "sensitive reminder",
+            "accept/skip",
+        ] {
+            assert!(!hidden.contains(secret));
+        }
+    }
+}
+
+#[tokio::test]
+async fn training_navigation_pins_turn_ids_and_respects_input_and_modals() {
+    let (_td, mut orch, mut app) = build_harness("training_navigation");
+    app.training = demo_training();
+    send_str("i6yn", &mut orch, &mut app);
+    assert!(!app.training_visible());
+    assert_eq!(app.input_buf, "6yn");
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    send_str("6", &mut orch, &mut app);
+    app.displayed_training = render_sized(&app, 64, 24).1;
+    send_str("yn", &mut orch, &mut app);
+    assert!(app.training.rows[0].label.is_none());
+    dispatch_key_event(key(KeyCode::Down), &mut orch, &mut app);
+    assert_eq!(app.training.selected.as_deref(), Some("demo-interrupted"));
+    assert_eq!(app.selected_turn, None);
+    // The active row was displayed, not the newly selected completed record.
+    send_str("y", &mut orch, &mut app);
+    assert!(app.training.rows[1].label.is_none());
+    app.displayed_training = render_sized(&app, 64, 24).1;
+    dispatch_key_event(key(KeyCode::PageDown), &mut orch, &mut app);
+    assert!(app.training.scroll > 0);
+    for _ in 0..10 {
+        dispatch_key_event(key(KeyCode::PageDown), &mut orch, &mut app);
+    }
+    let end = render_sized(&app, 64, 24).0;
+    assert!(end.contains("Clip SHA256"));
+    let end_offset = app.training.scroll;
+    dispatch_key_event(key(KeyCode::PageUp), &mut orch, &mut app);
+    assert!(app.training.scroll < end_offset);
+    app.training.rows.insert(
+        0,
+        crate::training::TrainingRow {
+            turn_id: "demo-later".into(),
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.training.current().unwrap().turn_id, "demo-interrupted");
+    send_str("/jny", &mut orch, &mut app);
+    assert_eq!(app.palette_query, "jny");
+    assert!(render_sized(&app, 132, 38).1.is_none());
+    dispatch_key_event(key(KeyCode::Esc), &mut orch, &mut app);
+    app.private_mode = true;
+    send_str("gyn", &mut orch, &mut app);
+    assert_eq!(app.training.selected.as_deref(), Some("demo-interrupted"));
+    assert!(app.training.current().unwrap().label.is_none());
+    app.private_mode = false;
+    dispatch_key_event(key(KeyCode::Up), &mut orch, &mut app);
+    assert_eq!(app.training.current().unwrap().turn_id, "demo-active");
+    assert_eq!(app.training.scroll, 0);
+    dispatch_key_event(key(KeyCode::End), &mut orch, &mut app);
+    assert_eq!(app.training.selected, None);
+    assert_eq!(app.training.current().unwrap().turn_id, "demo-later");
+    send_str("z", &mut orch, &mut app);
+    assert!(!app.training_visible());
+}
+
+#[tokio::test]
+async fn training_labels_the_visible_model_record_in_tape() {
+    let (_td, mut orch, mut app) = build_harness("training_labels");
+    send_str("6", &mut orch, &mut app);
+    orch.submit_typed_text("Why is the night sky dark?".into(), &mut app);
+
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            orch.tick(&mut app);
+            if app.training.current().is_some_and(|r| !r.active) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("mock model turn must appear after it closes");
+    let turn_id = app.training.current().unwrap().turn_id.clone();
+    let tape = orch.runtime_handle().unwrap().tape().clone();
+    let label = || tape.project_turn(&turn_id).unwrap().unwrap().human_decision;
+    assert_eq!(label(), None);
+    send_str("y", &mut orch, &mut app);
+    assert_eq!(
+        label(),
+        None,
+        "do not label before the first displayed frame"
+    );
+    app.displayed_training = render_sized(&app, 132, 38).1;
+    dispatch_key_event(alt(KeyCode::Char('y')), &mut orch, &mut app);
+    assert_eq!(label(), None);
+    app.training.rows[0].target = "Changed since the last draw".into();
+    send_str("y", &mut orch, &mut app);
+    assert_eq!(label(), None, "a replacement target needs its own frame");
+    app.displayed_training = render_sized(&app, 132, 38).1;
+    send_str("y", &mut orch, &mut app);
+    assert_eq!(label().as_deref(), Some("accepted"));
+    app.displayed_training = render_sized(&app, 132, 38).1;
+    send_str("n", &mut orch, &mut app);
+    assert_eq!(label().as_deref(), Some("discarded"));
+}
+
+#[tokio::test]
+async fn training_does_not_revive_a_private_turn_when_privacy_changes_mid_reply() {
+    let (td, mut orch, mut app) = build_harness("training_private");
+    send_str("6p", &mut orch, &mut app);
+    assert!(app.private_mode);
+    orch.submit_typed_text("Explain a private astronomy idea".into(), &mut app);
+    let id = app.turns.last().unwrap().turn_id.clone();
+    send_str("p", &mut orch, &mut app);
+    let tape = orch.runtime_handle().unwrap().tape().clone();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            orch.tick(&mut app);
+            let v = tape.project_turn(&id).unwrap().unwrap();
+            if let Some(outcome) = v.outcome {
+                assert_eq!(outcome, isr_core::TurnOutcome::Private);
+                assert!(v.spoken_text.is_empty());
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(app.training.rows.is_empty());
+    assert_eq!(app.dataset_turns, 0);
+    let ds = isr_teacher::DatasetStore::open(td.path()).unwrap();
+    assert!(ds.read_all().unwrap().is_empty());
 }

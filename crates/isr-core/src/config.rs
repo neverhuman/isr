@@ -229,6 +229,9 @@ pub struct IsrConfig {
     /// Use a duplex macOS VoiceProcessingIO unit for the default audio route.
     #[serde(default)]
     pub apple_voice_processing: bool,
+    /// Keep the exact PCM passed to ASR in the local Tape for accepted voice turns.
+    #[serde(default)]
+    pub retain_training_audio: bool,
     pub soft_duck_ms: u32,
     pub hard_interrupt_ms: u32,
     pub sleep_gate_enabled: bool,
@@ -291,6 +294,7 @@ impl Default for IsrConfig {
             hangover_ms: 320,
             barge_in_mode: BargeInMode::PushToTalk,
             apple_voice_processing: false,
+            retain_training_audio: false,
             soft_duck_ms: 60,
             hard_interrupt_ms: 120,
             sleep_gate_enabled: true,
