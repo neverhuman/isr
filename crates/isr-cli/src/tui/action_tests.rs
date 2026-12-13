@@ -1242,3 +1242,88 @@ async fn training_does_not_revive_a_private_turn_when_privacy_changes_mid_reply(
     let ds = isr_teacher::DatasetStore::open(td.path()).unwrap();
     assert!(ds.read_all().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn training_waits_for_tape_writer_then_recovers_without_restart() {
+    use std::time::Duration;
+
+    let td = TempDirGuard::new("training_writer_handoff");
+    let writer = isr_tape::TapeStore::open(td.path()).expect("first ISR owns Tape");
+    let initial_seq = writer.head_seq().unwrap();
+    let (mut orch, mut app) = VoiceOrchestrator::build_headless_for_test(td.path().to_owned())
+        .expect("second ISR can start while Tape is busy");
+    assert!(orch.runtime_handle().is_none());
+
+    send_str("6", &mut orch, &mut app);
+    orch.tick(&mut app);
+    let (frame, displayed) = render_sized(&app, 132, 38);
+    let waiting = frame.to_ascii_lowercase();
+    assert!(
+        waiting.contains("wait") || waiting.contains("retry"),
+        "{frame}"
+    );
+    assert!(
+        waiting.contains("pid") && frame.contains(&std::process::id().to_string()),
+        "{frame}"
+    );
+    assert!(displayed.is_none() && app.training.rows.is_empty());
+    assert!(!frame.contains("accept/skip"));
+    send_str("ynp", &mut orch, &mut app);
+    orch.tick(&mut app);
+    assert!(render_frame(&app).contains("Training records hidden"));
+    send_str("p", &mut orch, &mut app);
+    assert!(orch.runtime_handle().is_none());
+    assert_eq!(writer.head_seq().unwrap(), initial_seq);
+    assert!(isr_teacher::DatasetStore::open(td.path())
+        .unwrap()
+        .read_all()
+        .unwrap()
+        .is_empty());
+
+    drop(writer);
+    tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            orch.tick(&mut app);
+            if orch.runtime_handle().is_some() && app.training.error.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("second ISR must acquire Tape and clear the waiting notice");
+    assert!(app.training_visible());
+    let prompt = "How do glaciers form?";
+    orch.submit_typed_text(prompt.into(), &mut app);
+    let id = app.turns.last().expect("new model turn").turn_id.clone();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            orch.tick(&mut app);
+            if app
+                .training
+                .current()
+                .is_some_and(|r| r.turn_id == id && !r.active)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("new turn must become reviewable in the open Training view");
+    let (frame, displayed) = render_sized(&app, 132, 38);
+    assert!(
+        frame.contains(prompt) && frame.contains("accept/skip"),
+        "{frame}"
+    );
+    app.displayed_training = displayed;
+    send_str("y", &mut orch, &mut app);
+    let turn = orch
+        .runtime_handle()
+        .unwrap()
+        .tape()
+        .project_turn(&id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(turn.human_decision.as_deref(), Some("accepted"));
+}

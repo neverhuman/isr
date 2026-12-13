@@ -11,6 +11,10 @@ use super::{app::AppState, theme::Palette};
 use crate::orchestrator::VoiceOrchestrator;
 use crate::training::{ReviewFeed, TrainingRow};
 
+mod queue_bar;
+mod waveform;
+use queue_bar::State;
+
 pub(super) struct DisplayedRecord {
     turn_id: String,
     complete: bool,
@@ -24,7 +28,7 @@ pub(super) fn handle_key(key: KeyEvent, app: &mut AppState, orch: &mut VoiceOrch
     // Consume review keys even when masked. Never fall through to conversation curation.
     if !matches!(
         key.code,
-        Up | Down | Home | End | PageUp | PageDown | Char('j' | 'k' | 'g' | 'y' | 'n')
+        Up | Down | Home | End | PageUp | PageDown | Char('j' | 'k' | 'g' | 'y' | 'n' | 'r')
     ) {
         return false;
     }
@@ -34,6 +38,12 @@ pub(super) fn handle_key(key: KeyEvent, app: &mut AppState, orch: &mut VoiceOrch
         || !app.pending_approvals.is_empty()
         || app.training.error.is_some()
     {
+        return true;
+    }
+    if key.code == Char('r') {
+        if key.kind == KeyEventKind::Press {
+            orch.start_training_asr(app);
+        }
         return true;
     }
     let feed = &mut app.training;
@@ -124,15 +134,24 @@ pub(super) fn draw(
         return None;
     }
 
-    let [summary, warning, body] = Layout::vertical([
+    let [summary, queue, warning, body] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Length(u16::from(app.last_error.is_some())),
+        Constraint::Length(1),
+        Constraint::Length(u16::from(
+            app.last_error.is_some() || (feed.batch_status.is_some() && !feed.queue.running()),
+        )),
         Constraint::Min(0),
     ])
     .areas(area);
+    f.render_widget(queue_bar::render(feed, queue.width, p), queue);
     if let Some(error) = app.last_error.as_deref() {
         f.render_widget(
             Line::styled(format!(" Error  {}", clean(error)), bold(p.danger)),
+            warning,
+        );
+    } else if let Some(status) = &feed.batch_status {
+        f.render_widget(
+            Line::styled(format!(" {}", clean(status)), bold(p.teacher)),
             warning,
         );
     }
@@ -209,7 +228,7 @@ pub(super) fn draw(
     );
     let detail_block = panel(title, p);
     let inside = detail_block.inner(detail);
-    let lines = detail_lines(row, usize::from(inside.width), p);
+    let lines = detail_lines(row, usize::from(inside.width), p, &feed.queue);
     let max_scroll = u16::try_from(lines.len())
         .unwrap_or(u16::MAX)
         .saturating_sub(inside.height);
@@ -310,6 +329,20 @@ fn draw_list(
                 Style::default().fg(p.dim)
             },
         );
+        let (status, fg) = match queue_bar::state(&feed.queue, r) {
+            State::Running => ("Decoding", p.accent),
+            State::Failed => ("Failed", p.danger),
+            State::Waiting => ("Pending", p.warn),
+            State::Ready if r.offline_proposal => ("Reviewed", p.teacher),
+            State::Ready => ("Ready", p.ok),
+            State::Excluded => ("", p.dim),
+        };
+        if !status.is_empty() {
+            head.push_span(Span::styled(
+                format!("  {status}"),
+                if selected { style } else { bold(fg) },
+            ));
+        }
         if stacked {
             head.push_span(preview);
             lines.push(head);
@@ -366,9 +399,14 @@ fn wrap_value(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-fn detail_lines(row: &TrainingRow, width: usize, p: Palette) -> Vec<Line<'static>> {
+fn detail_lines(
+    row: &TrainingRow,
+    width: usize,
+    p: Palette,
+    q: &crate::training::queue::Queue,
+) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
-    let mut field = |key: &str, value: &str, color: Color| {
+    let field = |lines: &mut Vec<Line<'static>>, key: &str, value: &str, color: Color| {
         if key.is_empty() {
             lines.push(Line::styled(format!(" {value}"), bold(color)));
             return;
@@ -393,21 +431,38 @@ fn detail_lines(row: &TrainingRow, width: usize, p: Palette) -> Vec<Line<'static
         .latency_ms
         .map(|ms| format!("{ms:.0} ms"))
         .unwrap_or_else(|| "—".into());
-    field("", &format!("Endpoint → first PCM   {delay}"), p.accent);
-    field("Audio", &row.audio, p.fg);
+    field(
+        &mut lines,
+        "",
+        &format!("Endpoint → first PCM   {delay}"),
+        p.accent,
+    );
+    field(&mut lines, "Audio", &row.audio, p.fg);
     if row.status == "Typed" {
-        field("Input", &row.live, p.user);
+        field(&mut lines, "Input", &row.live, p.user);
     } else {
-        field("Live", &row.live, p.user);
-        field("JSR commit", &row.refined, p.user);
+        field(&mut lines, "Live", &row.live, p.user);
+        field(&mut lines, "JSR commit", &row.refined, p.user);
         let offline = if !row.offline_asr.is_empty() {
             row.offline_asr.as_str()
-        } else if row.active || row.clip_sha.is_some() {
+        } else if row.active {
             "Pending"
+        } else if row.label == Some(false) {
+            "Skipped by reviewer"
+        } else if row.clip_sha.is_some() {
+            match queue_bar::state(q, row) {
+                State::Failed => "Failed · r to retry",
+                State::Running => "Decoding with Whisper large-v3…",
+                _ if q.running() => "Pending · Whisper queue",
+                _ => "Pending · r to run Whisper large-v3",
+            }
+        } else if row.audio == "No ASR clip retained" {
+            "No saved audio for this turn"
         } else {
-            "Clip unavailable"
+            "Audio failed verification"
         };
         field(
+            &mut lines,
             "Offline ASR",
             offline,
             if row.offline_asr.is_empty() {
@@ -416,15 +471,18 @@ fn detail_lines(row: &TrainingRow, width: usize, p: Palette) -> Vec<Line<'static
                 p.user
             },
         );
+        if let Some(wave) = &row.waveform {
+            lines.extend(waveform::render(wave, width, p));
+        }
     }
 
-    field("", "Response", p.assistant);
-    field("Route", &row.route, p.fg);
-    field("Model", &row.model, p.fg);
-    field("Generated", &row.generated, p.assistant);
-    field("Played", &row.spoken, p.assistant);
+    field(&mut lines, "", "Response", p.assistant);
+    field(&mut lines, "Route", &row.route, p.fg);
+    field(&mut lines, "Model", &row.model, p.fg);
+    field(&mut lines, "Generated", &row.generated, p.assistant);
+    field(&mut lines, "Played", &row.spoken, p.assistant);
 
-    field("", "Review", p.teacher);
+    field(&mut lines, "", "Review", p.teacher);
     let (label, color) = match row.label {
         Some(true) => ("Accepted", p.ok),
         Some(false) => ("Skipped", p.warn),
@@ -432,10 +490,11 @@ fn detail_lines(row: &TrainingRow, width: usize, p: Palette) -> Vec<Line<'static
         None if row.active => ("In progress", p.dim),
         None => ("Unlabeled", p.dim),
     };
-    field("Human", label, color);
-    field("Reviewer", &row.reviewer, p.fg);
-    field("Critique", &row.critique, p.fg);
+    field(&mut lines, "Human", label, color);
+    field(&mut lines, "Reviewer", &row.reviewer, p.fg);
+    field(&mut lines, "Critique", &row.critique, p.fg);
     field(
+        &mut lines,
         "Target",
         if row.target.is_empty() {
             "Pending"
@@ -445,13 +504,13 @@ fn detail_lines(row: &TrainingRow, width: usize, p: Palette) -> Vec<Line<'static
         p.teacher,
     );
 
-    field("", "Context", p.accent);
-    field("State", &row.state, p.fg);
-    field("Persona", &row.persona, p.fg);
-    field("Goals", &row.goals, p.fg);
-    field("Turn ID", &row.turn_id, p.dim);
+    field(&mut lines, "", "Context", p.accent);
+    field(&mut lines, "State", &row.state, p.fg);
+    field(&mut lines, "Persona", &row.persona, p.fg);
+    field(&mut lines, "Goals", &row.goals, p.fg);
+    field(&mut lines, "Turn ID", &row.turn_id, p.dim);
     if let Some(sha) = &row.clip_sha {
-        field("Clip SHA256", sha, p.dim);
+        field(&mut lines, "Clip SHA256", sha, p.dim);
     }
     lines
 }
@@ -473,6 +532,9 @@ pub(super) fn footer(app: &AppState, p: Palette, width: u16) -> Line<'static> {
         }
         if app.training.current().is_some_and(|r| !r.active) {
             key("y/n", " accept/skip ");
+        }
+        if !app.training.queue.running() {
+            key("r", " run ASR ");
         }
     }
     key("1–5", " tabs ");

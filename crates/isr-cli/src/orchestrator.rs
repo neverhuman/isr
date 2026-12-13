@@ -1,6 +1,7 @@
 //! Full-duplex voice conversation orchestrator coordinating JSR ASR, 2-stage Barge-In,
 //! Fast LLM streaming, XSR dual-streaming TTS, Local Memory, and Async Teacher QA.
 
+mod tape_start;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -79,7 +80,8 @@ pub struct VoiceOrchestrator {
     deliberate: Option<TeacherClient>,
     ds_store: DatasetStore,
     training_loader: crate::training::ReviewLoader,
-    private_turns: std::collections::HashSet<String>,
+    training_asr: Option<tokio::sync::oneshot::Receiver<String>>,
+    unrecorded_turns: std::collections::HashSet<String>,
     teacher_worker: TeacherWorker,
     history: Vec<ChatMessage>,
     active: Option<ActiveTurn>,
@@ -90,6 +92,7 @@ pub struct VoiceOrchestrator {
     interrupt_log: Option<InterruptLogger>,
     ws_bridge: Option<WsBridge>,
     runtime: Option<RuntimeHandle>,
+    tape_retry: Option<tape_start::Retry>,
     voice_rx: Option<tokio::sync::broadcast::Receiver<LiveVoiceCommand>>,
     mcp_hub: McpClientHub,
     pending_mcp_tx: mpsc::Sender<PendingMcpResult>,
@@ -178,7 +181,7 @@ impl VoiceOrchestrator {
         let ref_ring = Arc::new(RefEnergyRing::new());
         let ref_pcm = Arc::new(RefPcmRing::new());
         let mut active_jsr_version: Option<String> = None;
-        let mut asr = match &cfg.jsr_model_dir {
+        let asr = match &cfg.jsr_model_dir {
             Some(dir) => match AsrModelDir::resolve(dir).and_then(|md| {
                 let ver = crate::doctor::detect_active_jsr_version(&md);
                 AsrStreamer::load(&md, cfg.asr_threads, cfg.hangover_ms).map(|s| (s, ver))
@@ -317,42 +320,6 @@ impl VoiceOrchestrator {
         }
 
         let session_id = Uuid::new_v4().to_string();
-        let log_path = cfg
-            .interrupt_log_path
-            .clone()
-            .unwrap_or_else(|| cfg.data_dir.join("logs/interrupts.jsonl"));
-        let wav_dir = if cfg.dump_interrupt_wavs && !cfg.no_audio && !cfg.apple_voice_processing {
-            Some(cfg.data_dir.join("logs/wavs"))
-        } else {
-            None
-        };
-        let interrupt_log = match InterruptLogger::open(
-            log_path,
-            wav_dir,
-            SessionLogMeta {
-                session_id: session_id.clone(),
-                barge_in_mode: cfg.barge_in_mode,
-                soft_duck_ms: cfg.soft_duck_ms,
-                hard_interrupt_ms: cfg.hard_interrupt_ms,
-                hangover_ms: cfg.hangover_ms,
-                tts_speed: cfg.tts_speed,
-                speaker_id: cfg.speaker_id,
-                trim_leading_silence: cfg.trim_leading_silence,
-                mic_label: app.mic_label.clone(),
-                sink_label: app.sink_label.clone(),
-                fast_model: app.fast_model_label.clone(),
-            },
-        ) {
-            Ok(logger) => {
-                app.status_toast = Some(format!("Interrupt log: {}", logger.log_path().display()));
-                Some(logger)
-            }
-            Err(e) => {
-                eprintln!("[isr] Interrupt logger disabled: {e}");
-                None
-            }
-        };
-
         let mut layered_cfg = if std::path::Path::new("isr.toml").is_file() {
             isr_config::LayeredConfig::load_file(std::path::Path::new("isr.toml"))?
         } else {
@@ -378,17 +345,6 @@ impl VoiceOrchestrator {
             isr_config::load_persona(&path)?.0
         };
 
-        let mcp_hub = McpClientHub::new();
-        if let Some(asr) = asr.as_mut() {
-            let phones = layered_cfg.audio.retain_phones
-                && cfg
-                    .jsr_model_dir
-                    .as_ref()
-                    .is_some_and(|d| d.join("phone_head.safetensors").is_file());
-            app.training.retain_audio =
-                cfg.retain_training_audio || layered_cfg.audio.retain_audio == "keep";
-            asr.capture_evidence(app.training.retain_audio, phones);
-        }
         let deliberate =
             if let Some(spec) = layered_cfg.providers.get(&layered_cfg.roles.deliberate) {
                 if spec.kind == "openai_compat"
@@ -418,58 +374,9 @@ impl VoiceOrchestrator {
             } else {
                 None
             };
-        let configured_servers = layered_cfg.mcp.server.clone();
-        let mut voice_rx = None;
-        let runtime = match RuntimeHandle::start(layered_cfg, persona) {
-            Ok(rt) => {
-                voice_rx = Some(rt.subscribe_voice());
-                if start_external_io {
-                    if let Ok(cwd) = std::env::current_dir() {
-                        let mut attached = mcp_hub.attach_builtin_ts_servers(&cwd, &rt);
-                        attached
-                            .extend(mcp_hub.attach_configured_servers(&configured_servers, &rt));
-                        if !attached.is_empty() {
-                            let _ = mcp_hub.refresh_world_state(&rt);
-                            let recovery = mcp_hub.clone();
-                            let runtime = rt.clone();
-                            tokio::spawn(async move {
-                                if recovery.reconcile_pending(&runtime).await.is_err() {
-                                    eprintln!("Unable to read pending tool receipts");
-                                }
-                            });
-                        }
-                        app.connected_mcp_servers = attached;
-                    }
-                }
-                if let Ok(solved) = rt.solved_theme() {
-                    app.apply_solved_theme(solved);
-                }
-                if let Ok(h) = rt.health() {
-                    app.total_tools = h.registered_tools;
-                    app.tape_head_seq = h.tape_head_seq;
-                    app.state_rev = h.state_rev;
-                    app.private_mode = h.private_mode;
-                    app.safety_read_only = h.safety_read_only;
-                }
-                if start_external_io {
-                    // Expose live MCP HTTP + SSE Tape endpoint on 127.0.0.1:18910 so ISR Studio
-                    // shows live voice turns immediately (best-effort if isrd already bound).
-                    let rt_http = rt.clone();
-                    tokio::spawn(async move {
-                        let _ = isr_mcp::serve_http(rt_http, isr_config::DEFAULT_HTTP_ADDR).await;
-                    });
-                }
-                Some(rt)
-            }
-            Err(e) => {
-                eprintln!("[isr] Tape runtime unavailable (isrd running?): {e}");
-                None
-            }
-        };
         let (pending_mcp_tx, pending_mcp_rx) = mpsc::channel(32);
 
-        app.training.retain_audio &= runtime.is_some();
-        let orch = Self {
+        let mut orch = Self {
             cfg,
             session_id,
             capture,
@@ -490,7 +397,8 @@ impl VoiceOrchestrator {
             deliberate,
             ds_store,
             training_loader: Default::default(),
-            private_turns: Default::default(),
+            training_asr: None,
+            unrecorded_turns: Default::default(),
             teacher_worker,
             history: Vec::new(),
             active: None,
@@ -498,11 +406,12 @@ impl VoiceOrchestrator {
             eof_flushed: false,
             last_playback_active_at: None,
             recent_ai_spoken: None,
-            interrupt_log,
+            interrupt_log: None,
             ws_bridge,
-            runtime,
-            voice_rx,
-            mcp_hub,
+            runtime: None,
+            tape_retry: None,
+            voice_rx: None,
+            mcp_hub: McpClientHub::new(),
             pending_mcp_tx,
             pending_mcp_rx,
             last_hub_sync: Instant::now(),
@@ -512,6 +421,14 @@ impl VoiceOrchestrator {
             private_mode: app.private_mode,
             last_dropped_chunks: 0,
         };
+        orch.start_tape(
+            tape_start::Startup {
+                config: layered_cfg,
+                persona,
+                external_io: start_external_io,
+            },
+            &mut app,
+        );
         Ok((orch, app))
     }
 
@@ -556,7 +473,7 @@ impl VoiceOrchestrator {
             asr.reset_active();
         }
         if let Some(act) = &self.active {
-            self.private_turns.insert(act.turn_id.clone());
+            self.unrecorded_turns.insert(act.turn_id.clone());
         }
         self.history.clear();
         app.live_partial.clear();
@@ -782,7 +699,11 @@ impl VoiceOrchestrator {
         let Some(turn_id) = id else {
             return;
         };
-        if self.private_mode || app.private_mode || self.private_turns.contains(&turn_id) {
+        if self.runtime.is_none()
+            || self.private_mode
+            || app.private_mode
+            || self.unrecorded_turns.contains(&turn_id)
+        {
             return;
         }
         // The Training tab binds an explicit accept to the displayed offline proposal.
@@ -790,9 +711,7 @@ impl VoiceOrchestrator {
         let target = app
             .training
             .current()
-            .filter(|r| {
-                training && train_worthy && !r.offline_asr.is_empty() && !r.target.is_empty()
-            })
+            .filter(|r| training && train_worthy && r.offline_proposal && !r.target.is_empty())
             .map(|r| r.target.clone());
         let save = || -> Result<(), String> {
             if let Some(rt) = &self.runtime {
@@ -1032,6 +951,7 @@ impl VoiceOrchestrator {
     /// Non-blocking single tick called at ~50–60 Hz from the TUI event loop.
     pub fn tick(&mut self, app: &mut AppState) {
         // 0. Poll live inbound WebSocket pipe commands (--ws-bridge) & RuntimeHub live voice bridge
+        self.poll_tape_start(app);
         self.poll_ws_bridge(app);
         self.poll_runtime_hub(app);
         self.sync_privacy(app.private_mode, app);
@@ -1076,7 +996,7 @@ impl VoiceOrchestrator {
                 if !app.turns.iter().any(|t| t.turn_id == refinement.turn_id) {
                     continue;
                 }
-                if self.private_mode || self.private_turns.contains(&refinement.turn_id) {
+                if self.private_mode || self.unrecorded_turns.contains(&refinement.turn_id) {
                     continue;
                 }
                 if let Some(rt) = &self.runtime {
@@ -1155,10 +1075,78 @@ impl VoiceOrchestrator {
         self.poll_training(app);
     }
 
+    pub fn start_training_asr(&mut self, app: &mut AppState) {
+        if self.runtime.is_none()
+            || self.private_mode
+            || app.private_mode
+            || self.training_asr.is_some()
+            || app.training.queue.running()
+            || !app.training_visible()
+        {
+            return;
+        }
+        let root = self.cfg.data_dir.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new()
+            .name("training-asr".into())
+            .spawn(move || {
+                // A separate process keeps model startup and teardown independent
+                // of the live Tokio runtime. It owns no mic or Tape writer lease.
+                let result = std::env::current_exe().and_then(|exe| {
+                    std::process::Command::new(exe)
+                        .arg("training-asr")
+                        .arg("--data-dir")
+                        .arg(root)
+                        .stdin(std::process::Stdio::null())
+                        .output()
+                });
+                let message = match result {
+                    Ok(out) if out.status.success() => match serde_json::from_slice::<
+                        crate::training::offline::Summary,
+                    >(&out.stdout)
+                    {
+                        Ok(s) => format!(
+                            "Whisper large-v3 · {} new · {} already done · {} skipped",
+                            s.decoded, s.cached, s.skipped
+                        ),
+                        Err(_) => "Whisper finished. Refreshing records.".to_owned(),
+                    },
+                    Ok(out) => format!(
+                        "Offline ASR · {}",
+                        String::from_utf8_lossy(&out.stderr).trim()
+                    ),
+                    Err(e) => format!("Offline ASR failed · {e}"),
+                };
+                let _ = tx.send(message);
+            });
+        if let Err(e) = started {
+            app.last_error = Some(e.to_string());
+            return;
+        }
+        self.training_asr = Some(rx);
+        app.training.batch_status =
+            Some("Whisper large-v3 · checking weights and transcribing pending clips…".into());
+    }
+
     fn poll_training(&mut self, app: &mut AppState) {
+        if let Some(rx) = self.training_asr.as_mut() {
+            use tokio::sync::oneshot::error::TryRecvError;
+            let done = match rx.try_recv() {
+                Ok(message) => Some(message),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Closed) => Some("Offline ASR stopped".into()),
+            };
+            if let Some(message) = done {
+                self.training_asr = None;
+                app.training.batch_status = Some(message);
+                self.training_loader.invalidate();
+            }
+        }
         if self.private_mode || app.private_mode {
             self.training_loader.invalidate();
             app.training.rows.clear();
+            app.training.queue = Default::default();
+            app.training.batch_status = None;
             app.training.follow();
             return;
         }
@@ -1166,8 +1154,6 @@ impl VoiceOrchestrator {
             return;
         }
         let Some(rt) = &self.runtime else {
-            app.training.error =
-                Some("Tape unavailable. Close any other ISR writer and restart.".into());
             return;
         };
         self.training_loader
@@ -1681,7 +1667,7 @@ impl VoiceOrchestrator {
                             .as_ref()
                             .is_some_and(|rt| rt.is_editor_input(&query))
                     {
-                        self.record_acoustics(&turn_id, evidence);
+                        self.record_acoustics(&turn_id, evidence, app);
                     }
                     if let Some(rt) = &self.runtime {
                         let e = score_end_of_turn(&query, 160, 900);
@@ -1706,7 +1692,12 @@ impl VoiceOrchestrator {
         }
     }
 
-    fn record_acoustics(&self, turn: &str, e: isr_asr::stream::AcousticEvidence) {
+    fn record_acoustics(
+        &self,
+        turn: &str,
+        e: isr_asr::stream::AcousticEvidence,
+        app: &mut AppState,
+    ) {
         let Some(rt) = &self.runtime else { return };
         if self.private_mode || rt.is_private_mode() != Ok(false) {
             return;
@@ -1731,14 +1722,16 @@ impl VoiceOrchestrator {
         }
         if !e.pcm.is_empty() {
             let pcm: Vec<_> = e.pcm.into_iter().flat_map(i16::to_le_bytes).collect();
-            if let Ok(sha256) = rt.tape().put_blob(&pcm) {
-                let _ = record(TapePayload::AudioClipRef {
+            if let Err(error) = rt.tape().put_training_clip(&pcm).and_then(|sha256| {
+                record(TapePayload::AudioClipRef {
                     channel: "mic-pcm16le-16000".into(),
-                    relpath: format!("blobs/sha256/{}/{sha256}", &sha256[..2]),
+                    relpath: format!("dataset/audio/sha256/{}/{sha256}", &sha256[..2]),
                     sha256,
                     sample_start: e.start,
                     sample_end: e.end,
-                });
+                })
+            }) {
+                app.last_error = Some(format!("Training audio was not saved · {error}"));
             }
         }
     }
@@ -1998,8 +1991,8 @@ impl VoiceOrchestrator {
             }
         }
 
-        if self.private_mode || app.private_mode {
-            self.private_turns.insert(turn_id.clone());
+        if self.runtime.is_none() || self.private_mode || app.private_mode {
+            self.unrecorded_turns.insert(turn_id.clone());
         }
         // A reflex must cite the actual input, even when it never reaches a model.
         let heard_seq = self.runtime.as_ref().and_then(|rt| {
@@ -2722,7 +2715,7 @@ impl VoiceOrchestrator {
         });
         if ready_to_finish {
             if let Some(act) = self.active.take() {
-                let private = self.private_mode || self.private_turns.contains(&act.turn_id);
+                let private = self.private_mode || self.unrecorded_turns.contains(&act.turn_id);
                 let (measured, grade) = delivery(&self.sink, act.gen);
                 let played_ms = self.sink.turn_played_ms();
                 let spoken = act.full_response.trim().to_owned();
@@ -2913,7 +2906,7 @@ impl VoiceOrchestrator {
         self.escalation_rx = None;
 
         if let Some(act) = self.active.take() {
-            let private = self.private_mode || self.private_turns.contains(&act.turn_id);
+            let private = self.private_mode || self.unrecorded_turns.contains(&act.turn_id);
             act.cancel.cancel();
             let interrupted_ms = (played_samples * 1000) / u64::from(self.sink.input_sample_rate());
             let spoken_prefix = act

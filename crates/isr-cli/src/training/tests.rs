@@ -254,3 +254,258 @@ fn redaction_excludes_legacy_rows_even_after_review_and_early_commit() {
     assert!(fs::read_to_string(&path).unwrap().is_empty());
     assert!(load_rows(&t, &ds).unwrap().is_empty());
 }
+
+#[test]
+fn waveform_preserves_signed_extrema_and_falls_back_to_jsr_live_until_commit() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tape = TapeStore::open(tmp.path()).unwrap();
+    fixture(&tape, "voice", 8);
+    let mut view = tape.project_turn("voice").unwrap().unwrap();
+    view.asr_commit = None;
+    let mut samples = vec![0i16; 4097];
+    samples[..4].copy_from_slice(&[i16::MIN, i16::MAX, 600, 300]);
+    samples[4096] = -100;
+    let pcm: Vec<_> = samples.into_iter().flat_map(i16::to_le_bytes).collect();
+    let live = Waveform::from_pcm(&pcm, &view);
+    assert_eq!(live.duration_ms, 257);
+    assert_eq!(live.peaks.len(), 2048);
+    assert_eq!(live.peaks[0], (i16::MIN, i16::MAX));
+    assert_eq!(live.peaks[1], (300, 600));
+    assert_eq!(live.peaks[2047], (-100, 0));
+    assert_eq!(live.source, "JSR live");
+    assert_eq!(live.words[0].text, "hello");
+    assert_eq!(live.words[0].confidence, None);
+
+    view.asr_commit = Some("Hello there".into());
+    view.asr_words = [("Hello", 0.75), ("there", 1.1)]
+        .into_iter()
+        .map(|(word, score)| isr_core::TapeWordConfidence {
+            word: word.into(),
+            confidence: Some(score),
+        })
+        .collect();
+    let commit = Waveform::from_pcm(&pcm, &view);
+    assert_eq!(commit.peaks, live.peaks);
+    assert_eq!(commit.source, "JSR commit");
+    assert_eq!(commit.words[0].confidence, Some(0.75));
+    assert_eq!(commit.words[1].confidence, None);
+    assert!(commit
+        .words
+        .iter()
+        .all(|w| w.start_ms.is_none() && w.end_ms.is_none()));
+}
+
+fn decode_fixture(pcm: &[u8]) -> Result<(String, Vec<WaveWord>), String> {
+    assert_eq!(pcm, &[123; 8]);
+    Ok(("Hello there".into(), untimed("Hello there")))
+}
+
+#[test]
+fn offline_asr_updates_display_once_without_approving_or_replacing_jsr() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tape = TapeStore::open(tmp.path()).unwrap();
+    let ds = DatasetStore::open(tmp.path()).unwrap();
+    fixture(&tape, "skipped", 8);
+    fixture(&tape, "invalid", 6);
+    fixture(&tape, "missing", 0);
+    fixture(&tape, "voice", 8);
+    append(
+        &tape,
+        "skipped",
+        TapePayload::HumanLabel {
+            target_turn_id: "skipped".into(),
+            decision: "discarded".into(),
+            edited_text: None,
+            blind_pair_choice: None,
+        },
+    );
+    let head = tape.head_seq().unwrap();
+    let before = load_rows(&tape, &ds).unwrap().remove(0);
+    let jsr = before.waveform.unwrap();
+    assert_eq!(jsr.source, "JSR commit");
+    assert_eq!(jsr.words[0].text, "Hello!");
+    let ran = offline::batch(tmp.path(), None, decode_fixture).unwrap();
+    assert_eq!(
+        (ran.decoded, ran.skipped, ran.cached, ran.failed),
+        (1, 2, 0, 0)
+    );
+    let again = offline::batch(tmp.path(), None, |_| panic!("unexpected repeat decode")).unwrap();
+    assert_eq!((again.decoded, again.skipped, again.cached), (0, 2, 1));
+    let missing = offline::batch(tmp.path(), Some("missing"), |_| panic!("missing clip")).unwrap();
+    assert_eq!(missing.skipped, 1);
+
+    let row = load_rows(&tape, &ds).unwrap().remove(0);
+    assert_eq!(row.live, "hello");
+    assert_eq!(row.refined, "Hello!");
+    assert!(row.offline_asr.contains("Hello there"));
+    let wave = row.waveform.unwrap();
+    assert_eq!(wave.peaks, jsr.peaks);
+    assert_eq!(wave.source, "Whisper large-v3");
+    assert_eq!(wave.words[1].text, "there");
+    assert!(!row.offline_proposal);
+    assert!(row.target.is_empty() && row.reviewer.is_empty());
+    assert_eq!(row.label, None);
+    assert_eq!(tape.head_seq().unwrap(), head);
+    assert!(ds.read_all().unwrap().is_empty());
+}
+
+#[test]
+fn stale_or_corrupt_offline_cache_reverts_to_jsr_and_can_be_recomputed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let tape = TapeStore::open(tmp.path()).unwrap();
+    let ds = DatasetStore::open(tmp.path()).unwrap();
+    fixture(&tape, "voice", 8);
+    let path = isr_tape::offline_transcript_path(tmp.path(), "voice");
+    offline::batch(tmp.path(), None, decode_fixture).unwrap();
+    let original: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    let reject = |bytes: &[u8]| {
+        fs::write(&path, bytes).unwrap();
+        let row = load_rows(&tape, &ds).unwrap().remove(0);
+        assert!(row.offline_asr.is_empty());
+        assert_eq!(row.waveform.unwrap().source, "JSR commit");
+    };
+    for field in [
+        "turn_id",
+        "prompt_sha256",
+        "clip_sha256",
+        "model_sha256",
+        "recipe",
+    ] {
+        let mut stale = original.clone();
+        stale[field] = json!("stale");
+        reject(&serde_json::to_vec(&stale).unwrap());
+    }
+    for (field, value) in [("confidence", json!(-0.1)), ("text", json!("different"))] {
+        let mut corrupt = original.clone();
+        corrupt["words"][0][field] = value;
+        reject(&serde_json::to_vec(&corrupt).unwrap());
+    }
+    reject(b"{");
+    let failed = offline::batch(tmp.path(), None, |_| Err("decode failed".into())).unwrap();
+    assert_eq!((failed.decoded, failed.failed, failed.cached), (0, 1, 0));
+    assert!(load_rows(&tape, &ds).unwrap()[0].offline_asr.is_empty());
+    let repaired = offline::batch(tmp.path(), None, decode_fixture).unwrap();
+    assert_eq!((repaired.decoded, repaired.cached), (1, 0));
+    assert!(load_rows(&tape, &ds).unwrap()[0]
+        .offline_asr
+        .contains("Hello there"));
+}
+
+#[test]
+fn redaction_prevents_or_purges_offline_results_even_during_recognition() {
+    for during in [true, false] {
+        let tmp = tempfile::tempdir().unwrap();
+        let tape = TapeStore::open(tmp.path()).unwrap();
+        fixture(&tape, "voice", 8);
+        let path = isr_tape::offline_transcript_path(tmp.path(), "voice");
+        let summary = offline::batch(tmp.path(), None, |pcm| {
+            if during {
+                tape.redact_turn("voice", "test").unwrap();
+            }
+            decode_fixture(pcm)
+        })
+        .unwrap();
+        if !during {
+            assert_eq!(summary.decoded, 1);
+            assert!(path.is_file());
+            tape.redact_turn("voice", "test").unwrap();
+        } else {
+            assert_eq!((summary.decoded, summary.skipped), (0, 1));
+        }
+        assert!(!path.exists());
+        let next = offline::batch(tmp.path(), Some("voice"), |_| panic!("redacted turn")).unwrap();
+        assert_eq!(next.skipped, 1);
+    }
+}
+
+#[test]
+fn whisper_confidence_uses_weakest_lexical_piece_and_bounds_word_times() {
+    let segments = json!({"transcription": [
+        {"text":" Evening!", "offsets":{"from":20,"to":260}, "tokens":[
+            {"id":50257,"text":"[_BEG_]","p":0.01},
+            {"id":123,"text":" Eve","p":0.85},
+            {"id":99,"text":"n","p":0.62},
+            {"id":63,"text":"ing","p":0.95},
+            {"id":1,"text":"!","p":0.02}
+        ]},
+        {"text":" Nine", "offsets":{"from":280,"to":800}, "tokens":[
+            {"id":8,"text":" Nine","p":1.1}
+        ]},
+        {"text":" ten", "offsets":{"from":900,"to":900}, "tokens":[]}
+    ]});
+    let (text, words) =
+        offline::parse_output(&serde_json::to_vec(&segments).unwrap(), 450).unwrap();
+    assert_eq!(text, "Evening! Nine ten");
+    assert_eq!(words.len(), 3);
+    assert_eq!(words[0].confidence, Some(0.62));
+    assert_eq!((words[0].start_ms, words[0].end_ms), (Some(20), Some(260)));
+    assert_eq!(words[1].confidence, None);
+    assert_eq!((words[1].start_ms, words[1].end_ms), (Some(280), Some(450)));
+    assert_eq!((words[2].start_ms, words[2].end_ms), (None, None));
+}
+
+#[test]
+fn whisper_rejects_invalid_text_and_does_not_guess_alignment() {
+    assert!(offline::parse_output(b"{", 500).is_err());
+    assert!(offline::parse_output(br#"{"transcription":[]}"#, 500).is_err());
+    let parse = |text: &str| {
+        let json = json!({"transcription":[{
+            "text": text, "offsets":{"from":0,"to":100},
+            "tokens":[{"id":44,"text":" Hello","p":0.7}]
+        }]});
+        offline::parse_output(&serde_json::to_vec(&json).unwrap(), 500)
+    };
+    for text in [
+        "",
+        "   ",
+        "[BLANK_AUDIO]",
+        "[private]",
+        "[redacted]",
+        "Hi\x1b",
+        &"x".repeat(32769),
+    ] {
+        assert!(parse(text).is_err());
+    }
+    let (text, words) = parse(" Hello  again").unwrap();
+    assert_eq!(text, "Hello again");
+    assert_eq!(words.len(), 2);
+    assert!(words
+        .iter()
+        .all(|w| w.confidence.is_none() && w.start_ms.is_none() && w.end_ms.is_none()));
+}
+
+#[test]
+fn whisper_reports_live_work_drains_new_arrivals_and_retries_failures() {
+    let d = tempfile::tempdir().unwrap();
+    let tape = TapeStore::open(d.path()).unwrap();
+    fixture(&tape, "old", 8);
+    fixture(&tape, "new", 8);
+    let mut seen = Vec::new();
+    let result = offline::batch(d.path(), None, |pcm| {
+        let q = queue::snapshot(d.path()).queue;
+        assert_eq!(q.stage, queue::Stage::Decoding);
+        assert!(queue::lock(d.path()).is_err());
+        seen.push((q.current.unwrap(), q.waiting));
+        if seen.len() == 1 {
+            fixture(&tape, "arrival", 8);
+            return Err("unusable audio".into());
+        }
+        decode_fixture(pcm)
+    })
+    .unwrap();
+    assert_eq!((result.decoded, result.failed), (2, 1));
+    assert_eq!(
+        seen,
+        [
+            (queue::key("new"), 1),
+            (queue::key("old"), 0),
+            (queue::key("arrival"), 0)
+        ]
+    );
+    let done = queue::snapshot(d.path()).queue;
+    assert!(!done.running());
+    assert_eq!(done.failed, [queue::key("new")]);
+    let retry = offline::batch(d.path(), None, decode_fixture).unwrap();
+    assert_eq!((retry.decoded, retry.cached), (1, 2));
+    assert!(queue::snapshot(d.path()).queue.failed.is_empty());
+}

@@ -11,6 +11,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::oneshot;
 
 mod handoff;
+pub(crate) mod offline;
+pub(crate) mod queue;
+pub(crate) mod storage;
 pub(crate) use handoff::{export, import};
 
 const WINDOW: usize = 48;
@@ -23,10 +26,83 @@ pub(crate) struct ReviewFeed {
     pub scroll: u16,
     pub error: Option<String>,
     pub retain_audio: bool,
+    pub batch_status: Option<String>,
+    pub queue: queue::Queue,
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct WaveWord {
+    pub text: String,
+    pub confidence: Option<f32>,
+    pub start_ms: Option<u64>,
+    pub end_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Waveform {
+    pub peaks: Vec<(i16, i16)>,
+    pub duration_ms: u64,
+    pub source: String,
+    pub words: Vec<WaveWord>,
+}
+
+impl Waveform {
+    // Compute signed extrema once on the review worker, never on the draw thread.
+    fn from_pcm(pcm: &[u8], view: &TurnView) -> Self {
+        let samples = pcm.len() / 2;
+        let bins = samples.min(2048);
+        let peaks = (0..bins)
+            .map(|i| {
+                let start = i * samples / bins;
+                let end = (i + 1) * samples / bins;
+                pcm[start * 2..end * 2].chunks_exact(2).fold(
+                    (i16::MAX, i16::MIN),
+                    |(min, max), b| {
+                        let x = i16::from_le_bytes([b[0], b[1]]);
+                        (min.min(x), max.max(x))
+                    },
+                )
+            })
+            .collect();
+        let text = view.asr_commit.as_ref().unwrap_or(&view.asr_live_raw);
+        let words = if view.asr_words.is_empty() {
+            untimed(text)
+        } else {
+            view.asr_words
+                .iter()
+                .map(|w| WaveWord {
+                    text: w.word.clone(),
+                    confidence: w.confidence.filter(|p| (0.0..=1.0).contains(p)),
+                    ..Default::default()
+                })
+                .collect()
+        };
+        Self {
+            peaks,
+            duration_ms: (samples as u64).div_ceil(16),
+            source: if view.asr_commit.is_some() {
+                "JSR commit"
+            } else {
+                "JSR live"
+            }
+            .into(),
+            words,
+        }
+    }
+}
+
+fn untimed(text: &str) -> Vec<WaveWord> {
+    text.split_whitespace()
+        .map(|w| WaveWord {
+            text: w.into(),
+            ..Default::default()
+        })
+        .collect()
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct TrainingRow {
+    pub waveform: Option<Waveform>,
     pub turn_id: String,
     pub time: String,
     pub status: String,
@@ -48,6 +124,7 @@ pub(crate) struct TrainingRow {
     pub interrupted: bool,
     pub clip_sha: Option<String>,
     pub offline_asr: String,
+    pub offline_proposal: bool,
     pub active: bool,
 }
 
@@ -91,6 +168,9 @@ pub(crate) struct ReviewLoader {
     privacy: u64,
     pending: Option<oneshot::Receiver<Rows>>,
     next: Option<Instant>,
+    check_after: Option<Instant>,
+    asr_changed: Option<oneshot::Receiver<queue::Snapshot>>,
+    modified: Option<std::time::SystemTime>,
 }
 
 impl ReviewLoader {
@@ -98,15 +178,56 @@ impl ReviewLoader {
         self.observed = None;
         self.pending = None;
         self.next = None;
+        self.asr_changed = None;
+        self.check_after = None;
     }
 
     /// On the TUI thread only inspect atomics and poll the result. No file reads per frame.
     pub fn tick(&mut self, feed: &mut ReviewFeed, tape: &TapeStore, dataset: &DatasetStore) {
+        // A separate CLI process can finish an ASR file without advancing Tape.
+        // Watch directory metadata off the audio thread, re-read on changes only.
+        if let Some(rx) = &mut self.asr_changed {
+            match rx.try_recv() {
+                Ok(snapshot) => {
+                    let stamp = snapshot.changed;
+                    let progress_changed = feed.queue.done != snapshot.queue.done
+                        || (feed.queue.running() && !snapshot.queue.running());
+                    feed.queue = snapshot.queue;
+                    self.asr_changed = None;
+                    if stamp != self.modified || progress_changed {
+                        self.modified = stamp;
+                        self.invalidate();
+                    }
+                }
+                Err(oneshot::error::TryRecvError::Closed) => self.asr_changed = None,
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+        if self.asr_changed.is_none() && self.check_after.is_none_or(|t| t <= Instant::now()) {
+            self.check_after = Some(
+                Instant::now()
+                    + Duration::from_millis(if feed.queue.running() { 300 } else { 900 }),
+            );
+            let Some(root) = dataset
+                .turns_path()
+                .parent()
+                .and_then(|p| p.parent())
+                .map(std::path::Path::to_owned)
+            else {
+                return;
+            };
+            let (tx, rx) = oneshot::channel();
+            self.asr_changed = Some(rx);
+            tokio::task::spawn_blocking(move || {
+                let _ = tx.send(queue::snapshot(&root));
+            });
+        }
         let (revision, privacy) = tape.turn_revisions();
         if self.privacy != privacy {
             self.privacy = privacy;
             self.invalidate();
             feed.rows.clear();
+            feed.queue = Default::default();
             feed.follow();
         }
         if let Some(rx) = &mut self.pending {
@@ -242,8 +363,8 @@ struct Evidence {
     extent: Option<(u64, u64)>,
 }
 
-fn verified_blob(tape: &TapeStore, sha: &str) -> Result<Vec<u8>, String> {
-    let bytes = tape.get_blob(sha)?.ok_or("missing blob")?;
+fn verified_blob(bytes: Option<Vec<u8>>, sha: &str) -> Result<Vec<u8>, String> {
+    let bytes = bytes.ok_or("missing blob")?;
     if sha256_hex(&bytes) != sha {
         return Err("digest mismatch".into());
     }
@@ -328,7 +449,20 @@ impl Evidence {
             limit: 10000,
             ..Default::default()
         })?;
-        let Some(view) = TurnView::project(id, &events).filter(eligible) else {
+        Self::from_events(&tape.data_dir()?, id, &events, extra, |sha| {
+            tape.get_blob(sha)
+        })
+    }
+
+    fn from_events(
+        root: &std::path::Path,
+        id: &str,
+        events: &[isr_core::TapeEvent],
+        extra: Supplement,
+        get: impl Fn(&str) -> Result<Option<Vec<u8>>, String>,
+    ) -> Result<Option<Self>, String> {
+        let blob = |sha: &str| verified_blob(get(sha)?, sha);
+        let Some(view) = TurnView::project(id, events).filter(eligible) else {
             return Ok(None);
         };
         let mut extent = None;
@@ -338,7 +472,7 @@ impl Evidence {
         let mut report = None;
         let mut edit = extra.edit;
         let mut label = extra.label;
-        for event in &events {
+        for event in events {
             match &event.payload {
                 TapePayload::AsrEndpoint {
                     mic_sample_start,
@@ -384,7 +518,7 @@ impl Evidence {
             }
         }
         let prompt_sha = view.prompt_blob_sha256.as_deref().unwrap_or_default();
-        let messages: Vec<ChatMessage> = verified_blob(tape, prompt_sha)
+        let messages: Vec<ChatMessage> = blob(prompt_sha)
             .ok()
             .and_then(|bytes| serde_json::from_slice(&bytes).ok())
             .unwrap_or_default();
@@ -451,26 +585,39 @@ impl Evidence {
         row.audio = match clip {
             None if extent.is_none() => "Typed input".into(),
             None => "No ASR clip retained".into(),
-            Some((a, b, sha)) => match verified_blob(tape, sha) {
-                Ok(bytes)
-                    if extent == Some((a, b))
-                        && a < b
-                        && (b - a).checked_mul(2) == Some(bytes.len() as u64) =>
-                {
-                    pcm = Some(bytes);
-                    row.clip_sha = Some(sha.clone());
-                    format!(
-                        "ASR input · {:.2} s · 16 kHz · {}",
-                        (b - a) as f64 / 16000.,
-                        &sha[..12]
-                    )
+            Some((a, b, sha)) => match blob(sha) {
+                Ok(bytes) if extent == Some((a, b)) && bytes.len() % 2 == 0 => {
+                    if let Some(start) =
+                        isr_asr::stream::verified_clip_start(a, b, bytes.len() as u64 / 2)
+                    {
+                        extent = Some((start, b));
+                        pcm = Some(bytes);
+                        row.clip_sha = Some(sha.clone());
+                        format!(
+                            "ASR input · {:.2} s · 16 kHz · {}",
+                            (b - start) as f64 / 16000.,
+                            &sha[..12]
+                        )
+                    } else {
+                        "Invalid ASR clip".into()
+                    }
                 }
                 Err(e) if e == "missing blob" => "Missing ASR clip".into(),
                 _ => "Invalid ASR clip".into(),
             },
         };
+        row.waveform = pcm.as_deref().map(|p| Waveform::from_pcm(p, &view));
+        if let Some(clip) = row.clip_sha.as_deref() {
+            if let Some(result) = offline::cached(root, id, clip, prompt_sha) {
+                row.offline_asr = format!("{}  ·  {}", result.transcript, result.asr_model);
+                if let Some(wave) = &mut row.waveform {
+                    wave.source = result.asr_model;
+                    wave.words = result.words;
+                }
+            }
+        }
         if let Some(hash) = report {
-            let valid = verified_blob(tape, hash)
+            let valid = blob(hash)
                 .ok()
                 .and_then(|b| serde_json::from_slice::<handoff::Report>(&b).ok())
                 .filter(|r| {
@@ -481,7 +628,22 @@ impl Evidence {
                             .is_some_and(|sha| r.validate(id, sha, prompt_sha).is_ok())
                 });
             if let Some(r) = valid {
+                if let Some(wave) = &mut row.waveform {
+                    if wave.source != r.asr_model
+                        || wave
+                            .words
+                            .iter()
+                            .map(|w| w.text.as_str())
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                            != r.transcript
+                    {
+                        wave.source = r.asr_model.clone();
+                        wave.words = untimed(&r.transcript);
+                    }
+                }
                 row.offline_asr = format!("{}  ·  {}", r.transcript, r.asr_model);
+                row.offline_proposal = true;
                 row.target = r.target;
                 row.critique = r.critique;
                 row.reviewer = format!("{} · offline proposal", r.reviewer);
@@ -491,7 +653,7 @@ impl Evidence {
             }
         }
         if let Some(text) = edit.filter(|s| !s.trim().is_empty()) {
-            if text == row.target && !row.offline_asr.is_empty() {
+            if text == row.target && row.offline_proposal {
                 row.reviewer = row
                     .reviewer
                     .replace(" · offline proposal", " · human approved");

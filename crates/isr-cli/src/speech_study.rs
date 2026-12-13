@@ -1,5 +1,6 @@
 //! Offline route imitation baseline. Hold out the entire session, score only
 //! matched examples and print aggregates. No model registry or network access.
+use isr_asr::stream::verified_clip_start;
 use isr_core::{sha256_hex, TapePayload};
 use isr_tape::{TapeQuery, TapeStore};
 use serde_json::{json, Value};
@@ -10,6 +11,7 @@ struct Example {
     session: String,
     route: String,
     text: String,
+    endpoint: Option<(u64, u64)>,
     phones: Option<(u64, u64, String)>,
     clip: Option<(u64, u64, String)>,
 }
@@ -53,7 +55,13 @@ pub fn evaluate(store: &TapeStore) -> Result<Value, String> {
             let Some(id) = ev.turn_id else { continue };
             let t = turns.entry(id).or_insert_with(Example::default);
             match ev.payload {
-                TapePayload::AsrEndpoint { raw_live_text, .. } => {
+                TapePayload::AsrEndpoint {
+                    raw_live_text,
+                    mic_sample_start,
+                    mic_sample_end,
+                    ..
+                } => {
+                    t.endpoint = Some((mic_sample_start, mic_sample_end));
                     t.text = raw_live_text;
                     t.session = ev.session_id;
                 }
@@ -94,6 +102,7 @@ pub fn evaluate(store: &TapeStore) -> Result<Value, String> {
             continue;
         };
         if (a, b) != (start, end)
+            || t.endpoint != Some((*start, *end))
             || start >= end
             || phones.is_empty()
             || t.text.is_empty()
@@ -103,7 +112,10 @@ pub fn evaluate(store: &TapeStore) -> Result<Value, String> {
             continue;
         }
         let bytes = store.get_blob(sha)?.ok_or("missing audio blob")?;
-        if sha256_hex(&bytes) != *sha || (end - start).checked_mul(2) != Some(bytes.len() as u64) {
+        if sha256_hex(&bytes) != *sha
+            || !bytes.len().is_multiple_of(2)
+            || verified_clip_start(*start, *end, (bytes.len() / 2) as u64).is_none()
+        {
             return Err("audio integrity or sample extent mismatch".into());
         }
         if matched.len() >= 2048 {
@@ -149,12 +161,14 @@ mod tests {
         let root = tempfile::tempdir().expect("root");
         let store = TapeStore::open(root.path()).expect("store");
         for i in 0..2 {
-            let sha = store.put_blob(&[1, 2, 3, i]).expect("pcm");
+            // One exact clip and one old JSR clip with a known idle prefix removed.
+            let end = if i == 0 { 16_000 } else { 16_000 + 5_440 };
+            let sha = store.put_blob(&vec![i; 32_000]).expect("pcm");
             for payload in [
                 TapePayload::AsrEndpoint {
                     raw_live_text: "sensitive example".into(),
                     mic_sample_start: 0,
-                    mic_sample_end: 2,
+                    mic_sample_end: end,
                     live_ms: 1.,
                     hangover_ms: 0,
                 },
@@ -163,12 +177,12 @@ mod tests {
                     relpath: String::new(),
                     sha256: sha,
                     sample_start: 0,
-                    sample_end: 2,
+                    sample_end: end,
                 },
                 TapePayload::AsrPhones {
                     phones: "s e".into(),
                     sample_start: 0,
-                    sample_end: 2,
+                    sample_end: end,
                 },
                 TapePayload::RouteDecision {
                     reason: "test".into(),

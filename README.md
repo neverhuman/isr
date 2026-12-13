@@ -69,12 +69,24 @@ Strict mode requires agreement between Silero and the Jenny classifier. Choose
 push-to-interrupt. Run `isr bench-voice --live` for a short audible check with
 local measurements only.
 
+### Review voice turns with local Whisper
+
+Start ISR with `--retain-training-audio` to save the ASR input for each accepted voice turn. Press **6** to follow the [Training view](docs/training.md), inspect the color waveform and compare what JSR heard with Jenny’s response. Audio retention is opt-in.
+
+For a second English transcript, run the [installer](ops/install-training-asr.sh) once from the checkout. It builds [whisper.cpp](https://github.com/ggml-org/whisper.cpp/releases/tag/v1.9.6) and verifies the full [Whisper large-v3 weights](https://huggingface.co/ggerganov/whisper.cpp/blob/5359861c739e955e79d9a303bcbc70fb988958b1/ggml-large-v3.bin) (3.1 GB).
+
+```bash
+bash ops/install-training-asr.sh
+```
+
+Press **6**, then **r** to start or retry the local batch. The equivalent command is `isr training-asr`, with `--turn ID` for one record. The TUI refreshes as results arrive. Transcription runs locally and preserves the original model input. See [storage and privacy](docs/training.md#run-local-transcription) and the [25-clip accuracy check](docs/whisper-wer.md) before using scores for review.
+
 ### Interactive TUI v2 Controls
 - **Speak naturally**: Tier-0 Reflex handles instant commands in `< 1 ms`; Sentinel-0 wakes JSR with 600 ms pre-roll; F1 dynamically tunes endpoint hangover; F4 tolerates *"mm-hm"* backchannels.
 - **`/` or `Ctrl+P`**: Open the fuzzy **Command Palette** (Light/Dark/Auto, all 8 presets, Undo/Redo, Focus, Brief Me, Private/Read-Only lock).
 - **`u` / `U`**: Universal **Undo / Redo** across themes, settings, and state transactions.
 - **`l` / `F2`**: Instant **Light ↔ Dark** toggle / cycle all **8 OKLCH presets**.
-- **`1`–`6`** switch between Core, Actions, State, Tape, Hub and [Training](docs/training.md). Press **6** to follow records live or review earlier turns. Add `--retain-training-audio` to save ASR clips locally for independent review.
+- **`1`–`6`** switch between Core, Actions, State, Tape, Hub and [Training](docs/training.md). Press **r** in Training to transcribe pending retained clips.
 - [Mac response timings](docs/mac-response-latency.md) cover speech end, model latency, Jenny’s first audio and explicit thinking.
 - **`Shift+A` / `Shift+D`**: Approve or Deny pending Second-Channel Policy Gate action cards.
 - **`Space` / `Esc`**: Immediate hard interrupt (logs exact `spoken_text` vs `unspoken_text` to The Tape).

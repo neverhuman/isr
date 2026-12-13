@@ -42,6 +42,8 @@ fn usage() {
            isr persona        <SUBCMD>    list (available persona manifests in personas/)\n  \
            isr doctor         [OPTIONS]   Check models, audio, LLM, Tape integrity, TS MCP servers & isrd\n  \
            isr tape           <SUBCMD>    verify | rebuild-index | migrate-v1 | speech-study | mine-reflexes | redact --turn ID\n  \
+           isr training-storage --to DIR [--on-next-start]   Move the training dataset to an external directory\n  \
+           isr training-asr [--turn ID]   Transcribe pending retained turns locally with Whisper large-v3\n  \
            isr tape training-export --turn ID --out NEW_DIR    Prepare a local ASR + review bundle\n  \
            isr tape training-review --file FILE                Import an offline proposal\n  \
            isr critic run     [--limit N] Run Critic v2 Stage [0] signals & Critic-Clean Rate (CCR) report\n  \
@@ -263,6 +265,55 @@ async fn main() -> ExitCode {
     }
 }
 
+// Validate selectors strictly. A mistyped --turn must never trigger a full decode.
+fn training_args<'a>(args: &'a [String], selector: &str) -> Result<Option<&'a str>, String> {
+    let mut selected = None;
+    let mut data_dir = None;
+    let mut args = args.iter();
+    while let Some(arg) = args.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (
+                arg.as_str(),
+                args.next()
+                    .ok_or_else(|| format!("Missing value for {arg}"))?
+                    .as_str(),
+            ),
+        };
+        let dest = if name == "--data-dir" {
+            &mut data_dir
+        } else if name == selector {
+            &mut selected
+        } else {
+            return Err(format!("Unknown training option {name}"));
+        };
+        if value.trim().is_empty() || value.starts_with("--") || dest.replace(value).is_some() {
+            return Err(format!("Expected one value for {name}"));
+        }
+    }
+    Ok(selected)
+}
+
+fn relocate_training(root: &std::path::Path, dest: &std::path::Path) -> Result<(), String> {
+    let moved = training::storage::move_dataset(root, dest)?;
+    println!(
+        "Verified training dataset at {} · {moved} clips moved",
+        dest.display()
+    );
+    Ok(())
+}
+
+fn apply_storage_request(root: &std::path::Path) -> Result<(), String> {
+    let request = root.join(".training-move");
+    let dest = match std::fs::read_to_string(&request) {
+        Ok(dest) => dest,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Read training storage request: {e}")),
+    };
+    relocate_training(root, std::path::Path::new(dest.trim()))?;
+    std::fs::remove_file(request).map_err(|e| e.to_string())
+}
+
 async fn run() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
@@ -294,6 +345,9 @@ async fn run() -> Result<(), String> {
                 None => None,
             };
             let smoke_render = has_flag("--smoke-render");
+            if !smoke_render {
+                apply_storage_request(&cfg.data_dir)?;
+            }
             tui::run_tui(cfg, theme, mode_override, smoke_render)
         }
         "feed" => feed::run(rest).await,
@@ -308,6 +362,47 @@ async fn run() -> Result<(), String> {
             doctor::run_verify_pins(&pins_path, &cfg)
         }
         "schema-export" => run_schema_export(has_flag("--check")),
+        "training-storage" => {
+            let args: Vec<_> = rest
+                .iter()
+                .filter(|v| *v != "--on-next-start")
+                .cloned()
+                .collect();
+            let dest = training_args(&args, "--to")?.ok_or("Missing --to DIR")?;
+            let path = std::path::Path::new(dest);
+            if !path.is_absolute()
+                || dest.trim() != dest
+                || !path.parent().is_some_and(|p| p.is_dir())
+            {
+                return Err(
+                    "Use an absolute target with an existing parent on the mounted drive".into(),
+                );
+            }
+            if has_flag("--on-next-start") {
+                use std::io::Write;
+                let mut f =
+                    tempfile::NamedTempFile::new_in(&cfg.data_dir).map_err(|e| e.to_string())?;
+                writeln!(f, "{dest}").map_err(|e| e.to_string())?;
+                f.persist_noclobber(cfg.data_dir.join(".training-move"))
+                    .map_err(|e| e.to_string())?;
+                println!("Training dataset will move to {dest} on next TUI start");
+                Ok(())
+            } else {
+                relocate_training(&cfg.data_dir, path)
+            }
+        }
+        "training-asr" => {
+            let turn = training_args(rest, "--turn")?;
+            let summary = training::offline::run(&cfg.data_dir, turn)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+            );
+            if summary.failed > 0 {
+                return Err("Some recordings could not be decoded".into());
+            }
+            Ok(())
+        }
         "tape" => run_tape_cmd(rest, &cfg.data_dir),
         "critic" => run_critic_cmd(rest, &cfg.data_dir),
         "forge" => run_forge_cmd(rest, &cfg.data_dir),
@@ -1041,6 +1136,25 @@ fn run_persona_cmd(rest: &[String]) -> Result<(), String> {
 #[cfg(test)]
 mod cli_tests {
     use super::*;
+
+    #[test]
+    fn training_selector_never_broadens_an_invalid_request() {
+        for bad in [
+            "--turn",
+            "--turn=",
+            "--turn --data-dir /tmp",
+            "--trun 14",
+            "--turn 14 --turn 15",
+            "--data-dir",
+        ] {
+            let args: Vec<_> = bad.split_whitespace().map(str::to_owned).collect();
+            assert!(training_args(&args, "--turn").is_err());
+        }
+        assert_eq!(
+            training_args(&["--turn=14".into()], "--turn").unwrap(),
+            Some("14")
+        );
+    }
 
     #[test]
     fn audio_retention_and_reasoning_budget_are_explicit() {

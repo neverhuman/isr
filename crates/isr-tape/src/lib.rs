@@ -5,8 +5,16 @@
 //! Jankurai boundary (`HLT-006` / `HLT-030`): `crates/isr-tape` is the SOLE owner of `rusqlite`
 //! in the entire workspace.
 
+mod clips;
 mod history;
 mod index;
+pub mod training;
+
+pub fn offline_transcript_path(root: &Path, turn_id: &str) -> PathBuf {
+    root.join("dataset/offline-asr")
+        .join(format!("{}.json", sha256_hex(turn_id.as_bytes())))
+}
+
 pub use history::HistoricalFact;
 pub use index::{verify_card_evidence, HeardFactRow, MemoryCardRecord};
 
@@ -71,81 +79,136 @@ CREATE TABLE IF NOT EXISTS split_registry (
 );
 "#;
 
-/// Exclusive single-writer lease on a Tape directory (ported from JSR `ultra-personal`).
+/// Contention is recoverable. Initialization and data errors must remain visible.
+#[derive(Debug)]
+pub enum TapeOpenError {
+    Busy { path: PathBuf, pid: Option<u32> },
+    Failed(String),
+}
+
+impl From<String> for TapeOpenError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl std::fmt::Display for TapeOpenError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Busy { path, pid } => {
+                write!(f, "Tape writer already active")?;
+                if let Some(pid) = pid {
+                    write!(f, " (PID {pid})")?;
+                }
+                write!(f, " at {}", path.display())
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+/// Keep a stable guard inode across handoffs. The separate PID file remains
+/// compatible with older ISR writers and is removed only by the lease holder.
 pub struct WriterLease {
     lock_path: PathBuf,
+    _guard: File,
 }
 
 impl WriterLease {
     pub fn acquire(tape_root: &Path) -> Result<Self, String> {
+        Self::try_acquire(tape_root).map_err(|e| e.to_string())
+    }
+
+    fn try_acquire(tape_root: &Path) -> Result<Self, TapeOpenError> {
         fs::create_dir_all(tape_root)
             .map_err(|e| format!("create tape root {}: {e}", tape_root.display()))?;
         let lock_path = tape_root.join(".writer.lease");
+        let busy = || TapeOpenError::Busy {
+            pid: Self::owner(&lock_path),
+            path: lock_path.clone(),
+        };
+        let guard = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(tape_root.join(".writer.guard"))
+            .map_err(|e| format!("open Tape writer guard: {e}"))?;
+        match guard.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Err(busy()),
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(TapeOpenError::Failed(format!(
+                    "lock Tape writer guard: {e}"
+                )))
+            }
+        }
         let open_lease = || {
             OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .open(&lock_path)
         };
-        let mut f = match open_lease() {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if Self::reclaim_if_dead_pid(&lock_path) {
-                    open_lease().map_err(|e2| {
-                        format!(
-                            "failed to acquire Tape WriterLease at {} after dead-pid cleanup: {e2}",
-                            lock_path.display()
-                        )
-                    })?
-                } else {
-                    return Err(format!(
-                        "failed to acquire Tape WriterLease at {} (another isrd running?): {e}",
-                        lock_path.display()
-                    ));
-                }
+        let mut result = open_lease();
+        if result
+            .as_ref()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+            && Self::reclaim_if_dead_pid(&lock_path)
+        {
+            result = open_lease();
+        }
+        let mut file = result.map_err(|e| {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                busy()
+            } else {
+                TapeOpenError::Failed(format!("create Tape lease {}: {e}", lock_path.display()))
             }
-            Err(e) => {
-                return Err(format!(
-                    "failed to acquire Tape WriterLease at {}: {e}",
-                    lock_path.display()
-                ));
-            }
+        })?;
+        let lease = Self {
+            lock_path,
+            _guard: guard,
         };
-        let pid = std::process::id();
-        let _ = writeln!(f, "pid={pid}\nacquired_utc={}", Utc::now().to_rfc3339());
-        let _ = f.sync_data();
-        Ok(Self { lock_path })
+        writeln!(
+            file,
+            "pid={}\nacquired_utc={}",
+            std::process::id(),
+            Utc::now().to_rfc3339()
+        )
+        .and_then(|()| file.sync_data())
+        .map_err(|e| format!("persist Tape writer PID: {e}"))?;
+        Ok(lease)
+    }
+
+    fn owner(path: &Path) -> Option<u32> {
+        fs::read_to_string(path)
+            .ok()?
+            .lines()
+            .find_map(|l| l.strip_prefix("pid="))?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn reclaim_if_dead_pid(lock_path: &Path) -> bool {
-        let Ok(content) = fs::read_to_string(lock_path) else {
+        let Some(pid) = Self::owner(lock_path) else {
             return false;
         };
-        let Some(pid) = content
-            .lines()
-            .find_map(|l| l.strip_prefix("pid="))
-            .and_then(|v| v.trim().parse::<u32>().ok())
-        else {
-            return false;
-        };
-        // Never reclaim our own active process's lease.
-        if pid == std::process::id() {
+        if pid == std::process::id() || pid == 0 {
             return false;
         }
+        // A missing executable or a permission error is not proof the owner exited.
         #[cfg(unix)]
-        let alive = std::process::Command::new("kill")
+        let gone = std::process::Command::new("/bin/kill")
+            .env("LC_ALL", "C")
             .args(["-0", &pid.to_string()])
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|s| s.success());
+            .output()
+            .is_ok_and(|o| {
+                !o.status.success()
+                    && String::from_utf8_lossy(&o.stderr).contains("No such process")
+            });
         #[cfg(not(unix))]
-        let alive = true;
-
-        if alive {
-            return false;
-        }
-        fs::remove_file(lock_path).is_ok()
+        let gone = false;
+        gone && Self::owner(lock_path) == Some(pid) && fs::remove_file(lock_path).is_ok()
     }
 }
 
@@ -203,6 +266,7 @@ struct TapeInner {
 #[derive(Clone)]
 pub struct TapeStore {
     inner: Arc<Mutex<TapeInner>>,
+    clip_mutations: Arc<Mutex<()>>,
     bus: broadcast::Sender<TapeEvent>,
     turn_revision: Arc<AtomicU64>,
     privacy_revision: Arc<AtomicU64>,
@@ -210,12 +274,16 @@ pub struct TapeStore {
 
 impl TapeStore {
     pub fn open(data_dir: &Path) -> Result<Self, String> {
+        Self::try_open(data_dir).map_err(|e| e.to_string())
+    }
+
+    pub fn try_open(data_dir: &Path) -> Result<Self, TapeOpenError> {
         let tape_dir = data_dir.join("tape");
         let blobs_dir = data_dir.join("blobs").join("sha256");
         fs::create_dir_all(&tape_dir).map_err(|e| format!("create tape dir: {e}"))?;
         fs::create_dir_all(&blobs_dir).map_err(|e| format!("create blobs dir: {e}"))?;
 
-        let lease = WriterLease::acquire(&tape_dir)?;
+        let lease = WriterLease::try_acquire(&tape_dir)?;
         let segment_path = tape_dir.join("tape-000000.jsonl");
         let db_path = data_dir.join("index.sqlite");
 
@@ -268,6 +336,7 @@ impl TapeStore {
                 _lease: lease,
             })),
             bus,
+            clip_mutations: Arc::default(),
             turn_revision: Arc::default(),
             privacy_revision: Arc::default(),
         };
@@ -320,14 +389,8 @@ impl TapeStore {
     }
 
     pub fn get_blob(&self, digest: &str) -> Result<Option<Vec<u8>>, String> {
-        if digest.len() < 4 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("invalid blob digest '{digest}'"));
-        }
-        let guard = self
-            .inner
-            .lock()
-            .map_err(|_| "tape store mutex poisoned".to_owned())?;
-        get_blob_locked(&guard.blobs_dir, digest)
+        // Get the root under the mutex and release it before reading removable media.
+        clips::read(&self.data_dir()?, digest)
     }
 
     /// Append a hash-chained event durably to the segment JSONL and WAL SQLite index, then publish
@@ -874,18 +937,27 @@ impl TapeStore {
     /// Tombstone a turn, delete its content-addressed blobs, AND atomically scrub plaintext from
     /// the segment JSONL while re-sealing the SHA-256 hash chain (`isr tape redact --turn <id>`).
     pub fn redact_turn(&self, turn_id: &str, reason: &str) -> Result<usize, String> {
+        let _clips = self
+            .clip_mutations
+            .lock()
+            .map_err(|_| "clip lock poisoned")?;
+        let audio = clips::directory(&self.data_dir()?)?;
         let events = self.query_events(&TapeQuery {
             turn_id: Some(turn_id.to_owned()),
-            limit: 10_000,
+            limit: i64::MAX as usize,
             ..Default::default()
         })?;
         let mut blobs_to_delete = Vec::new();
+        let mut recordings = Vec::new();
         for ev in &events {
             match &ev.payload {
                 TapePayload::LlmRequest {
                     prompt_blob_sha256, ..
                 } => blobs_to_delete.push(prompt_blob_sha256.clone()),
-                TapePayload::AudioClipRef { sha256, .. } => blobs_to_delete.push(sha256.clone()),
+                TapePayload::AudioClipRef { sha256, .. } => {
+                    blobs_to_delete.push(sha256.clone());
+                    recordings.push(sha256);
+                }
                 TapePayload::TrainingReview { report_blob_sha256 } => {
                     blobs_to_delete.push(report_blob_sha256.clone())
                 }
@@ -914,15 +986,23 @@ impl TapeStore {
             )
             .map_err(|e| format!("record tombstone: {e}"))?;
         self.privacy_revision.fetch_add(1, Ordering::Release);
+        match fs::remove_file(offline_transcript_path(&guard.root, turn_id)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("remove offline transcript: {e}")),
+        }
         index::cascade_redaction(&guard.conn, turn_id)?;
 
         let mut deleted = 0usize;
+        for digest in recordings {
+            if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) {
+                deleted += clips::remove(&audio.join(&digest[..2]).join(digest))?;
+            }
+        }
         for digest in blobs_to_delete {
             if digest.len() == 64 && digest.bytes().all(|c| c.is_ascii_hexdigit()) {
                 let p = guard.blobs_dir.join(&digest[..2]).join(&digest);
-                if p.is_file() && fs::remove_file(&p).is_ok() {
-                    deleted += 1;
-                }
+                deleted += clips::remove(&p)?;
             }
         }
 
@@ -1189,12 +1269,11 @@ fn get_blob_locked(blobs_dir: &Path, digest: &str) -> Result<Option<Vec<u8>>, St
         return Err("invalid blob digest".into());
     }
     let path = blobs_dir.join(&digest[..2]).join(digest);
-    if !path.is_file() {
-        return Ok(None);
+    match fs::read(path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read blob {digest}: {e}")),
     }
-    fs::read(&path)
-        .map(Some)
-        .map_err(|e| format!("read blob {digest}: {e}"))
 }
 
 fn rebuild_index_locked(guard: &TapeInner) -> Result<usize, String> {

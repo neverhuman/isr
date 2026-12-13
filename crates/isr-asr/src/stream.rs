@@ -73,6 +73,7 @@ pub struct AsrStreamer {
     vocabulary: Vec<String>,
     hangover_samples: u64,
     preroll_keep: usize,
+    idle_clip_start: Option<u64>,
     last_tokens_len: usize,
     last_enc_frames: usize,
     last_hyp: String,
@@ -203,6 +204,7 @@ impl AsrStreamer {
             vocabulary: Vec::new(),
             hangover_samples: (clamped_ms * DEFAULT_SAMPLE_RATE as u64).div_ceil(1000),
             preroll_keep: (preroll + 8 * SAMPLES_PER_ENC_FRAME as usize).min(cfg.max_pcm_samples),
+            idle_clip_start: None,
             last_tokens_len: 0,
             last_enc_frames: 0,
             last_hyp: String::new(),
@@ -226,6 +228,7 @@ impl AsrStreamer {
     }
 
     fn reset_tracking(&mut self) {
+        self.idle_clip_start = None;
         self.last_tokens_len = 0;
         self.last_enc_frames = 0;
         self.speech_armed = false;
@@ -296,6 +299,14 @@ impl AsrStreamer {
             }
         } else if !self.speech_armed {
             let reset_live = cur_frames >= 100; // >= 4s silence
+
+            // JSR drops the oldest PCM here without moving segment_sample_range().0.
+            // Remember the actual trim even across live-stream resets during long pauses.
+            let (start, end) = self.sess.segment_sample_range();
+            let retained_start = end.saturating_sub(self.preroll_keep as u64);
+            if retained_start > start {
+                self.idle_clip_start = Some(retained_start);
+            }
             self.sess.trim_idle_pcm(self.preroll_keep, reset_live);
             if reset_live {
                 self.last_tokens_len = 0;
@@ -347,16 +358,17 @@ impl AsrStreamer {
             .sess
             .take_commit_snapshot()
             .map_err(|e| e.to_string())?;
+        let clip_start = snapshot_clip_start(&snapshot, self.idle_clip_start);
         self.reset_tracking();
         let live_text = snapshot.provisional.trim().to_owned();
         if live_text.is_empty() {
             return Ok(None);
         }
         let evidence = AcousticEvidence {
-            start: snapshot.start_sample,
+            start: clip_start.unwrap_or(snapshot.start_sample),
             end: snapshot.end_sample,
             phones,
-            pcm: if self.retain_pcm && !snapshot.pcm_truncated {
+            pcm: if self.retain_pcm && clip_start.is_some() {
                 snapshot.pcm.clone()
             } else {
                 vec![]
@@ -375,6 +387,37 @@ impl AsrStreamer {
             live_ms,
         }))
     }
+}
+
+/// Fresh evidence must match the start observed at the last idle trim. A bounded-buffer
+/// truncation is a different event and must never be presented as a complete clip.
+fn snapshot_clip_start(snapshot: &CommitSnapshot, idle_start: Option<u64>) -> Option<u64> {
+    if snapshot.pcm_truncated || snapshot.pcm.is_empty() {
+        return None;
+    }
+    let start = snapshot.end_sample.checked_sub(snapshot.pcm.len() as u64)?;
+    (start >= snapshot.start_sample && start == idle_start.unwrap_or(snapshot.start_sample))
+        .then_some(start)
+}
+
+/// Validate a stored PCM extent after checking its digest and whole-sample byte length.
+/// Older ISR stored JSR's pre-trim start. With 20 ms packets, idle trims ran on
+/// 2,560-sample decode boundaries and kept 9,920 samples. Only that specific
+/// missing-prefix pattern can be recovered from the old metadata.
+pub fn verified_clip_start(start: u64, end: u64, pcm_samples: u64) -> Option<u64> {
+    if pcm_samples == 0 || pcm_samples > DEFAULT_MAX_PCM_SAMPLES as u64 {
+        return None;
+    }
+    let retained_start = end.checked_sub(pcm_samples)?;
+    let missing = retained_start.checked_sub(start)?;
+    if missing == 0 {
+        return Some(start);
+    }
+    // Freeze the old geometry even if future live stream settings change.
+    const LEGACY_KEEP: u64 = 9_920; // 300 ms at 16 kHz plus 8 encoder frames
+    const LEGACY_CHUNK: u64 = 2_560; // 4 × 640 samples
+    let trim_at = missing.checked_add(LEGACY_KEEP)?;
+    (pcm_samples >= LEGACY_KEEP && trim_at.is_multiple_of(LEGACY_CHUNK)).then_some(retained_start)
 }
 
 impl Drop for AsrStreamer {
@@ -419,6 +462,50 @@ fn should_fire_subchunk_hangover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_requires_a_matching_idle_trim_and_rejects_truncation() {
+        let mut snapshot = CommitSnapshot {
+            provisional: String::new(),
+            pcm: vec![0; 16_000],
+            pcm_truncated: false,
+            start_sample: 37,
+            end_sample: 37 + 16_000,
+            forced_advances: 0,
+        };
+        assert_eq!(snapshot_clip_start(&snapshot, None), Some(37));
+        snapshot.end_sample += 5_440;
+        let trimmed = Some(37 + 5_440);
+        assert_eq!(snapshot_clip_start(&snapshot, trimmed), trimmed);
+        assert_eq!(snapshot_clip_start(&snapshot, None), None);
+        assert_eq!(snapshot_clip_start(&snapshot, Some(38 + 5_440)), None);
+        snapshot.pcm_truncated = true;
+        assert_eq!(snapshot_clip_start(&snapshot, trimmed), None);
+    }
+
+    #[test]
+    fn stored_clips_require_exact_length_or_the_jsr_idle_trim_pattern() {
+        assert_eq!(verified_clip_start(38, 42, 4), Some(38));
+        for missing in [320, 2_880, 5_440, 10_560, 13_120, 64_320] {
+            assert_eq!(
+                verified_clip_start(37, 37 + missing + 16_000, 16_000),
+                Some(37 + missing)
+            );
+        }
+        for (start, end, samples) in [
+            (0, 4, 3),
+            (37, 37, 0),
+            (100, 99, 1),
+            (37, 42, 6),
+            (0, 16_001, 16_000),
+            (0, 16_320, 16_001),
+            (0, 5_444, 4),
+            (0, 640_321, 640_001),
+            (0, u64::MAX, 16_000),
+        ] {
+            assert_eq!(verified_clip_start(start, end, samples), None);
+        }
+    }
 
     #[test]
     fn subchunk_hangover_fires_at_20ms_resolution_after_first_silent_chunk() {
